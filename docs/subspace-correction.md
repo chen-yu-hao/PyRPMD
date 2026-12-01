@@ -33,8 +33,8 @@ Python without umbrella sampling:
 | Scenario | Recommended entry point | Requires umbrella sampling? | Key command / API |
 | --- | --- | --- | --- |
 | **A. Run `rate` + subspace correction in one step** | `[rate.subspace_correction]` in `.inp` | Yes (local `umbrella` PMF; auto-enables `output.centroid_path = true`) | `pyrpmd run calculation.inp` |
-| **B. Postprocess or re-tune an existing `rate` run** | `--stage subspace` on `.inp`, or `pyrpmd subspace-correct correct.toml` | Saved `rate` run (`output.centroid_path = true` for centroid paths or `--stage subspace`; `path.source = "mep"` also works from the saved saddle + PES) | `pyrpmd run calculation.inp --stage subspace` or `pyrpmd subspace-correct correct.toml` |
-| **C. Compute $C_S$ without umbrella sampling (or for `surface_rate` / custom models)** | `pyrpmd.analysis` Python API | No (builds $H_S$ directly from $V$, $\nabla V$, and saddle/path) | `project_linear_subspace`, `project_path_subspace`, `subspace_correction`, `correct_rate_run` |
+| **B. Postprocess or re-tune an existing `rate` run** | `--stage subspace` on `.inp`, or `pyrpmd subspace-correct correct.toml` | Saved `rate` run (`output.centroid_path = true` for centroid paths; `path.source = "mep"` works directly from the saved saddle + PES) | `pyrpmd run calculation.inp --stage subspace` or `pyrpmd subspace-correct correct.toml` |
+| **C. Compute $C_S$ without umbrella sampling (or for `surface_rate` / custom models)** | `pyrpmd.analysis` Python API | No (builds $H_S$ directly from $V$, $\nabla V$, and saddle/path) | `project_linear_subspace`, `project_path_subspace`, `subspace_correction`, `run_subspace_pipeline` (`RateRun(root=None, ...)`), `correct_rate_run` |
 
 (optional-native-rate-stage)=
 ### Route A: Optional native `rate` stage (one `.inp`)
@@ -78,7 +78,9 @@ seed = 17
 # Validity gates (defaults shown). "allow" is an explicit, recorded override.
 [rate.subspace_correction.validity]
 unconverged_path = "reject"   # both path continuations must end at an accepted terminus
-unstable_bath = "reject"      # the transverse Hessian of the path model must be stable
+unstable_bath = "reject"      # complement Hessian along the path or active 2D plane must be stable
+tight_truncation = "reject"   # 2D DVR truncation must leave >= min_truncation_quanta transverse quanta
+min_truncation_quanta = 2.5
 outside_grid = "reject"       # the RPMD estimator must stay on the V_S grid
 max_outside_fraction = 0.01
 submerged_surface = "reject"  # the RPMD dividing surface must be the free-energy bottleneck
@@ -96,19 +98,26 @@ pyrpmd run calculation.inp --stage subspace
 pyrpmd run calculation.inp --resume
 ```
 
-A complete teaching input is [`examples/rate/subspace.inp`](../examples/rate/subspace.inp).
-`enabled` defaults to `false`. When `true`, input resolution automatically enables
-`output.centroid_path` **before** umbrella sampling. PMF and recrossing still use
-the existing native rate executor and its ordinary backends. The subsequent
-subspace solve runs once on the root rank, using the SciPy/NumPy quantum
+A complete 200 K tunnelling teaching input is
+[`examples/rate/subspace.inp`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/rate/subspace.inp).
+`enabled` defaults to `false`. When `true` on an umbrella `rate` input, input resolution
+automatically enables `output.centroid_path` **before** umbrella sampling. PMF and
+recrossing still use the existing native rate executor and its ordinary backends. The
+subsequent subspace solve runs once on the root rank, using the SciPy/NumPy quantum
 and subspace RPMD solvers.
 
-`mode = "apply"` computes the factor and multiplies the saved RPMD estimate.
+`mode = "apply"` verifies upfront (`check_correctable_rate_run`) that the saved run has a
+non-null RPMD rate estimate, computes $C_S$, and multiplies that estimate (the standalone
+`pyrpmd subspace-correct` CLI runs the same preflight check before building paths or grids).
 `mode = "factor_only"` computes the same quantum/RPMD ratio without requiring a
-full-system rate estimate or writing a corrected rate. It still needs the saved
-system/PES and complete centroid moments: it is not a TS-only or sampling-free
-calculation. In a full run, this mode does not skip the normal rate stages; use
-`--stage subspace` to avoid rerunning those stages on existing data.
+full-system rate estimate or writing a corrected rate; when `centroid_path.npz` is absent
+and `path.source = "mep"` (explicitly set in `.inp` on non-umbrella runs), it needs only the
+saved system, PES and saddle, whereas centroid-based path sources (or any present
+`centroid_path.npz` on disk) require complete window centroid moments. In a full run,
+`factor_only` does not skip the normal rate stages; use `--stage subspace` to avoid
+rerunning those stages on existing data (for a purely TS-only script without any `rate`
+run directory, see Route C and
+[`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py)).
 
 Temperature, bead count, masses, PES and output location are inherited from the
 rate run. `[rate.subspace_correction.path]`, `.quantum` and `.rpmd` accept the
@@ -119,10 +128,12 @@ The subspace section rejects unknown fields and does not accept `source`,
 `free_energy`; `relaxed` is only available for linear projections in the API.
 
 The native integration supports gas-phase `task = "rate"` with **local
-umbrella PMF sampling**, including the independent `[rate.pmf]` umbrella stage.
-It rejects external PMFs, metadynamics and OPES because they lack the required
-window centroid moments. `surface_rate` and rate-extension generations are not
-supported by this native stage; use Route C (the Python API) instead.
+umbrella PMF sampling** (including the independent `[rate.pmf]` umbrella stage),
+and also allows external PMFs, metadynamics and OPES when both `mode = "factor_only"`
+and `path.source = "mep"` are set **explicitly** in `.inp` (omitting `path.source` or
+selecting other modes/path sources rejects non-umbrella PMFs because they lack window
+centroid moments). `surface_rate` and rate-extension generations are not supported by
+this native stage; use Route C (the Python API) instead.
 
 #### Outputs, restart and failure handling
 
@@ -136,8 +147,12 @@ All postprocessing artifacts live in `RUN/subspace/`:
 The full-run return value and `results/summary.json` include a `subspace_correction` status
 record, without replacing the original rate fields. The root `summary.json`,
 PMF, recrossing files, manifest and saved inputs are not rewritten by this stage.
-A stage-only run writes only under `RUN/subspace`; its `status.json` is authoritative
-if a previous full-run summary contains an older stage status.
+A stage-only run (or standalone `pyrpmd subspace-correct`) writes only under `RUN/subspace`;
+`pyrpmd analyze RUN` (`analyze_run`) dynamically attaches the latest post-hoc
+`subspace_correction` status (`RUN/subspace/status.json` or `subspace_pipeline.json`) and valid
+`quantum_corrected_rate` (`RUN/subspace/rate_quantum_corrected.json`, or
+`RUN/rate_quantum_corrected.json` from `correct_rate_run`) without mutating saved summaries,
+automatically ignoring stale corrected files after a failed or `factor_only` retry.
 
 Changing subspace grid, dimension or sampling controls does not change the RPMD
 physics fingerprint. Editing the `.inp`/`.toml` to change these controls is allowed
@@ -145,9 +160,12 @@ when resolved physics still matches; PES/model file hashes remain enforced.
 `--stage subspace` checks saved input/manifest identity before evaluating the PES
 and refuses changed temperature, beads, reaction, sampling or system settings.
 It is incompatible with `--resume` and warm-start options. No sampling or TS
-preparation is performed on this path. Missing or incomplete centroid moments
-must be regenerated by sampling; enabling the flag after a checkpoint cannot
-reconstruct earlier statistics.
+preparation is performed on this path. When `centroid_path.npz` is absent on disk,
+`--stage subspace` and `pyrpmd subspace-correct` with `path.source = "mep"` build
+the IRC directly from the saved saddle and PES; however, if `centroid_path.npz`
+exists on disk (for example after enabling `centroid_path` mid-run from a checkpoint)
+or when `path.source != "mep"`, complete window centroid moments are required and an
+incomplete `centroid_path.npz` must be regenerated from a fresh umbrella run.
 
 `reuse = true` for the native stage requires matching source data, numerical
 settings, implementation hashes, bead count, temperature and saved factor checksums.
@@ -315,6 +333,12 @@ bp = harmonic_bead_factor(omega_ts_complement, omega_reactant_complement, beta, 
 res = apply_subspace_correction(k_rpmd, corr, standard_error=se_rpmd, beta=beta, bead_factor=bp["factor"])
 ```
 
+For a complete umbrella-free 3-atom (9D Cartesian) molecular script that refines an
+approximate saddle with rigid-body removal, runs 1D MEP + 2D RPH + 9D `anchor = "skeleton"`
+through `RateRun(root=None, ...)` and `run_subspace_pipeline`, and computes
+complement-matched $B_P$, see
+[`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py).
+
 ---
 
 ## 2. Complete parameter and unit reference
@@ -407,7 +431,7 @@ res = apply_subspace_correction(k_rpmd, corr, standard_error=se_rpmd, beta=beta,
 | `.inp` key (`[rate.subspace_correction.validity]`) | `correct.toml` key (`[validity]`) | Type | Default | Allowed values / range | Physical unit & meaning |
 | --- | --- | --- | --- | --- | --- |
 | `unconverged_path` | `unconverged_path` | `str` | `"reject"` | `"reject"`, `"allow"` | — (policy for the `path` gate: both path ends must reach an accepted terminus and 1D reference slice must be free) |
-| `unstable_bath` | `unstable_bath` | `str` | `"reject"` | `"reject"`, `"allow"` | — (policy for the `bath` gate: 1D normal-plane Hessian must have no imaginary mode above `soft_mode_frequency`) |
+| `unstable_bath` | `unstable_bath` | `str` | `"reject"` | `"reject"`, `"allow"` | — (policy for the `bath` gate: complement Hessian along the 1D/RPH path or active 2D `plane` channel must have no imaginary mode above `soft_mode_frequency`) |
 | `outside_grid` | `outside_grid` | `str` | `"reject"` | `"reject"`, `"allow"` | — (policy for the `grid` gate: RPMD estimator outside-grid share $\le \text{max\_outside\_fraction}$) |
 | `max_outside_fraction` | `max_outside_fraction` | `float` | `0.01` | $[0, 1]$ | Dimensionless fraction — upper bound on `grid_exit.estimator_outside_fraction` |
 | `submerged_surface` | `submerged_surface` | `str` | `"reject"` | `"reject"`, `"allow"` | — (policy for the `surface` gate: RPMD dividing surface must not lie $> \text{max\_submerged\_kt}$ below upstream centroid PMF peak) |
@@ -461,12 +485,13 @@ model that fails one is recorded but never applied.
 | `solver_plans.D.status = "memory_limit_exceeded"` | Estimated dense quantum or RPMD task memory exceeds `execution.memory_limit_mb` | Increase `execution.memory_limit_mb` (or reduce `execution.workers` so fewer tasks share node memory), or shrink the 2D grid |
 | `path` fails with `asymptote_not_approached` or `step_collapsed` | Steepest-descent continuation wandered in a flat/noisy long-range tail, left the fitted PES domain, or took too large/small a step | Check PES behaviour at large separation; tune `path.step`, `path.asymptote_tolerance`, or `path.asymptote_patience`; for noisy umbrella centroids use `path.source = "mep"` (the default) |
 | `path` fails with `reactant reference slice ... rule = "not_free"` | The reactant channel is not flat to `quantum.reference_kt` ($0.3\,k_B T$) and Wigner–Kirkwood tolerance `reference_density_tolerance` ($10^{-2}$) over at least 4 grid spacings | Extend the path further into the asymptotic channel (smaller `path.asymptote_tolerance` or smaller `path.reactant_xi` $< 0$ when climbing out of a pre-reaction complex) |
-| `bath` fails on 1D model (`tangent_misaligned` or `ridge`) | A transverse vibrational mode has imaginary frequency $> \text{soft\_mode\_frequency}$ ($50\,\mathrm{cm}^{-1}$) along the 1D path | Keep `dimension = "auto"` (or set `dimension = 2` / `[1, 2]`): the pipeline automatically escalates to 2D (`dimension_escalation`) so the unstable transverse mode enters $S$. If caused by single-precision PES noise on H atoms, increase `hessian_displacement` (e.g. `1e-2` bohr) |
+| `bath` fails on 1D/2D model (`tangent_misaligned`, `complement_unstable`, or `ridge`) | A complement vibrational mode has imaginary frequency $> \text{soft\_mode\_frequency}$ ($50\,\mathrm{cm}^{-1}$) along the 1D/RPH path or inside the active 2D `plane` channel | Keep `dimension = "auto"` (or set `dimension = 2` / `[1, 2]`): on 1D failure the pipeline escalates to 2D (`dimension_escalation`) so the unstable transverse mode enters $S$. If caused by single-precision PES noise on H atoms, increase `hessian_displacement` (e.g. `1e-2` bohr) |
+| `truncation` fails on 2D model (`truncation_quanta < 2.5`) | Energy-truncated DVR walls leave fewer than `min_truncation_quanta` ($2.5\,\hbar\omega_\perp$) transverse quanta above the valley floor at the reference or dividing-surface slice | Set `quantum.truncation_min` and `quantum.dense_limit` to `recommended_truncation_min` ($\sim 6\,\hbar\omega_\perp$) and `recommended_dense_limit` reported in `solver_plans.2.truncation_confinement` |
 | `ribbon` fails on 2D RPH model (`kappa * sigma > 0.5`) | Tight reaction-path bend folds the RPH ribbon coordinates $x = w(s) + q n(s)$ inside the transverse ground-state width | Switch to the fixed-plane 2D model: set `model_2d = "plane"` |
 | `surface` fails (`surface_below_maximum_kt > 1.0`) | Submerged barrier behind an entrance complex lies $> 1\,k_B T$ below the upstream centroid free-energy bottleneck; short-time RPMD traps in the complex | Place the RPMD dividing surface at the free-energy bottleneck reported in `free_energy_bottleneck.maximum_position` (for pure Python models, see `capture_surface()`) |
 | `grid` fails with `dominant: ti` or `dominant: surface` | Constrained TI or dividing-surface ring polymers sampled outside the transverse edge of the 2D grid | Increase `quantum.padding` (default `40.0` $\mathrm{bohr}\cdot\sqrt{m_e}$) to widen the 2D box across the channel |
 | `grid` fails with `dominant: recrossing` | Recrossing trajectories exited where $V_S$ still rises outwards ($> 0.1\,k_B T$ per thermal length) or recrossed the dividing surface after leaving the grid | Extend the box/absorber further along the channel (increase `quantum.product_drop_kt` or decrease `quantum.reference_kt`) |
-| `InputError: ... requires locally sampled umbrella windows` or incomplete `centroid_path.npz` | `[rate.subspace_correction]` was enabled after a checkpoint, or with MetaD/OPES/external PMF | Run umbrella sampling from the start with `rate.subspace_correction.enabled = true` (or `output.centroid_path = true`), or use `pyrpmd subspace-correct` with `path.source = "mep"` / Python API |
+| `InputError: ... requires locally sampled umbrella windows` or incomplete `centroid_path.npz` | Either a non-umbrella `.inp` omitted explicit `mode = "factor_only"` + `path.source = "mep"`, a centroid-based `path.source` lacked `centroid_path.npz`, or a partial `centroid_path.npz` exists on disk (e.g. `centroid_path` enabled mid-run after a checkpoint; any existing `centroid_path.npz` is validated even when `path.source = "mep"`) | If `centroid_path.npz` on disk is incomplete, rerun umbrella sampling from the start in a fresh directory with `rate.subspace_correction.enabled = true` (or `output.centroid_path = true`), or compute $C_S$ via an in-memory `RateRun(root=None, ...)` / Python API. When `centroid_path.npz` is absent, use `path.source = "mep"` (setting both `mode = "factor_only"` and `path.source = "mep"` explicitly on non-umbrella `.inp` files) |
 
 ### Detailed gate mechanics
 
@@ -509,9 +534,14 @@ a wall: such paths used to wander for thousands of steps and end with
 `asymptote_not_approached`, or pass through the well and reach the asymptote on
 its far side. A minimum is judged per side. On the product side it is accepted
 (`accepted: "product_well"`) when it lies at least `quantum.product_drop_kt`
-($15\,k_B T$) below the highest energy on the path: products are committed there,
+($15\,k_B T$) below the highest energy on the path — products are committed there,
 which is all the correction needs, and the 1D model then absorbs products only
-inside the committed part of the well (`models.1.product_absorber`).
+inside the committed part of the well (`models.1.product_absorber`) — or as
+`accepted: "product_asymptote"` when steepest descent stops in a shallow
+asymptotic van der Waals exit well whose approach has already settled within
+`quantum.reference_kt` ($0.3\,k_B T$) of its asymptote (for example thermoneutral
+or weakly exothermic reactions at higher temperature where $15\,k_B T$ exceeds the
+barrier height, while unconverged dimples on the barrier shoulder remain rejected).
 
 On the reactant side a minimum is not an end: both rates are normalized on a
 slice of the *free* reactant channel, which lies beyond the complex. The
@@ -541,23 +571,40 @@ reactant end and the reactant absorber shrinks in front of it
 (`models.1.model_construction.reactant_reference.rule = "free_channel"`); if
 there is no such channel (`"not_free"`), the path gate fails.
 
-**Bath.** A vibrationally adiabatic model needs a bath that is bound in the plane
-normal to the path. A negative normal-plane curvature has no zero-point energy;
-the term is omitted, which lowers $V_S$ exactly where the model has failed.
-Imaginary frequencies below `soft_mode_frequency` ($2.3\times 10^{-4}\,\mathrm{E_h}$, $50\,\mathrm{cm}^{-1}$) are soft
+**Bath.** A vibrationally adiabatic or thermal free-energy model needs an orthogonal
+complement bath that is bound along the active channel. A negative complement curvature
+has no zero-point energy; the term is omitted, which lowers $V_S$ exactly where the model
+has failed. Imaginary frequencies below `soft_mode_frequency`
+($2.3\times 10^{-4}\,\mathrm{E_h}$, $50\,\mathrm{cm}^{-1}$) are soft
 modes — free relative rotations of separating fragments, whose curvature tends
 to zero with either sign; they are counted (`soft_complement_points`) and
-`dropped_zero_point_bound` bounds the omitted energy. Larger ones fail the gate
-and are classified from the vibrational Hessian in the basis of the tangent and
-the normal plane: `tangent_misaligned` (one unstable vibrational mode, the
-reaction mode, leaking into the bath because the path tangent is tilted away
-from it by `tangent_to_lowest_mode_degrees`) or `ridge` (two or more: a
-transverse coordinate is not a bath mode). Either way that coordinate belongs in
-$S$, so `dimension = "auto"` then also builds the 2D model
-(`dimension_escalation`). The finite-difference Hessian displaces the lightest
+`dropped_zero_point_bound` bounds the omitted energy. Larger ones fail the gate:
+along the 1D path they are classified from the vibrational Hessian in the basis of
+the tangent and the normal plane (`tangent_misaligned` when one unstable vibrational
+mode leaks into the bath because the tangent is tilted by `tangent_to_lowest_mode_degrees`,
+or `ridge` when two or more modes are unstable), so `dimension = "auto"` escalates
+to 2D (`dimension_escalation`); in 2D `rph` they are checked along the path orthogonal
+to $(t, n)$, and in 2D `plane` (`project_linear_subspace`) they are checked across the
+active channel (`reference_arc <= s <= absorb_hi` and $V_S \le E_{\mathrm{trunc}}$,
+recording `complement_unstable` or `ridge` while excluding high-energy walls and
+asymptotic free rotations). The finite-difference Hessian displaces the lightest
 atom by `hessian_displacement` ($5\times 10^{-3}\,\mathrm{bohr}$); the former fixed mass-weighted step
 moved hydrogen by $2\times 10^{-5}\,\mathrm{bohr}$, where the gradient difference of a soft mode is
 comparable to the evaluation noise of a fitted potential.
+
+**Truncation.** In energy-truncated 2D/3D DVR models, removed grid points act as infinite
+hard walls around the reaction valley. At low temperature, default `truncation_kt = 30.0`
+with `truncation_min = 0.0` can leave barely one transverse quantum above `energy_floor`
+(for 200 K H + H₂ on BKMP2, $30\,k_B T \approx 0.019\,\mathrm{E_h}$ leaves $1.04\,\hbar\omega_\perp$
+at the dividing surface and underestimates the 2D quantum rate by $> 7\times$). Both
+`quantum_solver_plan()` and `exact_quantum_rate()` compare the truncation margin at the
+reactant reference and dividing-surface slices against the local channel-normal frequency
+$\omega_\perp$ and populate `truncation_confinement`: if `truncation_quanta` falls below
+`min_truncation_quanta` (`2.5`), the `truncation` gate rejects the model before solving and
+reports `required_truncation_min` ($2.5\,\hbar\omega_\perp$), `recommended_truncation_min`
+($6\,\hbar\omega_\perp$), `required_dense_limit`, and `recommended_dense_limit`. When
+`dimension = "auto"` and curvature $\times$ width requires a 2D subspace, a 2D `truncation`
+failure blocks falling back to 1D rather than silently applying an inadequate 1D factor.
 
 **Grid.** Outside its grid a gridded $V_S$ is a constant with zero force.
 `spline_outside_fraction` counts every gradient evaluation — rejected HMC
@@ -601,7 +648,7 @@ stops at the first failed task; its checkpoints keep the completed ones.)
 When a gate fails, `C_S_Dd.json` carries `valid: false`, `factor: null`, the
 ratio as `diagnostic_factor`, the gate record in `validity` and both component
 rate results; `apply_subspace_correction` refuses it. With `on_invalid = "stop"`
-a model whose `path`, `bath` or `ribbon` gate fails is not solved at all. If no model passes,
+a model whose `path`, `bath`, `truncation` or `ribbon` gate fails is not solved at all. If no model passes,
 no corrected rate is written (a corrected rate left by an earlier run is
 removed), `status.json` of the native stage carries the report status, and
 `pyrpmd subspace-correct` exits nonzero. The status says why:
@@ -874,7 +921,7 @@ executes six stages and writes every intermediate quantity to `subspace_pipeline
      to adiabatic modes as in 1D. The box runs from the reactant reference slice (the end of
      the flat channel that starts at the reactant end, as in 1D) to two de Broglie
      wavelengths past the product absorber; axis 0 bisects the path direction at the
-     reference slice and at the barrier, and the path must advance along it through the box.
+     reference slice and at the product absorber, and the path must advance along it through the box.
      The default spacing is a third of the narrowest width of the $n$ mode on both axes.
      Validated against exact full-dimensional quantum and RPMD rates on 2D, 3D and rotated 8D
      model potentials ([docs/validation/2026-11-13-subspace-rph-2d](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/validation/2026-11-13-subspace-rph-2d/README.md)): both 2D
@@ -1051,10 +1098,14 @@ full-system instanton relative to the bare-potential skeleton $S^0$ (`SubspaceMo
 - **Instanton skeleton anchor on 2D valleys (M1–M4) and 6D–10D complex PESs:**
   [docs/validation/2026-11-14-subspace-instanton-anchor](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/validation/2026-11-14-subspace-instanton-anchor/README.md)
   and [The instanton anchor](subspace-instanton-anchor.md).
+- **Umbrella-free 9D Cartesian molecular TS $\to C_S, B_P$ and 200 K 3D/9D BKMP2 $\mathrm{H + H_2}$ benchmark:**
+  [`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py)
+  ([README](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/README.md)) and
+  [`benchmarks/h3_subspace`](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/h3_subspace/README.md).
 - **Unit tests (`tests/test_subspace_*.py`, `tests/test_rate_subspace.py`):** Check the exact solver
   against the analytic Eckart transmission, the iterative route against the dense route, a separable
   2D rate against its 1D rate, single-bead RPMD against classical TST, the projections against
-  analytic adiabatic potentials, all six validity gates, and the provenance and temperature checks of
+  analytic adiabatic potentials, all seven validity gates, and the provenance and temperature checks of
   `correct_rate_run`.
 
 [Quantum correction](quantum-correction.md) covers response-level (spectral) corrections, the
