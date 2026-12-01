@@ -177,14 +177,14 @@ to choose lengths, replicas, bead number and uncertainty precision for the actua
 
 | Section | Used by | Main fields |
 | --- | --- | --- |
-| `[system]` | All except `pcet` | `geometry`, `transition_state`, `reactants`, `separation`, `symbols`, `masses`, `masses_amu`, `isotopes`, `geometry_unit`, `fragments`, `charge`, `multiplicity`, `cell`, `cell_unit`, `pbc`, `fixed_atoms` |
+| `[system]` | All except `pcet` | `geometry`, `transition_state`, `reactant`, `product`, `reactants`, `separation`, `symbols`, `masses`, `masses_amu`, `isotopes`, `geometry_unit`, `fragments`, `charge`, `multiplicity`, `cell`, `cell_unit`, `pbc`, `fixed_atoms`, `bond_constraints` |
 | `[potential]` | All except `pcet` | `provider`, `factory`, `library`, `manifest`, `params`, `units`, `derivative`, `device`, `abi_version`, `periodic`, `virial`, …; see [Potentials](potentials.md) |
 | `[dynamics]`, `[sampling]`, `[parallel]` | All except `pcet` | See above and [Execution and parallelism](execution.md); `sampling.engine="native"` with `thermostat_params` selects the C++ PIMD driver (`pimd` only, see [Materials and surfaces](periodic.md#native-pimd-engine)) |
 | `[[cvs]]`, `[analysis]` | All FES methods; `rate`, `network`, `site_rate`, `surface_rate` | CV definitions and reconstruction settings; see below |
 | `[umbrella]` | Umbrella FES; `rate`, `network`, `site_rate`, `surface_rate` | Window centers and stiffness; `[fes.umbrella]` is the nested FES form |
 | `[reaction]` | `rate` (`drpmd` may use `electronic_weight`) | `fragments`, `forming_bonds`, `breaking_bonds`, `rinf`, `symmetry_factor`, `equivalent_paths`; `entry_side` picks one TS descent direction; `preparation` tunes the TS Hessian/descent (`gradient_tolerance`, `hessian_step`, `displacement`, `trace_step`, `trace_steps`, `bond_scale`) |
-| `[rate]` | `rate` | `pmf_method`, `dividing_surface`, `pmf_search_range`, `compare_ui`, optional `pmf_source`; see [PMF sources](../enhanced-sampling.md#choosing-a-pmf-source-for-rate) |
-| `[rate.subspace_correction]` | `rate` (local umbrella PMF) | Optional 1D/2D subspace quantum rate correction $C_S$: `enabled`, `mode`, `dimension`, `environment`, `model_2d`, `anchor`, `curvature`, `zero_point`, `path`, `quantum`, `rpmd`, `validity`, `execution`; see [Subspace rate correction](../subspace-correction.md) |
+| `[rate]` | `rate` | `pmf`, `auto`, `pmf_method`, `dividing_surface`, `pmf_search_range`, `compare_ui`, optional `pmf_source`; see [PMF sources](../enhanced-sampling.md#choosing-a-pmf-source-for-rate) and [Automatic rate](../automatic-rate.md) |
+| `[rate.subspace_correction]` | `rate` (local umbrella PMF, or `mode="factor_only"` with `path.source="mep"`) | Optional 1D/2D subspace quantum rate correction $C_S$: `enabled`, `mode`, `dimension`, `environment`, `model_2d`, `anchor`, `curvature`, `zero_point`, `path`, `quantum`, `rpmd`, `validity`, `execution`; see [Subspace rate correction](../subspace-correction.md) |
 | `[recrossing]` | `rate`, `network`, `site_rate`, `surface_rate` | Parent count, parent interval, child pairs, child time, bootstrap; `dynamics="trpmd"` with `friction_scale`, `child_batch_pairs` for batched children; see [TRPMD](../trpmd-spectroscopy.md) and [Trajectory batching](../batched-dynamics.md) |
 | `[collision]`, `[outcomes]` | `drpmd` | Launch distribution, `energy`, `bmax`, total trajectories, `max_time`; product classification (`factory`, `channels`, `bond_cutoffs`, `exit_distance`, `persistence`, `check_interval`) |
 | `[nonadiabatic]` | `drpmd` (experimental NRPMD); `nonadiabatic` | `method`, `nstates`, `initial_state`, `state_labels`, `initialization`, `asymptotic_coupling_tolerance`; see [Nonadiabatic NRPMD](nonadiabatic.md) and [Population workflow](../nonadiabatic-workflow.md) |
@@ -215,8 +215,8 @@ Use `task="fes"` and select `method="umbrella"`, `"metadynamics"`, `"opes"`, `"a
 `"steered"` or `"ves"` under `[fes]`. The default is `umbrella`. Common `cvs`, `sampling` and
 `analysis` settings may be placed under `fes` or at the top level; each section must appear in only
 one place. Keep bias parameters in the selected method's table. Tables for inactive methods are
-rejected, including empty tables. Umbrella and MetaD support 1–3 CV dimensions; OPES, ABF, eABF and
-VES support 1–2; steered MD supports 1–3. See the [unified FES guide](../enhanced-sampling.md) and
+rejected, including empty tables. Umbrella and MetaD support 1–3 CV dimensions; OPES, ABF, eABF,
+steered MD and VES support 1–2. See the [unified FES guide](../enhanced-sampling.md) and
 [extended sampling guide](../tier2-sampling.md) for complete examples and the common output format.
 
 The old `task="metadynamics"` and `task="opes"` spellings remain accepted with a
@@ -277,11 +277,11 @@ the unit of **numerical** umbrella centers and analysis ranges; CVs compute in a
 | `distance` | `atoms=[i,j]` | bohr | Interatomic distance on unwrapped geometry |
 | `angle` | `atoms=[i,j,k]` (j is the vertex) | radian | Three distinct atoms; the derivative is undefined at a linear geometry |
 | `bond_difference` (alias `difference`) | `atoms=[i,j,k]` or `bonds=[[i,j],[k,l]]` | bohr | $r_{ij}-r_{jk}$ or $r_{ij}-r_{kl}$, e.g. a proton-transfer coordinate |
-| `dihedral`, `periodic_dihedral` | `atoms=[i,j,k,l]` | radian | Four-atom torsion angle in $(-\pi,\pi]$ (unwrapped or minimum-image); see [Extended CVs](../tier2-sampling.md) |
-| `coordination`, `periodic_coordination` | `group_a`, optional `group_b`, `r0`; optional `exponent=6` | dimensionless | Smooth rational coordination number $\sum (1-(r/r_0)^n)/(1-(r/r_0)^{2n})$ |
-| `rmsd` | `reference`; optional `atoms`, `weights`, `align="optimal"\|"none"` | bohr | Kabsch-aligned or unaligned root-mean-square deviation |
-| `path` | `references`, `path_lambda`; optional `scale`, `component="both"\|"s"\|"z"`, `atoms`, `weights`, `align` | dimensionless (`s`), bohr² (`z`) | Branduardi path collective variables $(s,z)$ |
-| `torchscript` | `model`; optional `dimension=1`, `units`, `periods`, `device="cpu"` | Declared `units` (default bohr) | Exported TorchScript / [mlcolvar](../mlcolvar.md) CV with autograd Jacobian |
+| `dihedral`, `periodic_dihedral` | `atoms=[i,j,k,l]` | radian | Four-atom torsion angle in $[-\pi,\pi]$ (unwrapped or minimum-image); see [Extended CVs](../tier2-sampling.md) |
+| `coordination`, `periodic_coordination` | `group_a`, optional `group_b`, `r0`; optional `exponent=6` | dimensionless | Smooth rational $n:2n$ coordination switch $\sum 1/(1+(r/r_0)^n)$ (even `exponent` $\ge 2$) |
+| `rmsd` | `reference`; optional `atoms`, `weights`, `align="optimal"\|"center"\|"none"` | bohr | Kabsch-aligned, translation-centered or unaligned root-mean-square deviation |
+| `path` | `references`, `path_lambda`; optional `scale`, `component="both"\|"s"\|"z"`, `atoms`, `weights`, `align` | dimensionless (`s` and `z`) | Branduardi path collective variables $(s,z)$ using `MSD / scale²` |
+| `torchscript` | `model`; optional `dimension=1`, `units`, `periods`, `device="cpu"` | Declared `units` (default `dimensionless`) | Exported TorchScript / [mlcolvar](../mlcolvar.md) CV with autograd Jacobian |
 | `cartesian` | `atom`, `axis` as `x`/`y`/`z` or 0/1/2 | bohr | Model systems and restrained sampling |
 | `com_distance` | Optional `fragments`, defaults to the system fragments | bohr | Distance between fragment centers of mass; molecular systems only |
 | `rpmdrate` (alias `rpmdrate_xi`) | `forming_bonds`, `breaking_bonds`, `rinf` | dimensionless | RPMDrate reaction coordinate of the rate workflow; molecular systems only |
@@ -336,10 +336,10 @@ different dimensions, write each entry as a string with units.
 | `pyrpmd nonadiabatic-rate INPUT` | Run a signed thermal NRPMD population-rate workflow | `--output DIR` (required); see [Direct nonadiabatic data and rates](../tier2-nonadiabatic.md) |
 | `pyrpmd project DIR` | Boltzmann-marginalize a saved CV-density FES onto fewer CVs | `--axes 0 1` (retained, zero based, required), `--selection mask.npy`, `--output DIR` (required) |
 | `pyrpmd study INPUT` | Temperature/isotope and numerical-convergence scans of an existing rate job | `--plan` (list cases without dynamics), `--output DIR`, `--resume`; see [Rate studies](../rate-studies.md) |
-| `pyrpmd instanton INPUT` | Multidimensional ring-polymer instanton rate, action splitting or TST/Wigner/Eckart cross-checks from cached Hessians | `--output FILE`; see [Low-temperature cross-checks](../low-temperature.md) |
-| `pyrpmd vtst INPUT` | Variational transition-state theory (CVT) and small-curvature tunnelling (SCT) along a minimum-energy path | `--output FILE`, `--temperature`, MEP/Hessian/symmetry options; see [VTST and SCT](../vtst.md) |
+| `pyrpmd instanton INPUT` | Deterministic ring-polymer instanton thermal-rate, ground-splitting or golden-rule convergence studies | Python `.py` `build()` input; `--output FILE`; see [Low-temperature cross-checks](../low-temperature.md) |
+| `pyrpmd vtst INPUT` | Minimum-energy-path TST, variational TST (CVT), ZCT and small-curvature tunnelling (SCT) comparison rates | `--output DIR` (required), `--temperature`, MEP/Hessian/symmetry options; see [VTST and SCT](../vtst.md) |
 | `pyrpmd import-rpmdrate INPUT` | Convert a trusted RPMDrate Python rate input into a PyRPMD directory without loading its PES | `--temperature K`, `--beads P`, `--output DIR` (all required), `--pes-module PATH`, `--allow-unmapped`; see [RPMDrate import](../rpmdrate-import.md) |
-| `pyrpmd precision SUBCOMMAND` | Precision-targeted rate campaign planner and resumable ledger (`plan`, `init`, `status`, `run`, `pause`, `resume`, `seal`, `add-budget`, `export`) | See [Precision rate planning](../rate_precision.md) |
+| `pyrpmd precision SUBCOMMAND` | Precision-driven thermal rate campaign planner, metered executor and ledger (`plan`, `run`, `status`) | `plan INPUT --spec FILE --output DIR`, `run DIR [--max-jobs N]`, `status DIR`; see [Precision rate planning](../rate_precision.md) |
 | `pyrpmd checkpoint FILE` | Verify a checkpoint container | `--require-integrity` rejects legacy containers without checksums |
 | `pyrpmd info` | Show version, native capabilities, tasks, integrators and initial ensembles | |
 | `pyrpmd pes build/inspect/check` | Build and test C ABI potentials | See [Potentials](potentials.md) |

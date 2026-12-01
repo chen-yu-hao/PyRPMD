@@ -16,6 +16,7 @@ from pyrpmd.analysis.fes_result import FESResult, write_fes_result
 from pyrpmd.cli import parser as build_cli_parser
 from pyrpmd.input_fes import _FES_METHODS
 from pyrpmd.input_schema import TASKS
+from pyrpmd.input_subspace import _VALIDITY as _SUBSPACE_VALIDITY_KEYS
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -94,17 +95,32 @@ def test_every_sphinx_included_english_doc_is_in_toctree_without_orphan_header()
 
 def test_cli_subcommands_are_documented_in_both_manuals():
     cli_parser = build_cli_parser()
-    subcommands = sorted(
+    subparsers_action = next(
+        action for action in cli_parser._actions if isinstance(action, argparse._SubParsersAction)
+    )
+    subcommands = sorted(subparsers_action.choices)
+    assert subcommands
+
+    precision_parser = subparsers_action.choices["precision"]
+    precision_subcommands = sorted(
         choice
-        for action in cli_parser._actions
+        for action in precision_parser._actions
         if isinstance(action, argparse._SubParsersAction)
         for choice in action.choices
     )
-    assert subcommands
+    assert precision_subcommands == ["plan", "run", "status"]
+
     for manual in (DOCS / "manual/input.md", ZH_DOCS / "manual/input.md"):
         text = manual.read_text(encoding="utf-8")
         missing = [cmd for cmd in subcommands if f"`pyrpmd {cmd}" not in text]
         assert missing == [], f"{manual.relative_to(ROOT)} omits CLI subcommands: {missing}"
+
+        precision_lines = [line for line in text.splitlines() if "`pyrpmd precision" in line]
+        assert len(precision_lines) == 1
+        for sub in precision_subcommands:
+            assert f"`{sub}`" in precision_lines[0]
+        for stale in ("init", "pause", "resume", "seal", "add-budget", "export"):
+            assert f"`{stale}`" not in precision_lines[0]
 
 
 def test_tasks_and_fes_methods_are_documented_in_both_manuals():
@@ -141,3 +157,22 @@ def test_fes_csv_columns_match_results_manuals(tmp_path):
         text = manual.read_text(encoding="utf-8")
         missing = [col for col in non_cv_columns if f"`{col}`" not in text]
         assert missing == [], f"{manual.relative_to(ROOT)} omits fes.csv columns: {missing}"
+
+
+def test_subspace_validity_keys_are_documented_in_both_guides():
+    expected = sorted(_SUBSPACE_VALIDITY_KEYS)
+    for guide in (DOCS / "subspace-correction.md", ZH_DOCS / "subspace-correction.md"):
+        text = guide.read_text(encoding="utf-8")
+        missing = [key for key in expected if f"`{key}`" not in text]
+        assert missing == [], f"{guide.relative_to(ROOT)} omits subspace validity keys: {missing}"
+
+
+def test_chinese_docs_contain_no_japanese_kana():
+    kana = re.compile(r"[\u3040-\u30ff]")
+    targets = [ROOT / "README.zh-CN.md", *sorted(ZH_DOCS.rglob("*.md"))]
+    offenders = [
+        p.relative_to(ROOT).as_posix()
+        for p in targets
+        if kana.search(p.read_text(encoding="utf-8"))
+    ]
+    assert offenders == [], f"Chinese docs contain Japanese kana: {offenders}"

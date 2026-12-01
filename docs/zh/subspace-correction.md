@@ -24,8 +24,8 @@ $$
 | 使用场景 | 推荐入口 | 是否需要全维伞抽样？ | 核心命令 / API |
 | --- | --- | --- | --- |
 | **A. 随 `rate` 一步运行子空间修正** | `.inp` 中配置 `[rate.subspace_correction]` | 需要（本地 `umbrella` PMF；解析输入时自动开启 `output.centroid_path = true`） | `pyrpmd run calculation.inp` |
-| **B. 对已有 `rate` 运行做后处理或重调参数** | `.inp` 加 `--stage subspace`，或独立运行 `pyrpmd subspace-correct correct.toml` | 需要已保存的 `rate` 目录（使用质心路径或 `--stage subspace` 时须含 `output.centroid_path = true`；`path.source = "mep"` 也可直接由保存的鞍点与 PES 构建 IRC） | `pyrpmd run calculation.inp --stage subspace` 或 `pyrpmd subspace-correct correct.toml` |
-| **C. 纯 Python API 无伞抽样计算 $C_S$（或用于 `surface_rate` / 自定义模型）** | `pyrpmd.analysis` Python API | 不需要（直接由 $V$、$\nabla V$ 与鞍点/路径构造 $H_S$） | `project_linear_subspace`、`project_path_subspace`、`subspace_correction`、`correct_rate_run` |
+| **B. 对已有 `rate` 运行做后处理或重调参数** | `.inp` 加 `--stage subspace`，或独立运行 `pyrpmd subspace-correct correct.toml` | 需要已保存的 `rate` 目录（使用质心路径时须含 `output.centroid_path = true`；`path.source = "mep"` 可直接由保存的鞍点与 PES 构建 IRC） | `pyrpmd run calculation.inp --stage subspace` 或 `pyrpmd subspace-correct correct.toml` |
+| **C. 纯 Python API 无伞抽样计算 $C_S$（或用于 `surface_rate` / 自定义模型）** | `pyrpmd.analysis` Python API | 不需要（直接由 $V$、$\nabla V$ 与鞍点/路径构造 $H_S$） | `project_linear_subspace`、`project_path_subspace`、`subspace_correction`、`run_subspace_pipeline`（`RateRun(root=None, ...)`）、`correct_rate_run` |
 
 (optional-native-rate-stage)=
 ### 场景 A：原生 `rate` 内置子空间阶段（单份 `.inp` 一步运行）
@@ -68,7 +68,9 @@ seed = 17
 # 有效性门禁（下方显示默认值）。设为 "allow" 会显式覆写并记录到报告中。
 [rate.subspace_correction.validity]
 unconverged_path = "reject"   # 反应物与产物两侧路径延拓均须到达可接受终点
-unstable_bath = "reject"      # 1D 路径模型的法平面横向 Hessian 必须稳定
+unstable_bath = "reject"      # 路径沿途或 2D plane 有效区域内的补空间横向 Hessian 必须稳定
+tight_truncation = "reject"   # 2D 能量截断 DVR 须保留 >= min_truncation_quanta 倍横向振动量子
+min_truncation_quanta = 2.5
 outside_grid = "reject"       # RPMD 估计量采样必须留在 V_S 网格内部
 max_outside_fraction = 0.01
 submerged_surface = "reject"  # RPMD 分割面必须是质心自由能瓶颈（不可深陷于入口络合物下方）
@@ -86,21 +88,20 @@ pyrpmd run calculation.inp --stage subspace
 pyrpmd run calculation.inp --resume
 ```
 
-完整可运行的教学输入见 [`examples/rate/subspace.inp`](../../examples/rate/subspace.inp)。
-`enabled` 默认为 `false`；设为 `true` 时，输入解析器会在伞抽样开始**之前**自动开启
+完整可运行的 200 K 低温隧穿教学输入见 [`examples/rate/subspace.inp`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/rate/subspace.inp)。
+`enabled` 默认为 `false`；在伞抽样 `rate` 输入中设为 `true` 时，输入解析器会在伞抽样开始**之前**自动开启
 `output.centroid_path = true`。PMF 与回穿阶段继续使用原有的原生速率执行器与后端；随后的子空间求解在
 root rank 上运行一次，调用 SciPy/NumPy 精确量子求解器与子空间 RPMD 求解器。
 
-`mode = "apply"` 计算修正因子 $C_S$ 并乘上已保存的全维 RPMD 速率估计；
-`mode = "factor_only"` 计算相同的量子/RPMD 比值，但不要求全维速率已发布，也不写出修正后速率文件（它仍需要已保存的体系/PES 与完整窗口质心矩，并非免采样的纯过渡态计算；在完整 `run` 中不会跳过常规速率采样阶段，若已有采样数据请加 `--stage subspace`）。
+`mode = "apply"` 在启动路径和网格构建前会先做预检（`check_correctable_rate_run`），确认已保存运行包含非空的 RPMD 速率估计，随后计算修正因子 $C_S$ 并乘上该估计（独立命令 `pyrpmd subspace-correct` 同样执行该预检）；
+`mode = "factor_only"` 计算相同的量子/RPMD 比值，但不要求全维速率非空，也不写出修正后速率文件：使用默认的 `path.source = "mep"` 时仅需已保存的体系、PES 与鞍点，而质心类路径来源另需完整的 `centroid_path.npz` 统计矩（在完整 `run` 中 `factor_only` 不会跳过常规速率采样阶段，若已有保存数据请加 `--stage subspace`；若无需任何 `rate` 目录直接由鞍点和 PES 算 $C_S$，见场景 C 与 [`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py)）。
 
 温度、珠子数、原子质量、PES 与输出目录全部从主 `rate` 任务自动继承。`[rate.subspace_correction.path]`、
 `.quantum` 与 `.rpmd` 中的有量纲数值一律采用**裸原子单位**，不支持带单位字符串。原生 `.rpmd.windows`
 为整数窗口数（至少为 4）。子空间表拒绝未知字段，且不接受 `source`、`output` 或独立的 `nbeads`。路径环境可选
 `frozen`、`adiabatic` 与 `free_energy`（`relaxed` 仅在 Python API 线性子空间投影中提供）。
 
-原生集成支持使用**本地伞抽样 PMF** 的气相 `task = "rate"`（含独立的 `[rate.pmf]` 伞抽样阶段），拒绝外部 PMF、
-metadynamics 和 OPES（因其不含窗口质心统计矩）。`surface_rate` 与 `extend` 扩展代次不支持该原生阶段，请使用场景 C（Python API）。
+原生集成支持使用**本地伞抽样 PMF** 的气相 `task = "rate"`（含独立的 `[rate.pmf]` 伞抽样阶段），并在 `mode = "factor_only"` 且 `path.source = "mep"` 时也允许外部 PMF、metadynamics 和 OPES（其余模式或质心路径来源拒绝非伞抽样 PMF，因其不含窗口质心统计矩）。`surface_rate` 与 `extend` 扩展代次不支持该原生阶段，请使用场景 C（Python API）。
 
 #### 输出文件、续跑与异常处理
 
@@ -112,9 +113,9 @@ metadynamics 和 OPES（因其不含窗口质心统计矩）。`surface_rate` �
 - `rate_quantum_corrected.json`（`mode = "apply"` 时生成）：修正后的速率点估计、可发布速率（当源速率可发布时）、合成标准误差及源数据文件的 SHA-256 校验值。
 
 完整运行返回值与 `results/summary.json` 会附加 `subspace_correction` 状态记录，不会覆盖原始速率字段；根目录下的
-`summary.json`、PMF、回穿文件、manifest 与已保存输入均不会被改写。`--stage subspace` 仅向 `RUN/subspace` 写入，若此前完整运行留下了旧状态，以最新的 `RUN/subspace/status.json` 为准。
+`summary.json`、PMF、回穿文件、manifest 与已保存输入均不会被改写。`--stage subspace`（或 `pyrpmd subspace-correct`）仅向 `RUN/subspace` 写入；运行 `pyrpmd analyze RUN`（`analyze_run`）时会在不修改已保存摘要文件的前提下动态附加最新的后处理 `subspace_correction` 状态（`status.json` 或 `subspace_pipeline.json`）与有效的 `quantum_corrected_rate`（`rate_quantum_corrected.json`），并自动过滤失败重试或切换 `factor_only` 后遗留的陈旧修正文件。
 
-修改子空间网格、维度或子空间采样控制不会改变主任务的 RPMD 物理指纹（`physics_fingerprint`）。只要解析后的物理配置一致且 PES/模型文件哈希未变，即可直接编辑 `.inp` 并运行 `--stage subspace`。`--stage subspace` 会在调用 PES 前校验保存的输入与 manifest 身份，拒绝修改过温度、珠子数、反应定义、主采样预算或体系的输入，且与 `--resume` 及热启动选项互斥。若缺失窗口质心矩或窗口未采样完，必须重新执行伞抽样；在检查点之后才打开开关无法补全早期窗口统计量。
+修改子空间网格、维度或子空间采样控制不会改变主任务的 RPMD 物理指纹（`physics_fingerprint`）。只要解析后的物理配置一致且 PES/模型文件哈希未变，即可直接编辑 `.inp` 并运行 `--stage subspace`。`--stage subspace` 会在调用 PES 前校验保存的输入与 manifest 身份，拒绝修改过温度、珠子数、反应定义、主采样预算或体系的输入，且与 `--resume` 及热启动选项互斥。使用默认 `path.source = "mep"` 时，即使没有 `centroid_path.npz` 也可直接由保存的鞍点与 PES 构建 IRC；若选用质心类路径来源（`path.source != "mep"`），则必须具备完整的伞抽样窗口质心矩。
 
 原生阶段的 `reuse = true` 会同时校验源数据文件哈希、数值参数、实现代码哈希、珠子数、温度与已保存因子校验和；任何参数变更或记录损坏都会触发重算，绝不仅凭温度相同就复用旧结果。复用因子时仍会重建/检查路径并将其应用到当前保存的速率估计上。
 
@@ -225,6 +226,8 @@ bp = harmonic_bead_factor(omega_ts_complement, omega_reactant_complement, beta, 
 res = apply_subspace_correction(k_rpmd, corr, standard_error=se_rpmd, beta=beta, bead_factor=bp["factor"])
 ```
 
+完整的免伞抽样三原子（9D 笛卡尔）分子脚本见 [`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py)：演示剔除刚体模式的 P-RFO 鞍点精修、通过 `RateRun(root=None, ...)` 与 `run_subspace_pipeline` 运行 1D MEP + 2D RPH + 9D `anchor = "skeleton"`，以及计算正交补空间匹配的 $B_P$。
+
 ---
 
 ## 2. 完整参数与单位速查表
@@ -317,7 +320,7 @@ res = apply_subspace_correction(k_rpmd, corr, standard_error=se_rpmd, beta=beta,
 | `.inp` 键名 (`[rate.subspace_correction.validity]`) | `correct.toml` 键名 (`[validity]`) | 类型 | 默认值 | 允许取值 / 范围 | 精确物理单位与含义 |
 | --- | --- | --- | --- | --- | --- |
 | `unconverged_path` | `unconverged_path` | `str` | `"reject"` | `"reject"`, `"allow"` | —（`path` 门禁策略：反应物/产物延拓均须到达可接受终点，且 1D 反应物参考切片须位于自由通道） |
-| `unstable_bath` | `unstable_bath` | `str` | `"reject"` | `"reject"`, `"allow"` | —（`bath` 门禁策略：1D 路径法平面 Hessian 不得出现高于 `soft_mode_frequency` 的虚频） |
+| `unstable_bath` | `unstable_bath` | `str` | `"reject"` | `"reject"`, `"allow"` | —（`bath` 门禁策略：1D/RPH 路径沿途或 2D `plane` 有效反应区域内的补空间横向 Hessian 不得出现高于 `soft_mode_frequency` 的虚频） |
 | `outside_grid` | `outside_grid` | `str` | `"reject"` | `"reject"`, `"allow"` | —（`grid` 门禁策略：RPMD 估计量越出 $V_S$ 网格边界的比例须 $\le \text{max\_outside\_fraction}$） |
 | `max_outside_fraction` | `max_outside_fraction` | `float` | `0.01` | $[0, 1]$ | 无量纲比例 — `grid_exit.estimator_outside_fraction` 的最大允许上限 |
 | `submerged_surface` | `submerged_surface` | `str` | `"reject"` | `"reject"`, `"allow"` | —（`surface` 门禁策略：RPMD 分割面不得低于上游质心自由能最高点超过 `max_submerged_kt`） |
@@ -368,12 +371,13 @@ res = apply_subspace_correction(k_rpmd, corr, standard_error=se_rpmd, beta=beta,
 | `solver_plans.D.status = "memory_limit_exceeded"` | 稠密量子或子空间 RPMD 任务的预估峰值内存超出 `execution.memory_limit_mb` | 调大 `execution.memory_limit_mb`（或减小 `execution.workers` 使单节点同时运行的任务数减少），或按 `recommendations` 缩小 2D 网格 |
 | `path` 门禁失败：`asymptote_not_approached` 或 `step_collapsed` | 最速下降延拓在长程渐近尾部徘徊、跑出拟合势能面定义域，或步长在急转弯处折半至崩溃 | 检查势能面在远区的平滑性；调整 `path.step`、`path.asymptote_tolerance` 或 `path.asymptote_patience`；若原用了含噪伞质心路径，改用默认的 `path.source = "mep"` |
 | `path` 门禁失败：`reactant reference slice ... rule = "not_free"` | 反应物端不存在长度至少 4 个网格间距、势能变化 $\le \text{reference\_kt}$（$0.3\,k_B T$）且 Wigner–Kirkwood 密度偏差 $\le \text{reference\_density\_tolerance}$（$10^{-2}$）的平坦自由通道 | 将反应物路径继续向渐近自由区延伸（减小 `path.asymptote_tolerance`，或在含反应物前驱络合物时将 `path.reactant_xi` 设为更小的负值） |
-| 1D 模型 `bath` 门禁失败（`tangent_misaligned` 或 `ridge`） | 沿 1D 路径存在虚频高于 `soft_mode_frequency`（$50\,\mathrm{cm}^{-1}$）的法平面横向振动模式 | 保持 `dimension = "auto"`（或设为 `2` / `[1, 2]`）：流水线会自动触发维度升级（`dimension_escalation`）把失稳横向坐标纳入 2D 子空间 $S$。若由单精度拟合势在 H 原子上的差分噪声引起，可适当增大 `hessian_displacement`（如 `1e-2` bohr） |
+| 1D/2D 模型 `bath` 门禁失败（`tangent_misaligned`、`complement_unstable` 或 `ridge`） | 沿 1D/RPH 路径或 2D `plane` 有效反应区域内存在虚频高于 `soft_mode_frequency`（$50\,\mathrm{cm}^{-1}$）的补空间振动模式 | 保持 `dimension = "auto"`（或设为 `2` / `[1, 2]`）：1D 失稳时流水线会自动触发维度升级（`dimension_escalation`）把失稳横向坐标纳入 2D 子空间 $S$。若由单精度拟合势在 H 原子上的差分噪声引起，可适当增大 `hessian_displacement`（如 `1e-2` bohr） |
+| 2D 模型 `truncation` 门禁失败（`truncation_quanta < 2.5`） | 能量截断 DVR 硬壁在反应物参考切片或分割面势谷底上方保留的截断裕度不足 `min_truncation_quanta`（$2.5\,\hbar\omega_\perp$） | 按 `solver_plans.2.truncation_confinement` 报告的 `recommended_truncation_min`（约 $6\,\hbar\omega_\perp$）和 `recommended_dense_limit` 调大 `quantum.truncation_min` 与 `quantum.dense_limit` |
 | 2D RPH 模型 `ribbon` 门禁失败（`kappa * sigma > 0.5`） | 反应路径在鞍点附近急剧转弯，曲率半径 $1/\kappa$ 进入横向基态波函数宽度 $\sigma_\perp = 1/\sqrt{2\omega_n}$ 内部，导致 RPH 坐标折叠 | 改用固定过渡态平面模型：设置 `model_2d = "plane"` |
 | `surface` 门禁失败（`surface_below_maximum_kt > 1.0`） | 淹没势垒（submerged barrier）位于入口离子–偶极络合物后方，其质心自由能比入口通道自由能瓶颈低 $1\,k_B T$ 以上，短时回穿轨迹陷在络合物内 | 将 RPMD 分割面移至门禁报告的自由能瓶颈位置 `free_energy_bottleneck.maximum_position`（纯 Python 模型可使用 `capture_surface()`） |
 | `grid` 门禁失败且 `dominant: ti` 或 `dominant: surface` | 受约束 TI 或分割面上的环聚合物珠子越出了 2D 网格的横向边界 | 增大 `quantum.padding`（默认 `40.0` $\mathrm{bohr}\cdot\sqrt{m_e}$）以拓宽垂直于反应通道方向的盒子宽度 |
 | `grid` 门禁失败且 `dominant: recrossing` | 回穿轨迹在势能仍向外上升（斜率 $> 0.1\,k_B T / \text{热波长}$）处离开网格，或离开网格后又折返穿过分割面 | 沿反应通道方向延伸盒子或调整吸收势起点（调大 `quantum.product_drop_kt` 或调小 `quantum.reference_kt`） |
-| 报 `InputError: ... requires locally sampled umbrella windows` 或 `centroid_path.npz` 不完整 | 在检查点续跑时才中途开启 `[rate.subspace_correction]`，或主任务使用了 MetaD/OPES/外部 PMF | 从头运行带 `rate.subspace_correction.enabled = true`（或 `output.centroid_path = true`）的伞抽样；或者改用 `path.source = "mep"` 的 `pyrpmd subspace-correct` / Python API |
+| 报 `InputError: ... requires locally sampled umbrella windows` 或 `centroid_path.npz` 不完整 | 在缺少完整 `centroid_path.npz` 统计矩的情况下请求了质心类 `path.source`（或在非伞抽样 PMF 上使用 `mode = "apply"`） | 从头运行带 `rate.subspace_correction.enabled = true`（或 `output.centroid_path = true`）的伞抽样；或者改用 `path.source = "mep"`（配合 `--stage subspace`、`pyrpmd subspace-correct`、`mode = "factor_only"` 或 Python API） |
 
 ### 各门禁的物理机制详解
 
@@ -384,18 +388,20 @@ res = apply_subspace_correction(k_rpmd, corr, standard_error=se_rpmd, beta=beta,
 **`path`（反应路径与参考切片门禁）。** 路径延拓默认不设步数上限：渐近区有多远完全由势能面决定（例如离子–偶极长程尾比中性反应需要多得多的步数），靠步数截断停下的路径并未真正到达渐近区。当沿路径最近 `10 * step` 弧长窗口内的能量变化小于 `asymptote_tolerance` 时，延拓以 `asymptote_converged` 正常结束（使用弧长窗口而非固定 10 个点，是为了防止急转弯处步长减半伪造出“平坦尾部”）。若连续 `asymptote_patience`（50）个窗口内尾部能量极差未能下降 10%（如束缚坐标、跑出拟合势定义域或路径游走），则以 `asymptote_not_approached` 失败终止；最小步长下仍无法解析切向时记为 `step_collapsed`；势能求值失败或非有限时记为 `potential_failure`。`path.max_steps` 为可选项，一旦设置并触及上限，即记为 `max_steps_exhausted` 并令门禁失败。
 
 当下降延拓遇到局部能量极小点（前驱或后继反应络合物，常见于带淹没势垒的离子–分子反应）时，会以 `minimum_reached` 停在该极小点（issue #191）：最速下降无法离开极小点，若强行沿入射切向继续推进只会爬上势壁。极小点是否可接受按反应物/产物两侧分别判定：
-- **产物侧：** 当极小点低于路径最高能量至少 `quantum.product_drop_kt`（$15\,k_B T$）时，产物已不可逆生成，门禁将其接受为 `accepted: "product_well"`，且 1D 模型仅在势阱内已满足下沉阈值的区域放置产物吸收势（`models.1.product_absorber`）。
+- **产物侧：** 当极小点低于路径最高能量至少 `quantum.product_drop_kt`（$15\,k_B T$）时，产物已不可逆生成，门禁将其接受为 `accepted: "product_well"`（1D 模型仅在势阱内已满足下沉阈值的区域放置产物吸收势 `models.1.product_absorber`）；或者当最速下降停在渐近浅范德华出口阱中、且其逼近段能量已收敛在 `quantum.reference_kt`（$0.3\,k_B T$）以内时，接受为 `accepted: "product_asymptote"`（例如高温下的热中性或弱放热反应中 $15\,k_B T$ 超过势垒高度的情形，而势垒肩部的未收敛浅凹陷仍会被拒绝）。
 - **反应物侧：** 极小点不能作为终点，因为量子与 RPMD 速率都必须在络合物外侧的**自由反应物通道**切片上归一化。反应物延拓会记录所经极小点（`minima`），并沿反应坐标 $\xi$ 递减方向（$-\nabla\xi$，质量加权并投影掉刚体模式）逐步爬出势阱：每一步在向 $-\nabla\xi$ 推进一个步长的超平面上极小化 $V$。由于 $\xi$ 单调递减，路径绝不会折返落回阱内。当到达 $\xi \le \text{path.reactant\_xi}$（默认为 $\xi = 0$，即反应物碎片相距 $R_\infty$ 的速率参考点）时以 `coordinate_target_reached`（`accepted: "reactant_reference"`）结束；若在此之前能量已平坦则以 `asymptote_converged` 提前结束。若通过底层库 API 调用且未提供反应坐标函数，停在反应物络合物中的延拓仍会因 `bound pre-reaction complex` 被门禁拒绝。
 
 1D 模型默认将反应物参考切片放在距反应物端 `absorber_fraction + 0.05` 倍路径总长处（位于反应物吸收势内侧）。与 2D 模型相同，该参考切片必须位于**自由反应物通道**内：切片处的裸势能（不用含软模噪声的 $V_S$）与反应物端点之差不超过 `quantum.reference_kt`（$0.3\,k_B T$），且 Wigner–Kirkwood 密度偏差不超过 `quantum.reference_density_tolerance`（$10^{-2}$）。若默认位置不满足自由通道条件，参考切片会自动移至从反应物端算起平坦通道的最后一个点，并在其前方自动收缩反应物吸收势宽度（`models.1.model_construction.reactant_reference.rule = "free_channel"`）；若不存在至少 4 个网格间距长的平坦通道（`"not_free"`），则 `path` 门禁失败。
 
-**`bath`（横向热浴稳定性门禁）。** 振动绝热模型要求垂直于路径的法平面内所有正交模式均为束缚态。负的法平面曲率没有实零点能；直接丢弃该项会人为压低模型恰好失效处的 $V_S$。虚频低于 `soft_mode_frequency`（$2.3\times 10^{-4}\,\mathrm{E_h} \approx 50\,\mathrm{cm}^{-1}$）的模式属于分离碎片的自由相对转动等软模，程序会统计其点数（`soft_complement_points`）并给出所省略零点能的上界（`dropped_zero_point_bound`）而不判失败。超过该阈值的虚频将令 `bath` 门禁失败，并由全振动空间（切向 + 法平面）Hessian 诊断其物理性质：`tangent_misaligned`（仅有 1 个不稳定振动模，即反应模本身因路径切向偏离鞍点不稳定模 `tangent_to_lowest_mode_degrees` 而泄漏到法平面）或 `ridge`（存在 2 个及以上不稳定振动模，表明某个横向坐标处于分水岭脊线而非热浴模）。无论哪种情况，该横向坐标都必须纳入子空间 $S$，因此在 `dimension = "auto"` 下会自动触发向 2D 模型的升级（`dimension_escalation`）。法平面有限差分 Hessian 将最轻原子移动 `hessian_displacement`（$5\times 10^{-3}\,\mathrm{bohr}$），避免了早先固定质量加权步长在氢原子上仅移动 $2\times 10^{-5}\,\mathrm{bohr}$ 从而被单精度拟合势噪声淹没的问题。
+**`bath`（横向热浴稳定性门禁）。** 振动绝热与热自由能模型要求有效反应通道内的正交补空间模式均为束缚态。负的补空间曲率没有实零点能；直接丢弃该项会人为压低模型恰好失效处的 $V_S$。虚频低于 `soft_mode_frequency`（$2.3\times 10^{-4}\,\mathrm{E_h} \approx 50\,\mathrm{cm}^{-1}$）的模式属于分离碎片的自由相对转动等软模，程序会统计其点数（`soft_complement_points`）并给出所省略零点能的上界（`dropped_zero_point_bound`）而不判失败。超过该阈值的虚频将令 `bath` 门禁失败：在 1D 路径上由全振动空间（切向 + 法平面）Hessian 分类为 `tangent_misaligned`（仅有 1 个不稳定振动模因切向偏离而泄漏到法平面）或 `ridge`（存在 2 个及以上不稳定振动模），并在 `dimension = "auto"` 下自动触发向 2D 模型的升级（`dimension_escalation`）；在 2D `rph` 模型中沿路径检查正交于 $(t, n)$ 的补空间；在 2D `plane`（`project_linear_subspace`）模型中则在有效反应通道内（`reference_arc <= s <= absorb_hi` 且 $V_S \le E_{\mathrm{trunc}}$，排除高能势壁与渐近自由转动）检查正交补空间稳定性并记录 `complement_unstable` 或 `ridge`。有限差分 Hessian 将最轻原子移动 `hessian_displacement`（$5\times 10^{-3}\,\mathrm{bohr}$），避免了早先固定质量加权步长在氢原子上仅移动 $2\times 10^{-5}\,\mathrm{bohr}$ 从而被单精度拟合势噪声淹没的问题。
+
+**`truncation`（能量截断硬壁挤压门禁）。** 在能量截断 2D/3D DVR 模型中，被剔除的网格点相当于反应势谷两侧的无限高硬壁。低温下默认的 `truncation_kt = 30.0`、`truncation_min = 0.0` 可能只在 `energy_floor` 上方留下约 1 个横向振动量子（例如 200 K BKMP2 $\mathrm{H + H_2}$ 在分割面处仅剩 $1.04\,\hbar\omega_\perp$，使 2D 量子速率被低估超过 7 倍）。`quantum_solver_plan()` 与 `exact_quantum_rate()` 会将反应物参考切片和分割面势谷底上方的截断能量裕度与局部横向频率 $\omega_\perp$ 比较并记录 `truncation_confinement`：当 `truncation_quanta < min_truncation_quanta`（默认 `2.5`）时，`truncation` 门禁在求解前直接拒绝该模型，并给出最小阈值 `required_truncation_min`（$2.5\,\hbar\omega_\perp$）、推荐值 `recommended_truncation_min`（$6\,\hbar\omega_\perp$）以及对应的 `required_dense_limit` 与 `recommended_dense_limit`。在 `dimension = "auto"` 且曲率 $\times$ 宽度要求 2D 子空间时，若 2D 模型因 `truncation` 门禁被拒，流水线会拒绝静默回退到不充分的 1D 因子。
 
 **`grid`（有界网格越界门禁）。** 在有界网格外部，样条插值的 $V_S$ 被延拓为常数（力为零）。`spline_outside_fraction` 统计了所有梯度求值（包括被拒绝的 HMC 提议、平衡段、以及已经穿过平坦产物通道末端不可逆离开的回穿轨迹），无法反映速率估计量本身受污染的程度。`grid_exit` 对此做了精确分解：按阶段统计（`stages`）、真正进入热力学积分与分割面统计的已接受构型珠子越界比例（`ti_sample_outside_fraction`、`surface_sample_outside_fraction`），以及回穿轨迹中离开网格后又折返穿过分割面、或在 $V_S$ 仍向外爬升（斜率 $> 0.1\,k_B T / \text{热长度}$）处越界的受污染通量份额（`recrossing_contaminated_flux_fraction`）。门禁以三者中的最大值 `estimator_outside_fraction` 与 `max_outside_fraction`（`0.01`）比较，并在原因中标明主导项 `dominant_component`：若 `ti` 或 `surface` 主导，需增大横向 `padding`；若 `recrossing` 主导，则需沿通道延伸盒子或吸收势。
 
 **`solver`（求解器容量与内存门禁）。** 在启动任何速率求解之前，每个维度的模型都会先生成求解器计划（`solver_plans`）：记录完整网格形状、能量截断后保留的点数 `retained_points`、量子求解器将采用的路线（`sylvester` 或 `flux_eigenstates`）、稠密与实际路线内存估算，以及在启用 `[execution]` 表时子空间 RPMD 任务的内存估算。由于 2D 模型的能量截断（`truncation_energy`）、能量下限（`energy_floor`）和参考切片线密度归一化（`normalization = "slice"`）仅在稠密 Sylvester 路线上实现，当保留点数超过 `dense_limit` 时无法求解，门禁会在求解前直接拒绝该模型（`status = "dense_limit_exceeded"`），并给出 `required_dense_limit`、所需内存与修改建议 `recommendations`。该门禁不可覆写，且在 `on_invalid = "diagnose"` 下同样生效。
 
-各维度独立求解与门禁判定。当某维度的门禁失败时，`C_S_Dd.json` 记录 `valid: false`、`factor: null`、诊断比值 `diagnostic_factor`、门禁详情 `validity` 及量子/RPMD 两个分量结果；`apply_subspace_correction` 拒绝使用 `valid = false` 的对象。若没有任何维度通过门禁，不写出修正速率文件（并自动删除旧运行遗留的 `rate_quantum_corrected.json`），`pyrpmd subspace-correct`（及显式 `--stage subspace`）以非零状态码退出。当曲率 $\times$ 宽度推荐 2D 但仅 1D 通过门禁时，报告会在 `warnings` 中明确指出最终应用的是 1D 因子。
+各维度独立求解与门禁判定。当某维度的门禁失败时，`C_S_Dd.json` 记录 `valid: false`、`factor: null`、诊断比值 `diagnostic_factor`、门禁详情 `validity` 及量子/RPMD 两个分量结果；`apply_subspace_correction` 拒绝使用 `valid = false` 的对象。在默认 `on_invalid = "stop"` 下，`path`、`bath`、`truncation` 或 `ribbon` 预检门禁未通过的模型不会启动求解。若没有任何维度通过门禁，不写出修正速率文件（并自动删除旧运行遗留的 `rate_quantum_corrected.json`），`pyrpmd subspace-correct`（及显式 `--stage subspace`）以非零状态码退出。当曲率 $\times$ 宽度推荐 2D 但仅 1D 通过门禁（且 2D 并非因 `truncation` 门禁被拒）时，报告会在 `warnings` 中明确指出最终应用的是 1D 因子。
 
 ---
 
@@ -546,7 +552,7 @@ mpiexec -n 4 --map-by ppr:2:node:PE=16 pyrpmd subspace-correct correct.toml
    $$
    要使 $|\ln B_P| < \delta$，所需珠子数 $P \gtrsim \sqrt{(\sum_r u_r^3 - \sum_\ddagger u_\ddagger^3)/(48\delta)}$ 随无量纲频率按 $u^{3/2}$ 增长（例如 $200\,\mathrm{K}$ 下的 $\mathrm{H + H_2}$，$u_r = 31.7$、$u_\ddagger = 14.8$，将环境珠数误差压到 5% 以内需要 $P \approx 100$）。当全维计算的 $P$ 未完全收敛时，可先将全维 RPMD 速率除以 $B_P$，再乘上 $C_S$（调用 `harmonic_bead_factor` 与 `apply_subspace_correction(..., bead_factor=B_P)`）。
    - **1D vs 2D 下使用 $B_P$ 的关键区别：** 在子空间 $S$ 内部，分子 $k_{\mathrm{QM}}(H_S)$ 与分母 $k_{\mathrm{RPMD},P}(H_S)$ 已经在同一个 $H_S$ 和相同珠子数 $P$ 下显式求解，因此**凡是已经包含在子空间 $S$ 内部的自由度，其有限珠数误差已经被 $C_S$ 本身精确修正**。计算 $B_P$ 时**只能包含正交于 $S$ 的剩余环境模式 $E = S^\perp$，绝不能把已进入 $S$ 的模式重复计入 $B_P$**：
-     - 在 **1D 路径模型**中，过渡态处全部 $3N - 7$（或 $3N - 6$）个横向简正模与反应物全部振动模都属于正交环境 $E = S^\perp$（包括面内对称伸缩模與反应物键伸缩模），均需计入 $B_P(\mathrm{1D})$。
+     - 在 **1D 路径模型**中，过渡态处全部 $3N - 7$（或 $3N - 6$）个横向简正模与反应物全部振动模都属于正交环境 $E = S^\perp$（包括面内对称伸缩模与反应物键伸缩模），均需计入 $B_P(\mathrm{1D})$。
      - 在 **2D 子空间模型（`"rph"` 或 `"plane"`）**中，第二个子空间坐标（共线转移平面内的曲率法向/对称伸缩模及反应物伸缩振动）**已经显式进入 2D 子空间 $S$**，其有限 $P$ 误差已由 $C_S(\mathrm{2D})$ 承担。因此 $B_P(\mathrm{2D})$ **只能对剩余的 $3N - 8$ 个面外正交补空间模式（如三原子共线反应的简并弯曲模）求积**。若把包含反应物高频伸缩模的 1D $B_P$ 错误地套用在 $C_S(\mathrm{2D})$ 上，就会对该伸缩模的有限珠数误差造成双重修正。
 3. **热激发环境模（`environment = "free_energy"`）与深穿隧瞬子骨架锚定（`anchor = "skeleton"`）：**
    - 当正交环境模式满足 $\beta\hbar\omega \lesssim 4$（存在显著热激发布居）时，应设置 `environment = "free_energy"`，使环境耦合的热平均在一阶微扰下严格精确（`"adiabatic"` 仅使用基态零点能，在 $\beta\hbar\omega = 2$ 时一阶耦合系数存在 31% 偏差）。
@@ -580,6 +586,8 @@ mpiexec -n 4 --map-by ppr:2:node:PE=16 pyrpmd subspace-correct correct.toml
   [docs/validation/2026-11-13-subspace-rph-2d](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/validation/2026-11-13-subspace-rph-2d/README.md)。
 - **2D 势谷（M1–M4）与 6D–10D 复杂势能面上的瞬子骨架锚定：**
   [docs/validation/2026-11-14-subspace-instanton-anchor](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/validation/2026-11-14-subspace-instanton-anchor/README.md) 与 [The instanton anchor（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/subspace-instanton-anchor.md)。
-- **单元测试（`tests/test_subspace_*.py`、`tests/test_rate_subspace.py`）：** 检验精确量子求解器与解析 Eckart 透射系数的一致性、迭代路线与稠密路线的一致性、可分离 2D 速率与 1D 速率的一致性、单珠 RPMD 与经典 TST 的一致性、各类子空间投影与解析绝热势的一致性、全部六项有效性门禁以及 `correct_rate_run` 的溯源与温度校验。
+- **免伞抽样 9D 笛卡尔分子 TS $\to C_S, B_P$ 与 200 K 3D/9D BKMP2 $\mathrm{H + H_2}$ 基准：**
+  [`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py)（[说明文档](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/README.md)）与 [`benchmarks/h3_subspace`](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/h3_subspace/README.md)。
+- **单元测试（`tests/test_subspace_*.py`、`tests/test_rate_subspace.py`）：** 检验精确量子求解器与解析 Eckart 透射系数的一致性、迭代路线与稠密路线的一致性、可分离 2D 速率与 1D 速率的一致性、单珠 RPMD 与经典 TST 的一致性、各类子空间投影与解析绝热势的一致性、全部七项有效性门禁以及 `correct_rate_run` 的溯源与温度校验。
 
 [量子修正英文指南](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/quantum-correction.md)涵盖频域响应（光谱）修正、在线 Ehrenfest 传播器与含时通量–布居曲线传递。对于热反应速率常数，请使用本页介绍的子空间速率修正模块。`hybrid_flux_side_correction(..., mode="ratio")` 与 `adaptive_quantum.matched_rate_defect(..., mode="ratio")` 可对外部计算好的曲线或平台值执行同样的乘性比值传递（其默认的加性模式对子空间模型的绝对速率不具有不变性）。

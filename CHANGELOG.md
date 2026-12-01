@@ -5,6 +5,39 @@ not been published as a new wheel release; no release date or DOI is assigned.
 
 ## Unreleased
 
+- Documentation and regression guards: audit and synchronize the English and
+  Chinese user manuals (`docs/` and `docs/zh/`) against current CLI commands,
+  input schemas, CV contracts, FES output tables, optional potential adapters,
+  and Python APIs; integrate 18 previously orphaned guide pages into the main
+  Sphinx navigation (`docs/index.md`); and add fast non-Sphinx documentation
+  contract guards (`tests/test_docs_sync.py`, PR #216).
+- Subspace correction examples and 3D/9D $\mathrm{H + H_2}$ benchmark: upgrade
+  `examples/rate/subspace.inp` (and `examples/rate/README.md`) to a 200 K
+  ($P = 24$) tunnelling regime with multi-core `[rate.subspace_correction.execution]`,
+  2D RPH, and 9D `anchor = "skeleton"`; add
+  `examples/subspace_correction/molecular_ts_to_cs.py` (and
+  `examples/subspace_correction/README.md`) demonstrating umbrella-free 9D
+  Cartesian P-RFO saddle refinement with rigid-body removal, 1D/2D RPH +
+  skeleton instanton anchoring, and complement-matched `harmonic_bead_factor`
+  ($B_P$); and modernize `benchmarks/h3_subspace/` (`correct_200K.toml`,
+  `correct_200K_curvature.toml`, `parallel.py` `bare_values` downsampling, and
+  `benchmarks/h3_subspace/README.md`, PR #215).
+- Subspace correction validity gates, CLI safeguards, and precision concurrency:
+  add the 2D transverse wall-confinement `truncation` gate (`tight_truncation =
+  "reject" | "allow"`, `min_truncation_quanta = 2.5`) and `truncation_confinement`
+  diagnostics (`required_truncation_min`, `recommended_truncation_min`,
+  `recommended_dense_limit`) to `quantum_solver_plan` and `exact_quantum_rate`;
+  extend `project_linear_subspace` and `plane_model` with active-channel
+  complement `bath` stability gating (`reference_arc <= s <= absorb_hi`,
+  $V_S \le E_{\mathrm{trunc}}$); accept shallow asymptotic van der Waals product
+  exits settled within `reference_kt` as `product_asymptote` in
+  `assemble_reaction_path`; add upfront `check_correctable_rate_run` preflight
+  checks, umbrella-free `path.source = "mep"` postprocessing without
+  `centroid_path.npz`, and non-mutating post-hoc `subspace_correction` /
+  `quantum_corrected_rate` attachment in `pyrpmd analyze`; and serialize
+  per-job execution and ledger-seal ownership for concurrent
+  `pyrpmd precision run --max-jobs` executors (PR #214).
+
 - Subspace correction triatomic RPH construction, normal-cut DVR robustness,
   and batched grid evaluation: orient 2D `rph_model` axis 0 along the bisector
   of the reactant reference and product absorber tangents (with oblique endcap

@@ -44,7 +44,7 @@
 | `examples/nonadiabatic/extensions/nah2_sm_nrpmd.inp` | 已发表 NaH₂ 分子双态 PES（含笛卡尔梯度） | pending | [分子多态势能（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/molecular-nonadiabatic.md) |
 | `examples/excited_state/toy_rpsh.py` | 即时绝热激发态表面跳跃与相位追踪 NAC | 约 1 s | [激发态接口（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/excited-state-interface.md) |
 | `examples/rate/research.inp` | 显式反应、独立 TS 检查、分区窗口与分开的母链/子轨迹 | pending | [速率输入指南](../rate-input-v2.md) |
-| `examples/rate/subspace.inp`、`examples/subspace_correction/eckart_bath_2d.py`、`molecular_ts_to_cs.py` | 低温隧穿区含 `[rate.subspace_correction]` 的 `rate`（支持 `--stage subspace`）、二维 Eckart 基准及免伞抽样 9D 笛卡尔 TS $\to C_S, B_P$ | 约 20–50 s | [子空间速率修正](../subspace-correction.md) |
+| `examples/rate/subspace.inp`、`examples/subspace_correction/eckart_bath_2d.py`、`molecular_ts_to_cs.py` | 低温隧穿区含 `[rate.subspace_correction]` 的 `rate`（支持 `--stage subspace`）、二维 Eckart 基准及免伞抽样 9D 笛卡尔 TS $\to C_S, B_P$ | 约 20–65 s | [子空间速率修正](../subspace-correction.md) |
 | `examples/rate/pilot.inp` | 保留 schema 1 的 TS 准备、PMF 与回穿 | 约 15 s | [气相与自由能](workflows.md) |
 | `examples/rate/general_coordinate.inp` | 沿光滑非线性质心坐标的 `site_rate` | pending | [一般坐标速率（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/general-coordinate-rates.md) |
 | `examples/rpmdrate_import/` | 转换 RPMDrate Python 输入（`import-rpmdrate`）并校验解析设置 | 约 1 s | [RPMDrate 导入（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rpmdrate-import.md) |
@@ -112,7 +112,9 @@ pyrpmd resume runs/tutorial-pcet
 ## 使用真实模型的基准
 
 [H + H₂ / BKMP2 基准](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/h3/README.md)在已发表的 BKMP2 势能面上
-运行 dRPMD、FES 和 PMF/回穿，固定了源码版本、SHA256 并做能量/梯度参考检查。构建需要 GNU Fortran；构建过程会下载
+运行 dRPMD、FES 和 PMF/回穿，固定了源码版本、SHA256 并做能量/梯度参考检查；
+[`benchmarks/h3_subspace`](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/h3_subspace/README.md)在同一势能面上提供
+200 K 共线二维及全维 3D/9D 子空间量子速率修正基准。构建 BKMP2 需要 GNU Fortran；构建过程会下载
 第三方源码，其许可与来源列在基准说明中。
 
 [Ni–H 材料 pilot](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/materials/README.md)在固定来源、带校验值的

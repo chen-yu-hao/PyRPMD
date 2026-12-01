@@ -161,14 +161,14 @@ FES、metadynamics 和 OPES 可通过 `sampling.thermostat_params` 选择正则�
 
 | Section | 用于 | 主要字段 |
 | --- | --- | --- |
-| `[system]` | 除 `pcet` 外全部 | `geometry`、`transition_state`、`reactants`、`separation`、`symbols`、`masses`、`masses_amu`、`isotopes`、`geometry_unit`、`fragments`、`charge`、`multiplicity`、`cell`、`cell_unit`、`pbc`、`fixed_atoms` |
+| `[system]` | 除 `pcet` 外全部 | `geometry`、`transition_state`、`reactant`、`product`、`reactants`、`separation`、`symbols`、`masses`、`masses_amu`、`isotopes`、`geometry_unit`、`fragments`、`charge`、`multiplicity`、`cell`、`cell_unit`、`pbc`、`fixed_atoms`、`bond_constraints` |
 | `[potential]` | 除 `pcet` 外全部 | `provider`、`factory`、`library`、`manifest`、`params`、`units`、`derivative`、`device` 等，见[势能](potentials.md) |
 | `[dynamics]`、`[sampling]`、`[parallel]` | 除 `pcet` 外全部 | 见上文与[执行与并行](execution.md)；`sampling.engine="native"` 配合 `thermostat_params` 选择 C++ PIMD 驱动（仅 `pimd`，见[材料与表面](periodic.md)） |
 | `[[cvs]]`、`[analysis]` | 各 FES 方法；`rate`、`network`、`site_rate`、`surface_rate` | CV 定义与重构设置，见下文 |
 | `[umbrella]` | 伞形 FES；`rate`、`network`、`site_rate`、`surface_rate` | 窗口中心与刚度；FES 中可写为 `[fes.umbrella]` |
 | `[reaction]` | `rate`（`drpmd` 可用 `electronic_weight`） | `fragments`、`forming_bonds`、`breaking_bonds`、`rinf`、`symmetry_factor`、`equivalent_paths`；`entry_side` 选择 TS 下降的一侧；`preparation` 调整 TS Hessian/下降（`gradient_tolerance`、`hessian_step`、`displacement`、`trace_step`、`trace_steps`、`bond_scale`） |
-| `[rate]` | `rate` | `pmf_method`、`dividing_surface`、`pmf_search_range`、`compare_ui`、可选 `pmf_source`，见[PMF 来源](../enhanced-sampling.md#rate-选择-pmf-来源) |
-| `[rate.subspace_correction]` | `rate`（本地伞 PMF） | 可选的 1D/2D 子空间精确量子速率修正 $C_S$：`enabled`、`mode`、`dimension`、`environment`、`model_2d`、`anchor`、`curvature`、`zero_point`、`path`、`quantum`、`rpmd`、`validity`、`execution`；见[子空间速率修正](../subspace-correction.md) |
+| `[rate]` | `rate` | `pmf`、`auto`、`pmf_method`、`dividing_surface`、`pmf_search_range`、`compare_ui`、可选 `pmf_source`，见[PMF 来源](../enhanced-sampling.md#rate-选择-pmf-来源)与[自动速率（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/automatic-rate.md) |
+| `[rate.subspace_correction]` | `rate`（本地伞 PMF，或 `mode="factor_only"` 配合 `path.source="mep"`） | 可选的 1D/2D 子空间精确量子速率修正 $C_S$：`enabled`、`mode`、`dimension`、`environment`、`model_2d`、`anchor`、`curvature`、`zero_point`、`path`、`quantum`、`rpmd`、`validity`、`execution`；见[子空间速率修正](../subspace-correction.md) |
 | `[recrossing]` | `rate`、`network`、`site_rate`、`surface_rate` | 母链数、母链间隔、child pairs、child 时间、bootstrap；`dynamics="trpmd"` 与 `friction_scale`，`child_batch_pairs` 批量传播 child；见 [TRPMD](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/trpmd-spectroscopy.md) 与[批量轨迹](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/batched-dynamics.md)（英文） |
 | `[collision]`、`[outcomes]` | `drpmd` | 发射分布、`energy`、`bmax`、总轨迹数、`max_time`；产物分类（`factory`、`channels`、`bond_cutoffs`、`exit_distance`、`persistence`、`check_interval`） |
 | `[nonadiabatic]` | `drpmd`（实验性 NRPMD）；`nonadiabatic` | `method`、`nstates`、`initial_state`、`state_labels`、`initialization`、`asymptotic_coupling_tolerance`；见[非绝热 NRPMD](nonadiabatic.md) |
@@ -197,7 +197,7 @@ FES、metadynamics 和 OPES 可通过 `sampling.thermostat_params` 选择正则�
 使用 `task="fes"`，并在 `[fes]` 中设置 `method="umbrella"`、`"metadynamics"`、`"opes"`、`"abf"`、
 `"eabf"`、`"steered"` 或 `"ves"`，缺省为 `umbrella`。公共 `cvs`、`sampling`、`analysis` 可以放在
 `fes` 下或顶层，但同一部分只能选择一种位置。偏置参数放在所选方法的表中；其他方法的表会被拒绝，包括空表。
-伞形和 MetaD 支持 1–3 维 CV，OPES、ABF、eABF 和 VES 支持 1–2 维，Steered MD 支持 1–3 维。完整迁移例子与公共输出格式见
+伞形和 MetaD 支持 1–3 维 CV；OPES、ABF、eABF、Steered MD 和 VES 支持 1–2 维。完整迁移例子与公共输出格式见
 [统一 FES 指南](../enhanced-sampling.md)及[扩展采样方法（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/tier2-sampling.md)。
 
 旧的 `task="metadynamics"` 和 `task="opes"` 仍受支持，但会给出弃用提示。它们分发到相应
@@ -250,11 +250,11 @@ isotopes = [{atom = 0, mass = "2.01410177812 amu"}]
 | `distance` | `atoms=[i,j]` | bohr | 展开几何上的原子间距离 |
 | `angle` | `atoms=[i,j,k]`（j 为顶点） | radian | 三个不同原子；直线构型处导数无定义 |
 | `bond_difference`（别名 `difference`） | `atoms=[i,j,k]` 或 `bonds=[[i,j],[k,l]]` | bohr | $r_{ij}-r_{jk}$ 或 $r_{ij}-r_{kl}$，如质子转移坐标 |
-| `dihedral`、`periodic_dihedral` | `atoms=[i,j,k,l]` | radian | 四原子二面角 $(-\pi,\pi]$（展开或最小镜像）；见[扩展 CV（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/tier2-sampling.md) |
-| `coordination`、`periodic_coordination` | `group_a`、可选 `group_b`、`r0`；可选 `exponent=6` | 无量纲 | 光滑有理配位数 $\sum (1-(r/r_0)^n)/(1-(r/r_0)^{2n})$ |
-| `rmsd` | `reference`；可选 `atoms`、`weights`、`align="optimal"\|"none"` | bohr | Kabsch 最优叠合或未叠合的均方根偏差 |
-| `path` | `references`、`path_lambda`；可选 `scale`、`component="both"\|"s"\|"z"`、`atoms`、`weights`、`align` | 无量纲（`s`）、bohr²（`z`） | Branduardi 路径集体变量 $(s,z)$ |
-| `torchscript` | `model`；可选 `dimension=1`、`units`、`periods`、`device="cpu"` | 声明的 `units`（默认 bohr） | 导出的 TorchScript / [mlcolvar（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/mlcolvar.md) 学习坐标（含 autograd Jacobian） |
+| `dihedral`、`periodic_dihedral` | `atoms=[i,j,k,l]` | radian | 四原子二面角 $[-\pi,\pi]$（展开或最小镜像）；见[扩展 CV（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/tier2-sampling.md) |
+| `coordination`、`periodic_coordination` | `group_a`、可选 `group_b`、`r0`；可选 `exponent=6` | 无量纲 | 光滑 $n:2n$ 有理配位开关 $\sum 1/(1+(r/r_0)^n)$（`exponent` 为 $\ge 2$ 的偶数） |
+| `rmsd` | `reference`；可选 `atoms`、`weights`、`align="optimal"\|"center"\|"none"` | bohr | Kabsch 最优旋转叠合、仅质心平移对齐或未叠合的均方根偏差 |
+| `path` | `references`、`path_lambda`；可选 `scale`、`component="both"\|"s"\|"z"`、`atoms`、`weights`、`align` | 无量纲（`s` 与 `z`） | 基于 `MSD / scale²` 的 Branduardi 路径集体变量 $(s,z)$ |
+| `torchscript` | `model`；可选 `dimension=1`、`units`、`periods`、`device="cpu"` | 声明的 `units`（默认 `dimensionless`） | 导出的 TorchScript / [mlcolvar（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/mlcolvar.md) 学习坐标（含 autograd Jacobian） |
 | `cartesian` | `atom`，`axis` 为 `x`/`y`/`z` 或 0/1/2 | bohr | 模型体系与受约束采样 |
 | `com_distance` | 可选 `fragments`，缺省使用体系片段 | bohr | 两片段质心距离；仅分子体系 |
 | `rpmdrate`（别名 `rpmdrate_xi`） | `forming_bonds`、`breaking_bonds`、`rinf` | 无量纲 | 速率工作流的 RPMDrate 反应坐标；仅分子体系 |
@@ -306,10 +306,10 @@ stiffness = "0.002 hartree/bohr^2"      # 也可写 kappa
 | `pyrpmd nonadiabatic-rate INPUT` | 运行带符号热 NRPMD 布居-通量速率工作流 | 必填 `--output DIR`；见[非绝热直接数据与速率（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/tier2-nonadiabatic.md) |
 | `pyrpmd project DIR` | 把已保存的 CV 密度 FES 按 Boltzmann 权重边缘化到更少的 CV | 必填 `--axes 0 1`（保留的轴，从 0 计）与 `--output DIR`；可选 `--selection mask.npy` |
 | `pyrpmd study INPUT` | 对已有速率任务做温度/同位素与数值收敛扫描 | `--plan`（只列出算例，不跑动力学）、`--output DIR`、`--resume`；见[速率研究（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rate-studies.md) |
-| `pyrpmd instanton INPUT` | 由缓存的 Hessian 计算多维环聚合物瞬子速率、作用量劈裂或 TST/Wigner/Eckart 对照 | `--output FILE`；见[低温对照（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/low-temperature.md) |
-| `pyrpmd vtst INPUT` | 沿最小能量路径（MEP）计算变分过渡态理论（CVT）与小曲率隧穿（SCT）速率 | `--output FILE`、`--temperature` 及 MEP/Hessian/对称因子选项；见[VTST 与 SCT（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/vtst.md) |
+| `pyrpmd instanton INPUT` | 运行确定性环聚合物瞬子热速率、基态隧穿劈裂或黄金定则收敛研究 | Python `.py` `build()` 输入；`--output FILE`；见[低温对照（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/low-temperature.md) |
+| `pyrpmd vtst INPUT` | 沿最小能量路径（MEP）计算 TST、变分过渡态理论（CVT）、ZCT 与小曲率隧穿（SCT）对照速率 | 必填 `--output DIR`、可选 `--temperature` 及 MEP/Hessian/对称因子选项；见[VTST 与 SCT（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/vtst.md) |
 | `pyrpmd import-rpmdrate INPUT` | 在不加载 PES 的情况下将受信任的 RPMDrate Python 输入转换为 PyRPMD 目录 | 必填 `--temperature K`、`--beads P`、`--output DIR`；可选 `--pes-module PATH`、`--allow-unmapped`；见[RPMDrate 导入（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rpmdrate-import.md) |
-| `pyrpmd precision SUBCOMMAND` | 面向目标精度的速率计算活动规划与可续算账本（`plan`、`init`、`status`、`run`、`pause`、`resume`、`seal`、`add-budget`、`export`） | 见[速率精度规划（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rate_precision.md) |
+| `pyrpmd precision SUBCOMMAND` | 精度驱动的热速率计算规划、计费执行与账本（`plan`、`run`、`status`） | `plan INPUT --spec FILE --output DIR`、`run DIR [--max-jobs N]`、`status DIR`；见[速率精度规划（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rate_precision.md) |
 | `pyrpmd checkpoint FILE` | 校验检查点容器 | `--require-integrity` 拒绝没有校验值的旧容器 |
 | `pyrpmd info` | 显示版本、原生能力、任务、积分器与初态系综 | |
 | `pyrpmd pes build/inspect/check` | 构建与测试 C ABI 势能 | 见[势能](potentials.md) |

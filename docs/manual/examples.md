@@ -53,7 +53,7 @@ measurements from the tutorial batch above. Unmeasured entries are `pending`.
 | `examples/nonadiabatic/extensions/nah2_sm_nrpmd.inp` | Published NaH2 molecular two-state PES with Cartesian gradients | pending | [Molecular potentials](../molecular-nonadiabatic.md) |
 | `examples/excited_state/toy_rpsh.py` | On-the-fly adiabatic excited-state surface hopping with phase-tracked NACs | ~1 s | [Excited-state interface](../excited-state-interface.md) |
 | `examples/rate/research.inp` | Explicit reaction, independent TS checks, regional windows and separate parent/child stages | pending | [Rate input guide](../rate-input-v2.md) |
-| `examples/rate/subspace.inp`, `examples/subspace_correction/eckart_bath_2d.py`, `molecular_ts_to_cs.py` | Low-$T$ native `rate` with `[rate.subspace_correction]` (`--stage subspace`), 2D Eckart benchmark, and umbrella-free 9D Cartesian TS $\to$ $C_S, B_P$ | ~20–50 s | [Subspace rate correction](../subspace-correction.md) |
+| `examples/rate/subspace.inp`, `examples/subspace_correction/eckart_bath_2d.py`, `molecular_ts_to_cs.py` | Low-$T$ native `rate` with `[rate.subspace_correction]` (`--stage subspace`), 2D Eckart benchmark, and umbrella-free 9D Cartesian TS $\to$ $C_S, B_P$ | ~20–65 s | [Subspace rate correction](../subspace-correction.md) |
 | `examples/rate/pilot.inp` | Legacy schema-1 TS preparation, PMF and recrossing | ~15 s | [Gas phase and free energy](workflows.md) |
 | `examples/rate/general_coordinate.inp` | `site_rate` along a smooth nonlinear centroid coordinate | pending | [General-coordinate rates](../general-coordinate-rates.md) |
 | `examples/rpmdrate_import/` | Convert an RPMDrate Python input (`import-rpmdrate`) and verify resolved settings | ~1 s | [RPMDrate import](../rpmdrate-import.md) |
@@ -128,7 +128,10 @@ recrossing pipeline, hence the longer times. Their output is described in [Mater
 
 The [H + H₂ / BKMP2 benchmark](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/h3/README.md) *(partly Chinese)*
 runs dRPMD, FES and PMF/recrossing on the published BKMP2 surface, with a pinned source, SHA256 and
-energy/gradient reference checks. Building it needs GNU Fortran; the build downloads the third-party
+energy/gradient reference checks, and
+[`benchmarks/h3_subspace`](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/h3_subspace/README.md)
+adds 200 K collinear 2D and full-dimensional 3D/9D subspace quantum rate-correction benchmarks on the
+same surface. Building BKMP2 needs GNU Fortran; the build downloads the third-party
 source, whose license and provenance are listed in the benchmark README.
 
 The [Ni–H materials pilot](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/materials/README.md)

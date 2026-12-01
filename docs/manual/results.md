@@ -33,13 +33,13 @@ runs with `pyrpmd resume`.
 
 ## FES: density, probability mass and free energy
 
-FES writes `fes.npz`, `fes.csv` and `fes.json` (umbrella FES also writes `fes.h5`); `files` in the summary gives the paths. The CSV has one coordinate column per CV and these columns:
+Gridded FES methods (`umbrella`, `metadynamics`, `opes`, `abf`, `eabf` and `ves`) write `fes.npz`, `fes.csv` and `fes.json` (`umbrella` also writes `fes.h5`; `steered` writes `steered.npz` and endpoint work estimates in `summary.json`); `files` in the summary gives the paths. The CSV has one coordinate column per CV and these columns:
 
 | Column | Meaning |
 | --- | --- |
 | `cv0_bohr`, … | Grid centers; the column name carries the unit |
 | `free_energy_hartree` | Relative free energy from the probability density |
-| `uncertainty_hartree` | Block-bootstrap standard error (`1 SE`) for umbrella sampling, or independent-replica spread (`1 SD`) for MetaD/OPES; `NaN` when unavailable |
+| `uncertainty_hartree` | Block-bootstrap standard error (`1 SE`) for umbrella sampling, or independent-replica spread (`1 SD`) for MetaD/OPES/ABF/eABF/VES; `NaN` when unavailable |
 | `masked` | Cells without sampling support or excluded by diagnostics (`1` masked, `0` supported) |
 | `uncertainty_masked` | Cells where the primary uncertainty is unavailable (`1` masked, `0` available) |
 | `raw_count` | Number of samples in the cell |
@@ -75,7 +75,12 @@ field is `null`.
 Saved gas-phase rate runs can be reanalyzed with `pyrpmd rate-postprocess RUN --bootstrap 200`.
 [2D rate postprocessing](../rate-postprocessing.md) describes dividing-curve integration,
 reference normalization and signed channel fluxes. Results are written separately while preserving
-the original energy and convergence diagnostics.
+the original energy and convergence diagnostics. When a rate run has post-hoc subspace quantum
+correction artifacts under `RUN/subspace/` (written by `[rate.subspace_correction]`,
+`pyrpmd run ... --stage subspace`, `pyrpmd subspace-correct`, or `correct_rate_run`),
+`pyrpmd analyze RUN` (`analyze_run`) dynamically attaches the latest `subspace_correction`
+status and valid `quantum_corrected_rate` without modifying `summary.json` or
+`results/summary.json`; see [Subspace rate correction](../subspace-correction.md).
 
 Gas-phase `rate` follows the Bennett–Chandler procedure: the static PMF/QTST factor and the dynamic
 transmission coefficient together give the rate. Check the PMF measure, dividing surface, reactant
