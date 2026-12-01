@@ -330,3 +330,96 @@ def test_cuda_tensors_and_neighbors_remain_on_cuda():
         value = getattr(result, name)
         assert value.device == q.device
         np.testing.assert_allclose(value.cpu().numpy(), getattr(reference, name), rtol=1e-10, atol=1e-12)
+    potential.close()
+
+
+def test_zero_and_mixed_neighbor_frames_preserve_forces_and_virial():
+    model = _model()
+    coefficients = model.module.coefficients.detach().numpy().copy()
+    isolated = np.array([[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+                         [[1.0, 1.0, 1.0], [12.0, 1.0, 1.0], [1.0, 12.0, 1.0]]])
+    mixed = np.concatenate([_coordinates(1), isolated[:1]], axis=0)
+    with MetatomicBatchedPotential(["O", "H", "H"], model, virial=True) as potential:
+        out_empty = potential.evaluate(isolated)
+        np.testing.assert_allclose(out_empty.energy, 0.0, atol=1e-15)
+        np.testing.assert_allclose(out_empty.forces, 0.0, atol=1e-15)
+        np.testing.assert_allclose(out_empty.virial, 0.0, atol=1e-15)
+
+        out_mixed = potential.evaluate(mixed)
+        expected = _reference(mixed, coefficients)
+        for name, reference in zip(("energy", "forces", "virial"), expected):
+            np.testing.assert_allclose(getattr(out_mixed, name), reference, rtol=1e-10, atol=1e-12)
+
+
+class DualCutoffModel(torch.nn.Module):
+    """Requests both half-list and full-list neighbor tables with distinct cutoffs."""
+
+    def __init__(self):
+        super().__init__()
+        self.short_nl = NeighborListOptions(2.4, full_list=False, strict=True)
+        self.long_nl = NeighborListOptions(3.2, full_list=True, strict=True)
+
+    def requested_neighbor_lists(self) -> List[NeighborListOptions]:
+        return [self.short_nl, self.long_nl]
+
+    def forward(self, systems: List[System], outputs: Dict[str, ModelOutput],
+                selected_atoms: Optional[Labels] = None) -> Dict[str, TensorMap]:
+        energies = torch.jit.annotate(List[torch.Tensor], [])
+        for system in systems:
+            v_short = system.get_neighbor_list(self.short_nl).values[:, :, 0]
+            v_long = system.get_neighbor_list(self.long_nl).values[:, :, 0]
+            e_short = ((1.0 - (v_short * v_short).sum(dim=1) / 2.4**2) ** 4).sum()
+            e_long = 0.25 * ((1.0 - (v_long * v_long).sum(dim=1) / 3.2**2) ** 4).sum()
+            energies.append(e_short + e_long)
+        values = torch.stack(energies).reshape(-1, 1)
+        zero = torch.zeros((1, 1), dtype=torch.int32, device=values.device)
+        block = TensorBlock(
+            values=values,
+            samples=Labels(["system"], torch.arange(
+                len(systems), dtype=torch.int32, device=values.device,
+            ).reshape(-1, 1)),
+            components=torch.jit.annotate(List[Labels], []),
+            properties=Labels(["energy"], zero),
+        )
+        return {"energy": TensorMap(Labels(["_"], zero), [block])}
+
+
+def test_multiple_requested_neighbor_lists_with_distinct_options():
+    module = DualCutoffModel().eval()
+    atomistic = mta.AtomisticModel(
+        module,
+        mta.ModelMetadata(name="dual-cutoff test model"),
+        mta.ModelCapabilities(
+            outputs={"energy": ModelOutput(unit="eV", sample_kind="system")},
+            atomic_types=[1, 8], interaction_range=3.2, length_unit="angstrom",
+            supported_devices=["cpu", "cuda"], dtype="float64",
+        ),
+    )
+    q = _coordinates(3)
+    cell = np.eye(3) * 7.5
+    with MetatomicBatchedPotential(["O", "H", "H"], atomistic, cell=cell,
+                                   pbc=[True] * 3, virial=True) as potential:
+        batch = potential.evaluate(q)
+        singles = [potential.evaluate(frame[None]) for frame in q]
+        for name in ("energy", "forces", "virial"):
+            np.testing.assert_allclose(
+                getattr(batch, name),
+                np.concatenate([getattr(s, name) for s in singles]),
+                rtol=1e-12, atol=1e-14,
+            )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
+def test_cuda_nondefault_stream_and_changing_batch_sizes(tmp_path):
+    from benchmarks.efficiency import t19_cuda as benchmark
+
+    checkpoint = tmp_path / "stream-metatomic.pt"
+    _model().save(str(checkpoint))
+    q = _coordinates(8)
+    cell = np.eye(3) * 8.0
+    with MetatomicBatchedPotential(["O", "H", "H"], checkpoint, device="cpu",
+                                   cell=cell, pbc=[True] * 3, virial=True) as cpu:
+        with MetatomicBatchedPotential(["O", "H", "H"], checkpoint, device="cuda:0",
+                                       cell=cell, pbc=[True] * 3, virial=True) as gpu:
+            checks = benchmark.stream_probe(gpu, q, cpu, benchmark.Settings())
+            assert benchmark._passed(checks)
