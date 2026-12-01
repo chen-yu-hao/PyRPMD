@@ -1402,12 +1402,20 @@ def relaxed_path(
     The follower has no step budget by default: how far an asymptote lies is
     a property of the potential (an ion--dipole tail needs far more steps
     than a neutral one), and a path cut short is not a path to the
-    asymptote.  It stops on one of the following statuses.
+    asymptote.  Once the path has cleared its initial ``20 * step`` core/well
+    region and moves nearly straight along a monotonically decaying
+    exponential or algebraic power-law tail, the step grows adaptively (while
+    bounded by local path curvature, distance to any stationary point, and
+    potential spline accuracy) and shrinks back whenever the valley bends or
+    approaches a minimum or coordinate target.  It stops on one of the
+    following statuses.
 
     ``asymptote_converged``
         the energy varies by less than ``asymptote_tolerance`` over the last
-        ``10 * step`` of arc length.  The window is an arc length, not a
-        point count, so halved steps cannot fake a flat tail.
+        ``10 * step`` of arc length (and, when adaptive steps exceed ``step``,
+        ``|grad V| * (10 * step)`` is also below ``asymptote_tolerance``).
+        The window is an arc length, not a point count, so halved steps
+        cannot fake a flat tail.
     ``coordinate_target_reached``
         after climbing out of a minimum, ``exit_coordinate`` is at or below
         ``exit_target``.
@@ -1416,11 +1424,13 @@ def relaxed_path(
         of the forward hemisphere lies above the current point even at the
         smallest step.
     ``asymptote_not_approached``
-        the energy range of that trailing window has not fallen by 10% during
-        ``patience`` consecutive windows: the valley is not flattening (a
-        bound coordinate climbing a wall, a potential leaving its fitted
-        domain, a path that wanders).  This bounds the work without assuming
-        a distance.
+        the energy range of that trailing window has failed to fall by 10%
+        for ``patience`` consecutive checks (spaced by the window, or by 15%
+        of the tail arc length in a verified convergent power-law tail): the
+        valley is not flattening (a bound coordinate climbing a wall, a
+        constant-slope ramp, a potential leaving its fitted domain, a path
+        that wanders).  This bounds the work without assuming a distance or
+        rejecting long-range ionic ``-C_n / R^n`` channels.
     ``step_collapsed``
         the tangent kept turning by more than ``max_angle_degrees`` at the
         smallest step for ten consecutive steps.
@@ -1472,10 +1482,14 @@ def relaxed_path(
     energy = float(potential(x))
     points, energies, arcs = [x.copy()], [energy], [0.0]
     current = step
+    max_step_used = step
     cos_limit = np.cos(np.radians(max_angle_degrees))
+    cos_straight = float(np.cos(np.radians(min(2.0, 0.25 * max_angle_degrees))))
     window = 10.0 * step
-    best_range, stale, next_check = np.inf, 0, window
+    origin_arc, origin_index = 0.0, 0
+    best_range, last_checked_range, stale, next_check = np.inf, np.inf, 0, window
     tail_range, forced, forced_total = np.inf, 0, 0
+    straight_steps, rising_steps, prev_lg, prev_mid_arc, tail_exponent = 0, 0, None, None, None
     status, message = None, None
     max_energy, minima = energy, []
     # Descent: ``slope`` is dV/ds along the tangent at the current point,
@@ -1493,6 +1507,14 @@ def relaxed_path(
     # point and ``heading`` the direction of the last move, for the turn test.
     climbing, heading, coordinate = False, t, None
 
+    def vibrational_vector(point, vec):
+        if not rigid_body:
+            return vec
+        from .centroid_path import rigid_body_modes
+
+        modes = rigid_body_modes(point.reshape(-1, 3), (sqrt_m**2).reshape(-1, 3)[:, 0])
+        return vec - modes @ (modes.T @ vec)
+
     def sphere(y, w, h):
         v = t + w @ y
         norm = np.linalg.norm(v)
@@ -1502,9 +1524,18 @@ def relaxed_path(
         # d(d)/dy = (W - d d^T W)/|v|
         return float(potential(trial)), h * (w.T @ g - (d @ g) * (w.T @ d)) / norm
 
-    def plane(y, w, h):
-        trial = x + (h * t + w @ y) / sqrt_m
+    def plane(y, t_step, w, h):
+        trial = x + (h * t_step + w @ y) / sqrt_m
         return float(potential(trial)), w.T @ (np.asarray(gradient(trial), float) / sqrt_m)
+
+    def bounded_plane(z, t_step, w, h, r_max, reg):
+        scale2 = float(z @ z) / (r_max * r_max)
+        denom = np.sqrt(1.0 + scale2)
+        y = z / denom
+        trial = x + (h * t_step + w @ y) / sqrt_m
+        g_w = w.T @ (np.asarray(gradient(trial), float) / sqrt_m) + reg * y
+        jac = (g_w - z * float(z @ g_w) / (r_max * r_max * (1.0 + scale2))) / denom
+        return float(potential(trial)) + 0.5 * reg * float(y @ y), jac
 
     def exit_direction(point):
         value, derivative = exit_coordinate(point)
@@ -1512,43 +1543,69 @@ def relaxed_path(
         d = -np.asarray(derivative, dtype=float).ravel() / sqrt_m
         if d.shape != (n,) or not np.isfinite(value) or not np.isfinite(d).all():
             raise ValueError("exit_coordinate returned a non-finite value or a gradient of the wrong shape")
-        if rigid_body:
-            from .centroid_path import rigid_body_modes
-
-            modes = rigid_body_modes(point.reshape(-1, 3), (sqrt_m**2).reshape(-1, 3)[:, 0])
-            d = d - modes @ (modes.T @ d)
+        d = vibrational_vector(point, d)
         norm = float(np.linalg.norm(d))
         if norm == 0.0:
             raise ValueError("exit_coordinate has no vibrational gradient here")
-        return value, d / norm
+        return value, d / norm, norm
 
     while status is None:
         if max_steps is not None and len(points) > max_steps:
             status = "max_steps_exhausted"
             break
         at_minimum = False
+        aligned_rising = False
+        s_to_target = None
         try:
             if climbing:
-                value, t = exit_direction(x)
+                value, t, exit_grad_norm = exit_direction(x)
                 coordinate["end"] = value
                 if coordinate["start"] is None:
                     coordinate["start"] = value
                 if value <= exit_target:
                     status = "coordinate_target_reached"
                     break
+                s_to_target = (value - exit_target) / exit_grad_norm
+                h_step = min(current, max(step, 0.5 * s_to_target)) if current > step else current
                 w = _vibrational_complement(x, t, sqrt_m, rigid_body)
-                result = minimize(plane, np.zeros(w.shape[1]), args=(w, current), jac=True, method="BFGS",
-                                  options={"gtol": 1e-10, "maxiter": 400})
-                trial = x + (current * t + w @ result.x) / sqrt_m
+                bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
+                result = minimize(plane, np.zeros(w.shape[1]), args=(t, w, h_step), jac=True, method="BFGS",
+                                  options={"gtol": bfgs_gtol, "maxiter": 400})
+                trial = x + (h_step * t + w @ result.x) / sqrt_m
                 trial_energy = float(result.fun)
             else:
                 w = _vibrational_complement(x, t, sqrt_m, rigid_body)
-                result = minimize(sphere, np.zeros(w.shape[1]), args=(w, current), jac=True, method="BFGS",
-                                  options={"gtol": 1e-10, "maxiter": 400})
-                v = t + w @ result.x
-                trial = x + current * (v / np.linalg.norm(v)) / sqrt_m
-                trial_energy = float(result.fun)
-                uphill = trial_energy > energy
+                g_vib = vibrational_vector(x, g_here)
+                g_vib_norm = float(np.linalg.norm(g_vib))
+                g_hat = g_vib / g_vib_norm if g_vib_norm > 0.0 else None
+                aligned_rising = (
+                    previous is None
+                    and slope > 0.0
+                    and max_angle_degrees < 45.0
+                    and (
+                        rising_steps >= 5
+                        or (
+                            g_hat is not None
+                            and float(g_hat @ t) >= cos_limit
+                            and (heading is None or float(g_hat @ heading) >= cos_limit)
+                        )
+                    )
+                )
+                if aligned_rising:
+                    # Every direction inside the forward turn cone is strictly
+                    # uphill; skip unconstrained hemisphere minimization so soft
+                    # asymptotic rotations cannot slide sideways to the equator.
+                    uphill = True
+                    trial = None
+                    trial_energy = np.inf
+                else:
+                    bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
+                    result = minimize(sphere, np.zeros(w.shape[1]), args=(w, current), jac=True, method="BFGS",
+                                      options={"gtol": bfgs_gtol, "maxiter": 400})
+                    v = t + w @ result.x
+                    trial = x + current * (v / np.linalg.norm(v)) / sqrt_m
+                    trial_energy = float(result.fun)
+                    uphill = trial_energy > energy
                 if uphill and slope >= 0 and previous is not None and previous[2] @ t < 0:
                     # The last step crossed the bottom of the valley: go back
                     # to the descending point before it, approach with shorter steps.
@@ -1558,21 +1615,92 @@ def relaxed_path(
                     energies.pop()
                     arcs.pop()
                     current = 0.5 * last_length
+                    straight_steps, prev_lg, prev_mid_arc = 0, None, None
                     if current >= smallest:
                         continue
                     at_minimum = True
                 elif uphill and slope < 0 and current > smallest:
                     # The minimum lies closer than this sphere: refine.
                     current *= 0.5
+                    straight_steps, prev_lg, prev_mid_arc = 0, None, None
                     continue
                 elif uphill and slope < 0 and trial_energy - energy > 1e-12 * max(1.0, abs(energy)):
                     at_minimum = True
-                elif uphill:
-                    # Climbing, or a plateau indistinguishable from flat: step forward.
-                    result = minimize(plane, np.zeros(w.shape[1]), args=(w, current), jac=True,
-                                      method="BFGS", options={"gtol": 1e-10, "maxiter": 400})
+                elif uphill and not aligned_rising:
+                    # Climbing near a wall or plateau: standard hyperplane step.
+                    bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
+                    result = minimize(plane, np.zeros(w.shape[1]), args=(t, w, current), jac=True,
+                                      method="BFGS", options={"gtol": bfgs_gtol, "maxiter": 400})
                     trial = x + (current * t + w @ result.x) / sqrt_m
                     trial_energy = float(result.fun)
+                elif uphill:
+                    # Climbing an aligned valley: bound transverse excursion to
+                    # the forward cone and smoothly attenuate unrelaxed soft
+                    # rotational modes while re-relaxing stiff orthogonal bonds.
+                    if w.shape[1]:
+                        ref_dir = heading if heading is not None else t
+                        base_angle = float(np.arccos(np.clip(t @ ref_dir, -1.0, 1.0)))
+                        cone_angle = max(
+                            np.radians(min(2.0, 0.5 * max_angle_degrees)),
+                            0.9 * (np.radians(max_angle_degrees) - base_angle),
+                        )
+                        r_max = current * float(np.tan(min(cone_angle, np.radians(80.0))))
+                        reg = max(slope, 0.0) / min(current, step)
+                        bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
+                        x_fwd = x + current * t / sqrt_m
+                        e_fwd = float(potential(x_fwd))
+                        g_fwd = np.asarray(gradient(x_fwd), float) / sqrt_m
+                        g_w0 = w.T @ g_fwd
+                        result = minimize(bounded_plane, np.zeros(w.shape[1]),
+                                          args=(t, w, current, r_max, reg), jac=True,
+                                          method="BFGS", options={"gtol": bfgs_gtol, "maxiter": 400})
+                        z = result.x
+                        y = z / np.sqrt(1.0 + float(z @ z) / (r_max * r_max))
+                        trial = x + (current * t + w @ y) / sqrt_m
+                        if reg > 0.0 and float(y @ y) > 0.0:
+                            g_w_end = w.T @ (np.asarray(gradient(trial), float) / sqrt_m)
+                            norm_end = float(np.linalg.norm(g_w_end))
+                            if norm_end > 0.0:
+                                u_soft = g_w_end / norm_end
+                                denom_soft = max(norm_end, abs(float(g_w0 @ u_soft)))
+                                rho = norm_end / denom_soft if denom_soft > 0.0 else 0.0
+                                if rho > 0.10:
+                                    t_soft = min(1.0, (rho - 0.10) / 0.25)
+                                    alpha_soft = t_soft * t_soft * (3.0 - 2.0 * t_soft)
+                                    y_stiff = y - alpha_soft * float(y @ u_soft) * u_soft
+                                    if w.shape[1] > 1:
+                                        q_soft, _ = np.linalg.qr(
+                                            np.column_stack([u_soft, np.eye(w.shape[1])])
+                                        )
+                                        b_stiff = q_soft[:, 1 : w.shape[1]]
+                                        w_stiff = w @ b_stiff
+                                        t_locked = current * t + float(
+                                            (1.0 - alpha_soft) * (y @ u_soft)
+                                        ) * (w @ u_soft)
+
+                                        def _stiff_plane(ys):
+                                            pt = x + (t_locked + w_stiff @ ys) / sqrt_m
+                                            return (
+                                                float(potential(pt)),
+                                                w_stiff.T @ (np.asarray(gradient(pt), float) / sqrt_m),
+                                            )
+
+                                        res_stiff = minimize(
+                                            _stiff_plane,
+                                            b_stiff.T @ y_stiff,
+                                            jac=True,
+                                            method="BFGS",
+                                            options={"gtol": bfgs_gtol, "maxiter": 200},
+                                        )
+                                        trial = x + (t_locked + w_stiff @ res_stiff.x) / sqrt_m
+                                    else:
+                                        trial = x + (current * t + w @ y_stiff) / sqrt_m
+                        trial_energy = float(potential(trial))
+                        if trial_energy > e_fwd:
+                            trial, trial_energy = x_fwd, e_fwd
+                    else:
+                        trial = x + current * t / sqrt_m
+                        trial_energy = float(potential(trial))
         except (ArithmeticError, ValueError, RuntimeError) as error:
             status, message = "potential_failure", f"{type(error).__name__}: {error}"
             break
@@ -1587,7 +1715,9 @@ def relaxed_path(
             # not be judged against the flat bottom of the well.
             climbing, heading, current = True, None, step
             coordinate = {"start": None, "end": None, "target": exit_target}
-            best_range, stale, next_check = np.inf, 0, arcs[-1] + window
+            origin_arc, origin_index = arcs[-1], len(points) - 1
+            best_range, last_checked_range, stale, next_check = np.inf, np.inf, 0, origin_arc + window
+            straight_steps, prev_lg, prev_mid_arc = 0, None, None
             continue
         if not np.isfinite(trial_energy) or not np.isfinite(trial).all():
             status, message = "potential_failure", "non-finite energy or geometry on the path"
@@ -1595,7 +1725,9 @@ def relaxed_path(
         move = (trial - x) * sqrt_m
         length = float(np.linalg.norm(move))
         new_t = move / length
-        if heading is not None and new_t @ heading < cos_limit:
+        turn_cos = 1.0 if heading is None else float(np.clip(new_t @ heading, -1.0, 1.0))
+        if heading is not None and turn_cos < cos_limit:
+            straight_steps, prev_lg, prev_mid_arc = 0, None, None
             if current > smallest:
                 current *= 0.5
                 continue
@@ -1614,31 +1746,100 @@ def relaxed_path(
         if not np.isfinite(g_trial).all():
             status, message = "potential_failure", "non-finite gradient on the path"
             break
+        if not climbing and slope < 0.0 and current > step and float(g_trial @ new_t) >= 0.0:
+            # An adaptively grown descent step crossed a minimum; shrink and retry.
+            current = max(smallest, 0.5 * current)
+            straight_steps, prev_lg, prev_mid_arc = 0, None, None
+            continue
+        prev_slope = slope
         previous = (x, energy, g_here) if slope < 0 and not climbing else None
         g_here = g_trial
         x, energy, last_length, heading = trial, trial_energy, length, new_t
+        if not climbing and uphill and prev_slope > 0.0:
+            rising_steps += 1
+        else:
+            rising_steps = 0
         if not climbing:
-            t = new_t
+            if aligned_rising:
+                t_next = vibrational_vector(trial, 0.75 * t + 0.25 * new_t)
+                t = t_next / float(np.linalg.norm(t_next))
+            else:
+                t = new_t
         slope = float(g_here @ t)
         max_energy = max(max_energy, energy)
         points.append(x.copy())
         energies.append(energy)
         arcs.append(arcs[-1] + length)
-        current = min(step, 1.5 * current)
-        if arcs[-1] < window * (1.0 - 1e-9):
+        max_step_used = max(max_step_used, length)
+        tail_arc = arcs[-1] - origin_arc
+        mid_arc = arcs[-1] - 0.5 * length
+        if turn_cos >= cos_straight:
+            straight_steps += 1
+        else:
+            straight_steps = 0
+        in_convergent_tail = False
+        in_algebraic_tail = False
+        lg = None
+        d2v = None
+        if prev_slope * slope > 0.0 and 0.0 < abs(slope) < 0.995 * abs(prev_slope) and length > 0.0:
+            d2v = (abs(prev_slope) - abs(slope)) / length
+            lg = length / float(np.log(abs(prev_slope) / abs(slope)))
+            if prev_lg is not None and prev_mid_arc is not None and mid_arc > prev_mid_arc:
+                dlg_ds = (lg - prev_lg) / (mid_arc - prev_mid_arc)
+                if -0.25 <= dlg_ds <= 0.70:
+                    in_convergent_tail = True
+                    if dlg_ds >= 0.08:
+                        in_algebraic_tail = True
+                        tail_exponent = 1.0 / dlg_ds - 1.0
+        prev_lg, prev_mid_arc = lg, mid_arc
+        if (
+            in_algebraic_tail
+            and straight_steps >= 3
+            and tail_arc >= 2.0 * window * (1.0 - 1e-9)
+            and lg is not None
+            and d2v is not None
+        ):
+            turn_angle = float(np.arccos(turn_cos))
+            kappa = turn_angle / length
+            h_curv = 2.0e-3 / max(kappa, 1.0e-30)
+            h_grad = 0.35 * lg
+            h_interp = float(np.sqrt(4.0 * asymptote_tolerance / max(d2v, 1.0e-30)))
+            max_tail_step = max(step, min(64.0 * step, 0.25 * tail_arc, h_grad, h_interp, h_curv))
+            if climbing and s_to_target is not None:
+                max_tail_step = min(max_tail_step, max(step, 0.5 * s_to_target))
+            current = min(max_tail_step, 1.35 * current)
+        elif current > step:
+            if in_convergent_tail and turn_cos >= cos_straight and tail_arc >= 2.0 * window * (1.0 - 1e-9):
+                current = max(step, current)
+            else:
+                current = max(step, 0.5 * current)
+        else:
+            current = min(step, 1.5 * current)
+        if tail_arc < window * (1.0 - 1e-9):
             continue
-        first = int(np.searchsorted(arcs, arcs[-1] - window * (1.0 + 1e-9)))
-        tail_range = float(np.ptp(energies[first:]))
+        s_start = max(origin_arc, arcs[-1] - window * (1.0 + 1e-9))
+        e_start = float(np.interp(s_start, arcs[origin_index:], energies[origin_index:]))
+        first = max(origin_index, int(np.searchsorted(arcs, s_start, side="right")))
+        raw_range = float(np.ptp([e_start, *energies[first:]]))
+        if length > step:
+            g_end_vib = vibrational_vector(x, g_here)
+            tail_range = max(raw_range, float(np.linalg.norm(g_end_vib)) * window)
+        else:
+            tail_range = raw_range
         if tail_range < asymptote_tolerance:
             status = PATH_CONVERGED
         elif arcs[-1] >= next_check:
-            next_check += window
+            stride = max(window, 0.15 * tail_arc) if in_convergent_tail else window
+            next_check = arcs[-1] + stride
             if tail_range < 0.9 * best_range:
                 best_range, stale = tail_range, 0
+            elif in_convergent_tail and tail_range < 0.9 * last_checked_range:
+                stale = 0
             else:
                 stale += 1
                 if stale >= patience:
                     status = "asymptote_not_approached"
+            last_checked_range = tail_range
     path = np.asarray(points)
     if not return_info:
         return path
@@ -1657,6 +1858,8 @@ def relaxed_path(
         "gradient_norm": minima[-1]["gradient_norm"] if status == "minimum_reached" else None,
         "exit_coordinate": coordinate,
         "final_step": float(current),
+        "max_step_used": float(max_step_used),
+        "tail_decay_exponent": None if tail_exponent is None else float(tail_exponent),
         "unresolved_turns": int(forced_total),
         "max_steps": None if max_steps is None else int(max_steps),
         "message": message,
@@ -1680,6 +1883,8 @@ def assemble_reaction_path(
     product_asymptote_tolerance: float | None = None,
     reactant_coordinate: Callable[[np.ndarray], tuple[float, np.ndarray]] | None = None,
     reactant_target: float = 0.0,
+    product_coordinate: Callable[[np.ndarray], tuple[float, np.ndarray]] | None = None,
+    product_target: float = 0.0,
 ) -> tuple[np.ndarray, dict]:
     """Extend a sampled core path (e.g. the ring-polymer mean path) to both ends.
 
@@ -1699,7 +1904,11 @@ def assemble_reaction_path(
       ``product_well_drop`` (energy) below the highest energy on the path, or
       as ``product_asymptote`` when ``product_asymptote_tolerance`` is given
       and the minimum is a shallow asymptotic van der Waals exit well whose
-      approach has already settled within that tolerance;
+      approach has already settled within that tolerance.  With
+      ``product_coordinate`` (``x -> (value, gradient)`` decreasing towards
+      separated products), a product minimum is climbed out of along
+      ``-grad(product_coordinate)`` and accepted once ``product_target`` is
+      reached (``product_reference``) or the tail flattens;
     * a reactant continuation that stops in a minimum is never accepted.  It
       is a bound pre-reaction complex, and the rates are normalized per unit
       length on a slice of the *free* reactant channel, which lies beyond it.
@@ -1729,7 +1938,8 @@ def assemble_reaction_path(
                    return_info=True)
     back, reactant = relaxed_path(potential, gradient, points[0], mw[0] - mw[1], masses,
                                   exit_coordinate=reactant_coordinate, exit_target=reactant_target, **options)
-    ahead, product = relaxed_path(potential, gradient, points[-1], mw[-1] - mw[-2], masses, **options)
+    ahead, product = relaxed_path(potential, gradient, points[-1], mw[-1] - mw[-2], masses,
+                                  exit_coordinate=product_coordinate, exit_target=product_target, **options)
     path = np.concatenate([back[:0:-1], points, ahead[1:]])
     top = max(max(float(potential(p)) for p in points), reactant["max_energy"], product["max_energy"])
     for side, end in (("reactant", reactant), ("product", product)):
@@ -1739,6 +1949,17 @@ def assemble_reaction_path(
         end["reason"] = None
         if side == "reactant" and end["status"] == "coordinate_target_reached":
             end["converged"], end["accepted"] = True, "reactant_reference"
+            continue
+        if side == "product" and end["status"] == "coordinate_target_reached":
+            end["converged"], end["accepted"] = True, "product_reference"
+            continue
+        if end["status"] == "asymptote_not_approached":
+            tr = end.get("tail_energy_range")
+            end["reason"] = (
+                f"tail energy range {tr:.3g} Eh did not approach tolerance {asymptote_tolerance:.3g} Eh"
+                if tr is not None
+                else f"tail did not approach tolerance {asymptote_tolerance:.3g} Eh"
+            )
             continue
         if end["status"] != "minimum_reached":
             continue
@@ -1762,8 +1983,10 @@ def assemble_reaction_path(
                 tail_span = max(2.0 * float(step), 1e-12)
                 arc_past_top = float(path_arc[-1] - path_arc[k_top])
                 if arc_past_top >= tail_span:
-                    k_tail = max(k_top, int(np.searchsorted(path_arc, path_arc[-1] - tail_span * (1.0 + 1e-9))))
-                    approach_range = float(np.ptp(path_energies[k_tail:]))
+                    s_tail = path_arc[-1] - tail_span * (1.0 + 1e-9)
+                    e_tail = float(np.interp(s_tail, path_arc[k_top:], path_energies[k_top:]))
+                    k_tail = max(k_top, int(np.searchsorted(path_arc, s_tail, side="right")))
+                    approach_range = float(np.ptp([e_tail, *path_energies[k_tail:]]))
                 else:
                     approach_range = float("inf")
                 end["asymptote_reference_tolerance"] = tol
@@ -1780,14 +2003,19 @@ def assemble_reaction_path(
                 end["reason"] = (f"product well only {end['drop_below_top']:.3g} below the barrier top "
                                  f"(needs {product_well_drop:.3g}): not committed")
     accepted = bool(reactant["converged"] and product["converged"])
+    continuation_desc = (
+        "steepest-descent sphere (uphill: hyperplane) path following in mass-weighted coordinates"
+        + ("; out of a reactant minimum: hyperplane steps along -grad(reactant coordinate)"
+           if reactant_coordinate is not None else "")
+        + ("; out of a product minimum: hyperplane steps along -grad(product coordinate)"
+           if product_coordinate is not None else "")
+    )
     info = {
         "core_points": int(len(points)),
         "reactant_continuation_points": int(len(back) - 1),
         "product_continuation_points": int(len(ahead) - 1),
         "core_slice": [int(len(back) - 1), int(len(back) - 1 + len(points))],
-        "continuation": "steepest-descent sphere (uphill: hyperplane) path following in mass-weighted coordinates"
-                        + ("; out of a reactant minimum: hyperplane steps along -grad(reactant coordinate)"
-                           if reactant_coordinate is not None else ""),
+        "continuation": continuation_desc,
         "step": float(step),
         "reactant_termination": reactant,
         "product_termination": product,
@@ -1798,6 +2026,7 @@ def assemble_reaction_path(
             None if product_asymptote_tolerance is None else float(product_asymptote_tolerance)
         ),
         "reactant_target": float(reactant_target) if reactant_coordinate is not None else None,
+        "product_target": float(product_target) if product_coordinate is not None else None,
     }
     return path, info
 
