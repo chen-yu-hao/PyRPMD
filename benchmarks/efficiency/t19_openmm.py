@@ -133,7 +133,23 @@ def model_case(name, atoms):
     return model, ["Ar"] * atoms, q / BOHR_NM, {"cell": np.eye(3) * side / BOHR_NM}
 
 
-def _measure(options, mode, workers, frames, references, warmup, atol, rtol):
+def _reference_tolerances(selected, model_name):
+    """Return (energy_atol, energy_rtol, forces_atol, forces_rtol) vs Reference."""
+    if selected == "CPU":
+        return 1e-7, 3e-6, 1e-7, 3e-6
+    if selected == "CUDA":
+        if model_name == "water":
+            return 2e-7, 2e-6, 2e-7, 2e-6
+        # OpenMM CUDA Precision="double" accumulates coordinates, energies, and
+        # forces in float64, but stores force-field parameter tables such as
+        # NonbondedForce (c6, c12) and bonded (r0, k) in float32 (causing
+        # rel |ΔE| ~ 3.7e-8 on LJ vs CPU Reference while CUDA modes agree to float64).
+        return 1e-7, 1e-5, 1e-9, 1e-5
+    return 1e-12, 1e-10, 1e-12, 1e-10
+
+
+def _measure(options, mode, workers, frames, references, warmup,
+             energy_atol, energy_rtol, forces_atol, forces_rtol):
     started = time.perf_counter()
     provider = OpenMMPotential(**options, batch_mode=mode, max_workers=workers)
     construction = time.perf_counter() - started
@@ -141,21 +157,26 @@ def _measure(options, mode, workers, frames, references, warmup, atol, rtol):
         first = time.perf_counter()
         provider.evaluate(frames[0])
         cold = time.perf_counter() - first
-        samples, maximum = [], {}
+        samples, maximum, evaluated = [], {}, []
         scaled_error = 0.
+        field_tolerances = {
+            "energy": (energy_atol, energy_rtol),
+            "forces": (forces_atol, forces_rtol),
+        }
         for index, frame in enumerate(frames):
             started = time.perf_counter()
             actual = provider.evaluate(frame)
             elapsed = time.perf_counter() - started
             if index >= warmup:
                 samples.append(elapsed)
+            evaluated.append(actual)
             reference = references[index]
             for name, value in errors(actual, reference).items():
                 maximum[name] = max(maximum.get(name, 0.), value)
-            for field in ("energy", "forces"):
+            for field, (f_atol, f_rtol) in field_tolerances.items():
                 value, expected = getattr(actual, field), getattr(reference, field)
                 scaled_error = max(scaled_error, float(np.max(
-                    np.abs(value - expected) / (atol + rtol * np.abs(expected)))))
+                    np.abs(value - expected) / (f_atol + f_rtol * np.abs(expected)))))
         return {"status": "measured" if scaled_error <= 1 else "correctness_failed",
                 "construction_seconds": construction, "cold_evaluation_seconds": cold,
                 "seconds_per_batch_samples": samples,
@@ -163,21 +184,29 @@ def _measure(options, mode, workers, frames, references, warmup, atol, rtol):
                 "median_seconds_per_batch": statistics.median(samples),
                 "median_seconds_per_frame": statistics.median(samples) / len(frames[0]),
                 "reference_errors": maximum, "maximum_scaled_error": scaled_error,
-                "atol": atol, "rtol": rtol, "provider_metadata": provider.metadata,
+                "atol": energy_atol, "rtol": energy_rtol,
+                "forces_atol": forces_atol, "forces_rtol": forces_rtol,
+                "provider_metadata": provider.metadata,
                 "resident_contexts": len(provider._contexts),
                 "resident_rpmd_copies": provider.integrator.getNumCopies() if mode == "rpmd" else None,
                 "synchronization": "getState returns host energy and forces before timing stops",
-                "transfer_contract": "per_copy_upload_and_result_download"}
+                "transfer_contract": "per_copy_upload_and_result_download",
+                "_evaluated": evaluated}
     finally:
         provider.close()
 
 
 def _aggregate_rounds(records):
     if any(record["status"] == "failed" for record in records):
+        for record in records:
+            record.pop("_evaluated", None)
         return {"status": "failed", "rounds": records}
     samples = [value for record in records for value in record["seconds_per_batch_samples"]]
     result = {key: value for key, value in records[0].items()
-              if key not in ("construction_seconds", "cold_evaluation_seconds", "round", "position_in_order")}
+              if key not in ("construction_seconds", "cold_evaluation_seconds",
+                             "round", "position_in_order", "_evaluated")}
+    for record in records:
+        record.pop("_evaluated", None)
     result.update(
         status="measured" if all(record["status"] == "measured" for record in records) else "correctness_failed",
         rounds=records, seconds_per_batch_samples=samples,
@@ -194,6 +223,43 @@ def _aggregate_rounds(records):
     # for per-frame cost when a caller chooses an even sample count.
     result["median_seconds_per_frame"] = result["median_seconds_per_batch"] / records[0]["frames_per_batch"]
     return result
+
+
+def _cross_mode_consistency(raw, rounds):
+    """Verify float64-tight agreement across rpmd, contexts, and serial on double-precision platforms."""
+    atol, rtol = 1e-12, 1e-11
+    rpmd_records = raw.get("rpmd", [])
+    if not rpmd_records or any("_evaluated" not in rec for rec in rpmd_records):
+        return None
+    max_scaled = 0.0
+    pair_maxima = {}
+    for label, other_records in raw.items():
+        if label == "rpmd" or any("_evaluated" not in rec for rec in other_records):
+            continue
+        e_abs = f_abs = 0.0
+        for r_idx in range(rounds):
+            for rpmd_out, other_out in zip(rpmd_records[r_idx]["_evaluated"],
+                                           other_records[r_idx]["_evaluated"]):
+                de = np.abs(rpmd_out.energy - other_out.energy)
+                df = np.abs(rpmd_out.forces - other_out.forces)
+                e_abs = max(e_abs, float(np.max(de)))
+                f_abs = max(f_abs, float(np.max(df)))
+                max_scaled = max(
+                    max_scaled,
+                    float(np.max(de / (atol + rtol * np.abs(other_out.energy)))),
+                    float(np.max(df / (atol + rtol * np.abs(other_out.forces)))),
+                )
+        pair_maxima[f"rpmd_vs_{label}"] = {
+            "energy_max_abs_error": e_abs,
+            "forces_max_abs_error": f_abs,
+        }
+    return {
+        "atol": atol,
+        "rtol": rtol,
+        "maximum_scaled_error": max_scaled,
+        "passed": max_scaled <= 1.0,
+        "pairs": pair_maxima,
+    }
 
 
 def _model_parameters(name, model, q, extras):
@@ -241,8 +307,7 @@ def run_case(*, model_name, beads, atoms, device, platform=None, workers=(1, 4),
         properties["Precision"] = "double"
     options = {"model": model, "symbols": symbols, "device": device,
                "platform": selected, "properties": properties, **extras}
-    atol, rtol = ((1e-7, 3e-6) if selected == "CPU" else
-                  ((2e-7, 2e-6) if model_name == "water" else (1e-12, 1e-10)))
+    e_atol, e_rtol, f_atol, f_rtol = _reference_tolerances(selected, model_name)
     modes = [("serial", 1), *(("contexts", worker) for worker in workers), ("rpmd", 1)]
     raw = {f"contexts-{worker}" if mode == "contexts" else mode: [] for mode, worker in modes}
     mode_orders = []
@@ -252,12 +317,17 @@ def run_case(*, model_name, beads, atoms, device, platform=None, workers=(1, 4),
         for position, (mode, worker) in enumerate(ordered):
             label = f"contexts-{worker}" if mode == "contexts" else mode
             try:
-                record = _measure(options, mode, worker, frames, references, warmup, atol, rtol)
+                record = _measure(options, mode, worker, frames, references, warmup,
+                                  e_atol, e_rtol, f_atol, f_rtol)
             except Exception as exc:
                 record = {"status": "failed", "error_type": type(exc).__name__, "reason": str(exc)}
             record.update(round=round_index, position_in_order=position)
             raw[label].append(record)
+    cross_mode = _cross_mode_consistency(raw, rounds) if selected in ("CUDA", "Reference") else None
     results = {label: _aggregate_rounds(records) for label, records in raw.items()}
+    if cross_mode is not None and not cross_mode["passed"] and "rpmd" in results:
+        if results["rpmd"]["status"] == "measured":
+            results["rpmd"]["status"] = "correctness_failed"
     serial = results["serial"]
     if serial["status"] == "measured":
         for record in results.values():
@@ -272,6 +342,7 @@ def run_case(*, model_name, beads, atoms, device, platform=None, workers=(1, 4),
             "model_parameters": _model_parameters(model_name, model, q, extras),
             "warmup": warmup, "repeats": repeats, "rounds": rounds, "seed": seed,
             "mode_orders": mode_orders,
+            "cross_mode_consistency": cross_mode,
             "modes": results}
 
 

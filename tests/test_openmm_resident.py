@@ -362,7 +362,13 @@ def test_cuda_rpmd_bank_matches_cpu_float64_and_contexts(beads):
     with OpenMMPotential(model, ["H", "H"], device=device, batch_mode="rpmd") as resident:
         result = resident.evaluate(q)
         assert resident.metadata["platform_properties"]["Precision"] == "double"
-        np.testing.assert_allclose(result.energy, expected.energy, atol=1e-12, rtol=1e-10)
-        np.testing.assert_allclose(result.forces, expected.forces, atol=1e-12, rtol=1e-10)
-        np.testing.assert_allclose(result.energy, context_result.energy, atol=1e-12, rtol=1e-10)
-        np.testing.assert_allclose(result.forces, context_result.forces, atol=1e-12, rtol=1e-10)
+        # Even with Precision="double", OpenMM's CUDA HarmonicBondForce kernel
+        # stores (r0, k) as float2, shifting r0=0.15 nm to float32(0.15) relative
+        # to CPU Reference while keeping CUDA rpmd and contexts identical to float64.
+        np.testing.assert_allclose(result.energy, expected.energy, atol=1e-7, rtol=1e-5)
+        np.testing.assert_allclose(result.forces, expected.forces, atol=1e-9, rtol=1e-5)
+        r = (q[:, 1, 0] - q[:, 0, 0]) * BOHR_NM
+        r0_cuda = float(np.float32(.15))
+        np.testing.assert_allclose(result.energy, 50 * (r - r0_cuda)**2 * KJ_MOL_TO_AU, atol=1e-12, rtol=1e-11)
+        np.testing.assert_allclose(result.energy, context_result.energy, atol=1e-12, rtol=1e-11)
+        np.testing.assert_allclose(result.forces, context_result.forces, atol=1e-12, rtol=1e-11)
