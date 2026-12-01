@@ -77,7 +77,8 @@ Saved gas-phase rate runs can be reanalyzed with `pyrpmd rate-postprocess RUN --
 reference normalization and signed channel fluxes. Results are written separately while preserving
 the original energy and convergence diagnostics. When a rate run has post-hoc subspace quantum
 correction artifacts under `RUN/subspace/` (written by `[rate.subspace_correction]`,
-`pyrpmd run ... --stage subspace`, `pyrpmd subspace-correct`, or `correct_rate_run`),
+`pyrpmd run ... --stage subspace`, or `pyrpmd subspace-correct`) or
+`RUN/rate_quantum_corrected.json` (the default destination of `correct_rate_run`),
 `pyrpmd analyze RUN` (`analyze_run`) dynamically attaches the latest `subspace_correction`
 status and valid `quantum_corrected_rate` without modifying `summary.json` or
 `results/summary.json`; see [Subspace rate correction](../subspace-correction.md).

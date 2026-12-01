@@ -94,14 +94,14 @@ pyrpmd run calculation.inp --resume
 root rank 上运行一次，调用 SciPy/NumPy 精确量子求解器与子空间 RPMD 求解器。
 
 `mode = "apply"` 在启动路径和网格构建前会先做预检（`check_correctable_rate_run`），确认已保存运行包含非空的 RPMD 速率估计，随后计算修正因子 $C_S$ 并乘上该估计（独立命令 `pyrpmd subspace-correct` 同样执行该预检）；
-`mode = "factor_only"` 计算相同的量子/RPMD 比值，但不要求全维速率非空，也不写出修正后速率文件：使用默认的 `path.source = "mep"` 时仅需已保存的体系、PES 与鞍点，而质心类路径来源另需完整的 `centroid_path.npz` 统计矩（在完整 `run` 中 `factor_only` 不会跳过常规速率采样阶段，若已有保存数据请加 `--stage subspace`；若无需任何 `rate` 目录直接由鞍点和 PES 算 $C_S$，见场景 C 与 [`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py)）。
+`mode = "factor_only"` 计算相同的量子/RPMD 比值，但不要求全维速率非空，也不写出修正后速率文件：当磁盘上不存在 `centroid_path.npz` 且使用 `path.source = "mep"`（非伞抽样 `.inp` 中须显式写出）时，仅需已保存的体系、PES 与鞍点；而质心类路径来源（或磁盘上已存在 `centroid_path.npz` 时）则必须具备完整的窗口质心统计矩（在完整 `run` 中 `factor_only` 不会跳过常规速率采样阶段，若已有保存数据请加 `--stage subspace`；若无需任何 `rate` 目录直接由鞍点和 PES 算 $C_S$，见场景 C 与 [`examples/subspace_correction/molecular_ts_to_cs.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/examples/subspace_correction/molecular_ts_to_cs.py)）。
 
 温度、珠子数、原子质量、PES 与输出目录全部从主 `rate` 任务自动继承。`[rate.subspace_correction.path]`、
 `.quantum` 与 `.rpmd` 中的有量纲数值一律采用**裸原子单位**，不支持带单位字符串。原生 `.rpmd.windows`
 为整数窗口数（至少为 4）。子空间表拒绝未知字段，且不接受 `source`、`output` 或独立的 `nbeads`。路径环境可选
 `frozen`、`adiabatic` 与 `free_energy`（`relaxed` 仅在 Python API 线性子空间投影中提供）。
 
-原生集成支持使用**本地伞抽样 PMF** 的气相 `task = "rate"`（含独立的 `[rate.pmf]` 伞抽样阶段），并在 `mode = "factor_only"` 且 `path.source = "mep"` 时也允许外部 PMF、metadynamics 和 OPES（其余模式或质心路径来源拒绝非伞抽样 PMF，因其不含窗口质心统计矩）。`surface_rate` 与 `extend` 扩展代次不支持该原生阶段，请使用场景 C（Python API）。
+原生集成支持使用**本地伞抽样 PMF** 的气相 `task = "rate"`（含独立的 `[rate.pmf]` 伞抽样阶段），并在 `.inp` 中**显式**同时设置 `mode = "factor_only"` 与 `path.source = "mep"` 时也允许外部 PMF、metadynamics 和 OPES（省略 `path.source` 或选用其余模式/路径来源会拒绝非伞抽样 PMF，因其不含窗口质心统计矩）。`surface_rate` 与 `extend` 扩展代次不支持该原生阶段，请使用场景 C（Python API）。
 
 #### 输出文件、续跑与异常处理
 
@@ -113,9 +113,9 @@ root rank 上运行一次，调用 SciPy/NumPy 精确量子求解器与子空间
 - `rate_quantum_corrected.json`（`mode = "apply"` 时生成）：修正后的速率点估计、可发布速率（当源速率可发布时）、合成标准误差及源数据文件的 SHA-256 校验值。
 
 完整运行返回值与 `results/summary.json` 会附加 `subspace_correction` 状态记录，不会覆盖原始速率字段；根目录下的
-`summary.json`、PMF、回穿文件、manifest 与已保存输入均不会被改写。`--stage subspace`（或 `pyrpmd subspace-correct`）仅向 `RUN/subspace` 写入；运行 `pyrpmd analyze RUN`（`analyze_run`）时会在不修改已保存摘要文件的前提下动态附加最新的后处理 `subspace_correction` 状态（`status.json` 或 `subspace_pipeline.json`）与有效的 `quantum_corrected_rate`（`rate_quantum_corrected.json`），并自动过滤失败重试或切换 `factor_only` 后遗留的陈旧修正文件。
+`summary.json`、PMF、回穿文件、manifest 与已保存输入均不会被改写。`--stage subspace`（或 `pyrpmd subspace-correct`）仅向 `RUN/subspace` 写入；运行 `pyrpmd analyze RUN`（`analyze_run`）时会在不修改已保存摘要文件的前提下动态附加最新的后处理 `subspace_correction` 状态（`RUN/subspace/status.json` 或 `subspace_pipeline.json`）与有效的 `quantum_corrected_rate`（`RUN/subspace/rate_quantum_corrected.json`，或 `correct_rate_run` 默认写出的 `RUN/rate_quantum_corrected.json`），并自动过滤失败重试或切换 `factor_only` 后遗留的陈旧修正文件。
 
-修改子空间网格、维度或子空间采样控制不会改变主任务的 RPMD 物理指纹（`physics_fingerprint`）。只要解析后的物理配置一致且 PES/模型文件哈希未变，即可直接编辑 `.inp` 并运行 `--stage subspace`。`--stage subspace` 会在调用 PES 前校验保存的输入与 manifest 身份，拒绝修改过温度、珠子数、反应定义、主采样预算或体系的输入，且与 `--resume` 及热启动选项互斥。使用默认 `path.source = "mep"` 时，即使没有 `centroid_path.npz` 也可直接由保存的鞍点与 PES 构建 IRC；若选用质心类路径来源（`path.source != "mep"`），则必须具备完整的伞抽样窗口质心矩。
+修改子空间网格、维度或子空间采样控制不会改变主任务的 RPMD 物理指纹（`physics_fingerprint`）。只要解析后的物理配置一致且 PES/模型文件哈希未变，即可直接编辑 `.inp` 并运行 `--stage subspace`。`--stage subspace` 会在调用 PES 前校验保存的输入与 manifest 身份，拒绝修改过温度、珠子数、反应定义、主采样预算或体系的输入，且与 `--resume` 及热启动选项互斥。当磁盘上不存在 `centroid_path.npz` 时，`path.source = "mep"` 的 `--stage subspace` 与 `pyrpmd subspace-correct` 可直接由保存的鞍点与 PES 构建 IRC；但若磁盘上已存在 `centroid_path.npz`（例如检查点续跑后中途开启了 `centroid_path`）或选用质心类路径来源（`path.source != "mep"`），则会强制校验窗口质心矩完整性，不完整的 `centroid_path.npz` 必须在全新目录重跑伞抽样生成。
 
 原生阶段的 `reuse = true` 会同时校验源数据文件哈希、数值参数、实现代码哈希、珠子数、温度与已保存因子校验和；任何参数变更或记录损坏都会触发重算，绝不仅凭温度相同就复用旧结果。复用因子时仍会重建/检查路径并将其应用到当前保存的速率估计上。
 
@@ -377,7 +377,7 @@ res = apply_subspace_correction(k_rpmd, corr, standard_error=se_rpmd, beta=beta,
 | `surface` 门禁失败（`surface_below_maximum_kt > 1.0`） | 淹没势垒（submerged barrier）位于入口离子–偶极络合物后方，其质心自由能比入口通道自由能瓶颈低 $1\,k_B T$ 以上，短时回穿轨迹陷在络合物内 | 将 RPMD 分割面移至门禁报告的自由能瓶颈位置 `free_energy_bottleneck.maximum_position`（纯 Python 模型可使用 `capture_surface()`） |
 | `grid` 门禁失败且 `dominant: ti` 或 `dominant: surface` | 受约束 TI 或分割面上的环聚合物珠子越出了 2D 网格的横向边界 | 增大 `quantum.padding`（默认 `40.0` $\mathrm{bohr}\cdot\sqrt{m_e}$）以拓宽垂直于反应通道方向的盒子宽度 |
 | `grid` 门禁失败且 `dominant: recrossing` | 回穿轨迹在势能仍向外上升（斜率 $> 0.1\,k_B T / \text{热波长}$）处离开网格，或离开网格后又折返穿过分割面 | 沿反应通道方向延伸盒子或调整吸收势起点（调大 `quantum.product_drop_kt` 或调小 `quantum.reference_kt`） |
-| 报 `InputError: ... requires locally sampled umbrella windows` 或 `centroid_path.npz` 不完整 | 在缺少完整 `centroid_path.npz` 统计矩的情况下请求了质心类 `path.source`（或在非伞抽样 PMF 上使用 `mode = "apply"`） | 从头运行带 `rate.subspace_correction.enabled = true`（或 `output.centroid_path = true`）的伞抽样；或者改用 `path.source = "mep"`（配合 `--stage subspace`、`pyrpmd subspace-correct`、`mode = "factor_only"` 或 Python API） |
+| 报 `InputError: ... requires locally sampled umbrella windows` 或 `centroid_path.npz` 不完整 | 非伞抽样 `.inp` 未显式同时设置 `mode = "factor_only"` 与 `path.source = "mep"`、质心类 `path.source` 缺少 `centroid_path.npz`，或磁盘上存在不完整的 `centroid_path.npz`（如检查点续跑时中途开启 `centroid_path`；只要磁盘上存在 `centroid_path.npz`，即便 `path.source = "mep"` 也会校验其完整性） | 若磁盘上的 `centroid_path.npz` 不完整，请在新目录从头运行带 `rate.subspace_correction.enabled = true`（或 `output.centroid_path = true`）的伞抽样，或通过内存 `RateRun(root=None, ...)` / Python API 计算 $C_S$；当磁盘上不存在 `centroid_path.npz` 时，可使用 `path.source = "mep"`（非伞抽样 `.inp` 须显式同时指定 `mode = "factor_only"` 与 `path.source = "mep"`） |
 
 ### 各门禁的物理机制详解
 

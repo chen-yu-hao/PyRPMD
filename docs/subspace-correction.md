@@ -110,9 +110,10 @@ and subspace RPMD solvers.
 non-null RPMD rate estimate, computes $C_S$, and multiplies that estimate (the standalone
 `pyrpmd subspace-correct` CLI runs the same preflight check before building paths or grids).
 `mode = "factor_only"` computes the same quantum/RPMD ratio without requiring a
-full-system rate estimate or writing a corrected rate; with `path.source = "mep"` (the
-default) it needs only the saved system, PES and saddle, whereas centroid-based path
-sources additionally require complete `centroid_path.npz` moments. In a full run,
+full-system rate estimate or writing a corrected rate; when `centroid_path.npz` is absent
+and `path.source = "mep"` (explicitly set in `.inp` on non-umbrella runs), it needs only the
+saved system, PES and saddle, whereas centroid-based path sources (or any present
+`centroid_path.npz` on disk) require complete window centroid moments. In a full run,
 `factor_only` does not skip the normal rate stages; use `--stage subspace` to avoid
 rerunning those stages on existing data (for a purely TS-only script without any `rate`
 run directory, see Route C and
@@ -128,11 +129,11 @@ The subspace section rejects unknown fields and does not accept `source`,
 
 The native integration supports gas-phase `task = "rate"` with **local
 umbrella PMF sampling** (including the independent `[rate.pmf]` umbrella stage),
-and also allows external PMFs, metadynamics and OPES when `mode = "factor_only"`
-and `path.source = "mep"` (other modes/path sources reject non-umbrella PMFs
-because they lack window centroid moments). `surface_rate` and rate-extension
-generations are not supported by this native stage; use Route C (the Python API)
-instead.
+and also allows external PMFs, metadynamics and OPES when both `mode = "factor_only"`
+and `path.source = "mep"` are set **explicitly** in `.inp` (omitting `path.source` or
+selecting other modes/path sources rejects non-umbrella PMFs because they lack window
+centroid moments). `surface_rate` and rate-extension generations are not supported by
+this native stage; use Route C (the Python API) instead.
 
 #### Outputs, restart and failure handling
 
@@ -148,8 +149,9 @@ record, without replacing the original rate fields. The root `summary.json`,
 PMF, recrossing files, manifest and saved inputs are not rewritten by this stage.
 A stage-only run (or standalone `pyrpmd subspace-correct`) writes only under `RUN/subspace`;
 `pyrpmd analyze RUN` (`analyze_run`) dynamically attaches the latest post-hoc
-`subspace_correction` status (`status.json` or `subspace_pipeline.json`) and valid
-`quantum_corrected_rate` (`rate_quantum_corrected.json`) without mutating saved summaries,
+`subspace_correction` status (`RUN/subspace/status.json` or `subspace_pipeline.json`) and valid
+`quantum_corrected_rate` (`RUN/subspace/rate_quantum_corrected.json`, or
+`RUN/rate_quantum_corrected.json` from `correct_rate_run`) without mutating saved summaries,
 automatically ignoring stale corrected files after a failed or `factor_only` retry.
 
 Changing subspace grid, dimension or sampling controls does not change the RPMD
@@ -158,11 +160,12 @@ when resolved physics still matches; PES/model file hashes remain enforced.
 `--stage subspace` checks saved input/manifest identity before evaluating the PES
 and refuses changed temperature, beads, reaction, sampling or system settings.
 It is incompatible with `--resume` and warm-start options. No sampling or TS
-preparation is performed on this path. With `path.source = "mep"` (the default),
-`--stage subspace` and `pyrpmd subspace-correct` can build the IRC directly from
-the saved saddle and PES even if `centroid_path.npz` is absent; centroid-based path
-sources (`path.source != "mep"`) require complete `centroid_path.npz` moments from
-umbrella sampling.
+preparation is performed on this path. When `centroid_path.npz` is absent on disk,
+`--stage subspace` and `pyrpmd subspace-correct` with `path.source = "mep"` build
+the IRC directly from the saved saddle and PES; however, if `centroid_path.npz`
+exists on disk (for example after enabling `centroid_path` mid-run from a checkpoint)
+or when `path.source != "mep"`, complete window centroid moments are required and an
+incomplete `centroid_path.npz` must be regenerated from a fresh umbrella run.
 
 `reuse = true` for the native stage requires matching source data, numerical
 settings, implementation hashes, bead count, temperature and saved factor checksums.
@@ -488,7 +491,7 @@ model that fails one is recorded but never applied.
 | `surface` fails (`surface_below_maximum_kt > 1.0`) | Submerged barrier behind an entrance complex lies $> 1\,k_B T$ below the upstream centroid free-energy bottleneck; short-time RPMD traps in the complex | Place the RPMD dividing surface at the free-energy bottleneck reported in `free_energy_bottleneck.maximum_position` (for pure Python models, see `capture_surface()`) |
 | `grid` fails with `dominant: ti` or `dominant: surface` | Constrained TI or dividing-surface ring polymers sampled outside the transverse edge of the 2D grid | Increase `quantum.padding` (default `40.0` $\mathrm{bohr}\cdot\sqrt{m_e}$) to widen the 2D box across the channel |
 | `grid` fails with `dominant: recrossing` | Recrossing trajectories exited where $V_S$ still rises outwards ($> 0.1\,k_B T$ per thermal length) or recrossed the dividing surface after leaving the grid | Extend the box/absorber further along the channel (increase `quantum.product_drop_kt` or decrease `quantum.reference_kt`) |
-| `InputError: ... requires locally sampled umbrella windows` or incomplete `centroid_path.npz` | Centroid-based `path.source` (or `mode = "apply"` on a non-umbrella PMF) was requested without complete `centroid_path.npz` moments | Run umbrella sampling from the start with `rate.subspace_correction.enabled = true` (or `output.centroid_path = true`), or use `path.source = "mep"` (via `--stage subspace`, `pyrpmd subspace-correct`, `mode = "factor_only"`, or the Python API) |
+| `InputError: ... requires locally sampled umbrella windows` or incomplete `centroid_path.npz` | Either a non-umbrella `.inp` omitted explicit `mode = "factor_only"` + `path.source = "mep"`, a centroid-based `path.source` lacked `centroid_path.npz`, or a partial `centroid_path.npz` exists on disk (e.g. `centroid_path` enabled mid-run after a checkpoint; any existing `centroid_path.npz` is validated even when `path.source = "mep"`) | If `centroid_path.npz` on disk is incomplete, rerun umbrella sampling from the start in a fresh directory with `rate.subspace_correction.enabled = true` (or `output.centroid_path = true`), or compute $C_S$ via an in-memory `RateRun(root=None, ...)` / Python API. When `centroid_path.npz` is absent, use `path.source = "mep"` (setting both `mode = "factor_only"` and `path.source = "mep"` explicitly on non-umbrella `.inp` files) |
 
 ### Detailed gate mechanics
 

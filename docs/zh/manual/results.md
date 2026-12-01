@@ -68,7 +68,7 @@ bootstrap 给出保存样本的统计误差。没有有效误差时该字段为 
 
 保存的气相速率结果可用 `pyrpmd rate-postprocess RUN --bootstrap 200` 重分析。
 [速率后处理指南](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rate-postprocessing.md)说明二维分割曲线积分、
-参考归一化和有符号通量。后处理结果单独写出，并保留原始能量与收敛诊断。当速率运行包含后处理的量子子空间修正产物（`RUN/subspace/`，由 `[rate.subspace_correction]`、`pyrpmd run ... --stage subspace`、`pyrpmd subspace-correct` 或 `correct_rate_run` 生成）时，`pyrpmd analyze RUN`（`analyze_run`）在不改写磁盘上 `summary.json` 或 `results/summary.json` 的前提下动态附加最新的 `subspace_correction` 状态与有效的 `quantum_corrected_rate`；见[子空间速率修正](../subspace-correction.md)。
+参考归一化和有符号通量。后处理结果单独写出，并保留原始能量与收敛诊断。当速率运行包含后处理的量子子空间修正产物（`[rate.subspace_correction]`、`pyrpmd run ... --stage subspace` 或 `pyrpmd subspace-correct` 写出的 `RUN/subspace/`，或 `correct_rate_run` 默认写出的 `RUN/rate_quantum_corrected.json`）时，`pyrpmd analyze RUN`（`analyze_run`）在不改写磁盘上 `summary.json` 或 `results/summary.json` 的前提下动态附加最新的 `subspace_correction` 状态与有效的 `quantum_corrected_rate`；见[子空间速率修正](../subspace-correction.md)。
 
 气相 `rate` 遵循 Bennett–Chandler 流程：静态 PMF/QTST 因子与动态传输系数共同给出速率。检查 PMF 测度、分割面、
 反应物归一化、受约束母链和回穿平台。`site_rate` 与 `surface_rate` 使用显式反应物盆地和一个有向边界，给出单位为
