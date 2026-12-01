@@ -1,4 +1,6 @@
 """NHC ensemble scaling, independent-reference and extended-energy checks."""
+import inspect
+
 import numpy as np
 import pytest
 
@@ -9,16 +11,28 @@ from pyrpmd.thermostats import NoseHooverChain
 
 @pytest.mark.parametrize("beads", [1, 4])
 def test_nhc_agrees_with_independent_ase_chain_and_excludes_frozen_dofs(beads):
-    ase = pytest.importorskip("ase")
+    pytest.importorskip("ase")
     from ase.md.nose_hoover_chain import NoseHooverChainThermostat
     from ase.units import kB
     masses = np.array([2., 3., 100.])
     dyn = Dynamics(FreePotential(), masses, 2., beads, .01, fixed_atoms=[2],
                    fixed_positions=np.zeros((3, 3)), native=False, seed=13)
     bath = NoseHooverChain(dyn, tdamp=.3, chain_length=3, substeps=2)
-    reference = NoseHooverChainThermostat(num_atoms_global=2 * beads,
-        masses=np.tile(masses[:2], beads)[:, None], temperature_K=(beads / 2) / kB,
-        tdamp=.3, tchain=3, tloop=2)
+    # ASE >= 3.30 replaced num_atoms_global with explicit ndof (3 * mobile atoms).
+    params = inspect.signature(NoseHooverChainThermostat.__init__).parameters
+    dof_kwarg = (
+        {"ndof": 6 * beads}
+        if "ndof" in params
+        else {"num_atoms_global": 2 * beads}
+    )
+    reference = NoseHooverChainThermostat(
+        **dof_kwarg,
+        masses=np.tile(masses[:2], beads)[:, None],
+        temperature_K=(beads / 2) / kB,
+        tdamp=.3,
+        tchain=3,
+        tloop=2,
+    )
     state = State(np.zeros((beads, 3, 3)), dyn.sample_momenta())
     refp = state.p[:, :2].reshape(-1, 3).copy()
     refq = state.q.copy()
