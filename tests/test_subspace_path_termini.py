@@ -521,8 +521,10 @@ def test_ionic_negative_cases_reject_shoulder_dimples_midhill_cuts_and_nonintegr
     assert not gates_cut["valid"] and "max_steps_exhausted" in gates_cut["failures"][0]
 
 
-def test_molecular_9d_cartesian_ionic_asymptote_preserves_com_and_bath_stability():
+def test_molecular_9d_cartesian_ionic_asymptote_preserves_com_and_bath_stability(monkeypatch):
     """Full 9D Cartesian ion + diatomic (rigid_body=True) reaches -C_3/R^3 - C_4/R^4 asymptote cleanly."""
+    import pyrpmd.analysis.subspace_model as sm
+
     atom_masses = np.array([16.0, 1.007825, 1.007825]) * AMU
     cart_masses = np.repeat(atom_masses, 3)
 
@@ -593,3 +595,25 @@ def test_molecular_9d_cartesian_ionic_asymptote_preserves_com_and_bath_stability
     )
     assert model.provenance["bath_stable"]
     assert validity_gates({"path_termination": {"reactant": info, "product": info}, **model.provenance})["valid"]
+
+    # Basis-rotation invariance across LAPACK/BLAS QR sign & angle conventions:
+    orig_vc = sm._vibrational_complement
+    rng = np.random.default_rng(20)
+
+    def rotated_vc(x, t, sqrt_m, rigid_body):
+        w = orig_vc(x, t, sqrt_m, rigid_body)
+        if w.shape[1] == 2:
+            ang = float(rng.uniform(0.0, 2.0 * np.pi))
+            flip = float(rng.choice([-1.0, 1.0]))
+            rot = np.array([[np.cos(ang), -flip * np.sin(ang)], [np.sin(ang), flip * np.cos(ang)]])
+            return w @ rot
+        return w
+
+    monkeypatch.setattr(sm, "_vibrational_complement", rotated_vc)
+    _, info_rot = relaxed_path(
+        mol_pot, mol_grad, start, direction, cart_masses,
+        step=8.0, rigid_body=True, asymptote_tolerance=1e-6, patience=20, return_info=True,
+    )
+    assert info_rot["status"] == "asymptote_converged" and info_rot["converged"]
+    assert info_rot["steps"] == info["steps"]
+    assert info_rot["max_step_used"] == pytest.approx(info["max_step_used"], rel=1e-6)

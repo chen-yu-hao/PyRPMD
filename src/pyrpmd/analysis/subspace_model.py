@@ -1568,8 +1568,9 @@ def relaxed_path(
                 s_to_target = (value - exit_target) / exit_grad_norm
                 h_step = min(current, max(step, 0.5 * s_to_target)) if current > step else current
                 w = _vibrational_complement(x, t, sqrt_m, rigid_body)
+                bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
                 result = minimize(plane, np.zeros(w.shape[1]), args=(t, w, h_step), jac=True, method="BFGS",
-                                  options={"gtol": 1e-10, "maxiter": 400})
+                                  options={"gtol": bfgs_gtol, "maxiter": 400})
                 trial = x + (h_step * t + w @ result.x) / sqrt_m
                 trial_energy = float(result.fun)
             else:
@@ -1598,8 +1599,9 @@ def relaxed_path(
                     trial = None
                     trial_energy = np.inf
                 else:
+                    bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
                     result = minimize(sphere, np.zeros(w.shape[1]), args=(w, current), jac=True, method="BFGS",
-                                      options={"gtol": 1e-10, "maxiter": 400})
+                                      options={"gtol": bfgs_gtol, "maxiter": 400})
                     v = t + w @ result.x
                     trial = x + current * (v / np.linalg.norm(v)) / sqrt_m
                     trial_energy = float(result.fun)
@@ -1626,14 +1628,15 @@ def relaxed_path(
                     at_minimum = True
                 elif uphill and not aligned_rising:
                     # Climbing near a wall or plateau: standard hyperplane step.
+                    bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
                     result = minimize(plane, np.zeros(w.shape[1]), args=(t, w, current), jac=True,
-                                      method="BFGS", options={"gtol": 1e-10, "maxiter": 400})
+                                      method="BFGS", options={"gtol": bfgs_gtol, "maxiter": 400})
                     trial = x + (current * t + w @ result.x) / sqrt_m
                     trial_energy = float(result.fun)
                 elif uphill:
                     # Climbing an aligned valley: bound transverse excursion to
-                    # the forward cone and project out soft rotational modes
-                    # that would slide backward down the longitudinal slope.
+                    # the forward cone and smoothly attenuate unrelaxed soft
+                    # rotational modes while re-relaxing stiff orthogonal bonds.
                     if w.shape[1]:
                         ref_dir = heading if heading is not None else t
                         base_angle = float(np.arccos(np.clip(t @ ref_dir, -1.0, 1.0)))
@@ -1642,12 +1645,15 @@ def relaxed_path(
                             0.9 * (np.radians(max_angle_degrees) - base_angle),
                         )
                         r_max = current * float(np.tan(min(cone_angle, np.radians(80.0))))
-                        reg = max(slope, 0.0) / current
-                        g_fwd = np.asarray(gradient(x + current * t / sqrt_m), float) / sqrt_m
+                        reg = max(slope, 0.0) / min(current, step)
+                        bfgs_gtol = max(1e-12, min(1e-10, 1e-3 * max(abs(slope), asymptote_tolerance / max(window, 1.0))))
+                        x_fwd = x + current * t / sqrt_m
+                        e_fwd = float(potential(x_fwd))
+                        g_fwd = np.asarray(gradient(x_fwd), float) / sqrt_m
                         g_w0 = w.T @ g_fwd
                         result = minimize(bounded_plane, np.zeros(w.shape[1]),
                                           args=(t, w, current, r_max, reg), jac=True,
-                                          method="BFGS", options={"gtol": 1e-10, "maxiter": 400})
+                                          method="BFGS", options={"gtol": bfgs_gtol, "maxiter": 400})
                         z = result.x
                         y = z / np.sqrt(1.0 + float(z @ z) / (r_max * r_max))
                         trial = x + (current * t + w @ y) / sqrt_m
@@ -1656,10 +1662,42 @@ def relaxed_path(
                             norm_end = float(np.linalg.norm(g_w_end))
                             if norm_end > 0.0:
                                 u_soft = g_w_end / norm_end
-                                if norm_end > 0.4 * abs(float(g_w0 @ u_soft)):
-                                    y_stiff = y - float(y @ u_soft) * u_soft
-                                    trial = x + (current * t + w @ y_stiff) / sqrt_m
+                                denom_soft = max(norm_end, abs(float(g_w0 @ u_soft)))
+                                rho = norm_end / denom_soft if denom_soft > 0.0 else 0.0
+                                if rho > 0.10:
+                                    t_soft = min(1.0, (rho - 0.10) / 0.25)
+                                    alpha_soft = t_soft * t_soft * (3.0 - 2.0 * t_soft)
+                                    y_stiff = y - alpha_soft * float(y @ u_soft) * u_soft
+                                    if w.shape[1] > 1:
+                                        q_soft, _ = np.linalg.qr(
+                                            np.column_stack([u_soft, np.eye(w.shape[1])])
+                                        )
+                                        b_stiff = q_soft[:, 1 : w.shape[1]]
+                                        w_stiff = w @ b_stiff
+                                        t_locked = current * t + float(
+                                            (1.0 - alpha_soft) * (y @ u_soft)
+                                        ) * (w @ u_soft)
+
+                                        def _stiff_plane(ys):
+                                            pt = x + (t_locked + w_stiff @ ys) / sqrt_m
+                                            return (
+                                                float(potential(pt)),
+                                                w_stiff.T @ (np.asarray(gradient(pt), float) / sqrt_m),
+                                            )
+
+                                        res_stiff = minimize(
+                                            _stiff_plane,
+                                            b_stiff.T @ y_stiff,
+                                            jac=True,
+                                            method="BFGS",
+                                            options={"gtol": bfgs_gtol, "maxiter": 200},
+                                        )
+                                        trial = x + (t_locked + w_stiff @ res_stiff.x) / sqrt_m
+                                    else:
+                                        trial = x + (current * t + w @ y_stiff) / sqrt_m
                         trial_energy = float(potential(trial))
+                        if trial_energy > e_fwd:
+                            trial, trial_energy = x_fwd, e_fwd
                     else:
                         trial = x + current * t / sqrt_m
                         trial_energy = float(potential(trial))
@@ -1770,6 +1808,11 @@ def relaxed_path(
             if climbing and s_to_target is not None:
                 max_tail_step = min(max_tail_step, max(step, 0.5 * s_to_target))
             current = min(max_tail_step, 1.35 * current)
+        elif current > step:
+            if in_convergent_tail and turn_cos >= cos_straight and tail_arc >= 2.0 * window * (1.0 - 1e-9):
+                current = max(step, current)
+            else:
+                current = max(step, 0.5 * current)
         else:
             current = min(step, 1.5 * current)
         if tail_arc < window * (1.0 - 1e-9):
