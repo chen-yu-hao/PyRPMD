@@ -251,3 +251,127 @@ def test_the_native_stage_records_plans_and_raises_on_a_failed_explicit_stage(tm
 
     report.update(status="solver_capacity_exceeded", solve_failures={})
     assert stage.postprocess_rate_subspace(config, root, strict=True)["status"] == "solver_capacity_exceeded"
+
+
+# --- automatic md_time bounding and outside_grid guidance ---------------------
+
+def _toy_9d_rate_run(temperature_k=200.0, nbeads=16):
+    import importlib.util
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from pyrpmd.analysis.subspace_paths import refine_saddle
+    from pyrpmd.analysis.subspace_pipeline import RateRun
+    from pyrpmd.constants import AMU_TO_AU, KB_AU
+    from pyrpmd.cv import RPMDrateCoordinate
+
+    toy_path = Path(__file__).resolve().parents[1] / "examples" / "rate" / "toy_exchange.py"
+    spec_mod = importlib.util.spec_from_file_location("toy_exchange_for_solver_plan", toy_path)
+    mod = importlib.util.module_from_spec(spec_mod)
+    spec_mod.loader.exec_module(mod)
+    pes = mod.build(depth=0.036, alpha=2.0, equilibrium=1.2, coupling=0.144, bending=0.14)
+    masses_au = np.full(3, 1.00782503223 * AMU_TO_AU)
+    masses_cart = np.repeat(masses_au, 3)
+    grad_fn = lambda x: -np.asarray(pes.evaluate(np.asarray(x, float).reshape(1, 3, 3)).forces[0], float).ravel()
+    ts_guess = np.array([[-1.5, 0.0, 0.0], [0.0, 0.0, 0.0], [1.5, 0.0, 0.0]])
+    saddle_flat, rec = refine_saddle(grad_fn, ts_guess.ravel(), masses_cart, rigid_body=True, gradient_tolerance=1e-9)
+    assert rec["saddle"]
+    ts_bohr = saddle_flat.reshape(3, 3)
+    coord = RPMDrateCoordinate([[0], [1, 2]], masses_au, ts_bohr, [[0, 1]], [[1, 2]], 10.0,
+                               equivalent_paths=[[0, 2, 1]])
+    return RateRun(
+        root=None,
+        config={},
+        system=SimpleNamespace(masses=masses_au, geometry=ts_bohr),
+        reaction={"fragments": [[0], [1, 2]], "forming_bonds": [[0, 1]], "breaking_bonds": [[1, 2]]},
+        coordinate=coord,
+        provider=pes,
+        beta=1.0 / (KB_AU * float(temperature_k)),
+        nbeads=int(nbeads),
+        xi_star=1.0,
+    )
+
+
+def test_omitted_md_time_is_bounded_inside_open_low_mass_channels_and_explicit_is_honored(tmp_path):
+    """When rpmd.md_time is omitted, automatic bounding prevents post-plateau ballistic edge exits."""
+    from pyrpmd.analysis import run_subspace_pipeline
+
+    run = _toy_9d_rate_run(200.0, nbeads=12)
+    spec = {
+        "output": {"directory": str(tmp_path / "auto_md"), "reuse": False},
+        "path": {"source": "mep", "step": 4.0, "asymptote_tolerance": 1e-9},
+        "subspace": {"dimension": "auto", "threshold": 0.4, "environment": "adiabatic", "model_2d": "rph"},
+        "quantum": {"spacing_2d": [5.2, 4.5], "refinement": 3, "truncation_kt": 30.0,
+                    "truncation_min": 0.08, "product_drop_kt": 22.0, "dense_limit": 8000},
+        # Deliberately omit rpmd.md_time: generic 0.3*L*sqrt(beta) is > 5500 a.u. and overruns the box.
+        "rpmd": {"windows": 16, "walkers": 12, "burn_in": 30, "sweeps": 60, "trajectories": 96, "seed": 11},
+    }
+    report = run_subspace_pipeline(spec, apply=False, run=run)
+    assert report["status"] == "complete"
+    assert report["validity"]["valid"] is True
+    assert report["validity"]["valid_dimensions"] == [1, 2]
+    for d_key in ("1", "2"):
+        plan = report["solver_plans"][d_key]
+        auto_info = report["models"][d_key]["auto_rpmd_md_time"]
+        assert plan["rpmd_md_time_source"] == "bounded_auto"
+        assert auto_info["default_md_time"] > 5000.0
+        assert 600.0 < plan["rpmd_md_time"] < 2000.0
+        rpmd_diag = report["corrections"][d_key]["rpmd"]["diagnostics"]
+        assert 0.0 <= rpmd_diag["md_time"] - plan["rpmd_md_time"] <= 1.01 * rpmd_diag["md_time_step"]
+        assert rpmd_diag["grid_exit"]["recrossing_exited_fraction"] == 0.0
+        assert rpmd_diag["grid_exit"]["estimator_outside_fraction"] == 0.0
+
+    # Explicit rpmd.md_time must never be altered by automatic bounding.
+    explicit_spec = dict(spec, output={"directory": str(tmp_path / "explicit_md"), "reuse": False},
+                         subspace={"dimension": 1, "environment": "adiabatic"},
+                         rpmd={**spec["rpmd"], "md_time": 900.0})
+    explicit_report = run_subspace_pipeline(explicit_spec, apply=False, run=run)
+    assert explicit_report["status"] == "complete"
+    assert explicit_report["solver_plans"]["1"]["rpmd_md_time"] == pytest.approx(900.0)
+    assert explicit_report["solver_plans"]["1"]["rpmd_md_time_source"] == "explicit"
+    assert "auto_rpmd_md_time" not in explicit_report["models"]["1"]
+
+
+def test_auto_md_time_never_hides_uphill_truncated_or_narrow_boxes_and_reports_remedies(tmp_path, monkeypatch):
+    """Genuinely too-small or sloped grids still fail outside_grid and emit actionable recommendations."""
+    from pyrpmd.analysis import run_subspace_pipeline
+    from pyrpmd.analysis import subspace_pipeline as pipeline
+
+    # 1. Outward-rising boundary slopes (both mild ramp=0.05 with Delta V < 0.5 kT over 0.15*u_max
+    #    but dimensionless slope 1.13 > 0.1, and steeper ramp=0.15): _auto_rpmd_md_time returns None.
+    for ramp_val in (0.05, 0.15):
+        sloped_1d = barrier(ramp=ramp_val)
+        assert pipeline._auto_rpmd_md_time(sloped_1d, 8.0, 4) is None
+        out_sub = tmp_path / f"slope_{ramp_val:.2f}"
+        spec_slope, _ = pipeline_spec(monkeypatch, out_sub, termination=CONVERGED, model=sloped_1d, dimension=1)
+        rep_slope = run_subspace_pipeline(spec_slope)
+        assert rep_slope["status"] == "invalid_model" and rep_slope["corrected_rate"] is None
+        assert not (out_sub / "rate_quantum_corrected.json").exists()
+        assert rep_slope["solver_plans"]["1"]["rpmd_md_time_source"] == "default"
+        recs_1d = rep_slope["validity"]["recommendations"]["1"]
+        assert any("rpmd.md_time" in r and "product_drop_kt" in r for r in recs_1d)
+        assert any("outside_grid" in w and "rpmd.md_time" in w for w in rep_slope["warnings"])
+
+    # 2. Longitudinal box truncated mid-hill [-1.2, 1.2]: barrier floor t_min keeps trajectories probing the edge.
+    short_axis = np.linspace(-1.2, 1.2, 65)
+    short_1d = SubspaceModel((short_axis,), 1.0 / np.cosh(short_axis) ** 2, [1.0], 0.0)
+    spec_short, _ = pipeline_spec(monkeypatch, tmp_path / "short", termination=CONVERGED, model=short_1d, dimension=1)
+    rep_short = run_subspace_pipeline(spec_short)
+    assert rep_short["status"] == "invalid_model" and rep_short["corrected_rate"] is None
+    assert "outside its grid" in rep_short["validity"]["failures"]["1"][0]
+
+    # 3. Transverse 2D box too narrow for ring-polymer beads: surfaces quantum.padding + quantum.dense_limit guidance.
+    x2, y2 = np.linspace(-8.0, 8.0, 81), np.linspace(-0.4, 0.4, 17)
+    narrow_2d = SubspaceModel((x2, y2), 1.0 / np.cosh(x2)[:, None] ** 2 + 0.5 * y2[None, :] ** 2,
+                              [1.0, 1.0], 0.0, "asymptotic", -5.0)
+    spec_narrow, _ = pipeline_spec(monkeypatch, tmp_path / "narrow", termination=CONVERGED, plane=narrow_2d,
+                                   dimension=2, plane_quantum={"dense_limit": 8000})
+    spec_narrow["rpmd"] = dict(spec_narrow["rpmd"], nbeads=16)
+    rep_narrow = run_subspace_pipeline(spec_narrow)
+    assert rep_narrow["status"] == "invalid_model" and rep_narrow["corrected_rate"] is None
+    assert not (tmp_path / "narrow" / "rate_quantum_corrected.json").exists()
+    recs_2d = rep_narrow["validity"]["recommendations"]["2"]
+    assert rep_narrow["validity"]["dimensions"]["2"]["recommendations"] == recs_2d
+    assert any("quantum.padding" in r and "quantum.dense_limit" in r for r in recs_2d)
+    assert any("2D model failed the outside_grid validity gate" in w and "quantum.padding" in w
+               for w in rep_narrow["warnings"])

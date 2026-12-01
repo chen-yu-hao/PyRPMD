@@ -1429,9 +1429,221 @@ def rph_model(run: RateRun, path, options: Mapping[str, Any]):
     return model, quantum, info, rpmd_model
 
 
-def _rpmd_options(options, run):
+def _auto_rpmd_md_time(model: SubspaceModel | None, beta: float, nbeads: int) -> dict | None:
+    """Bound automatic RPMD recrossing duration inside open gridded channels.
+
+    When ``rpmd.md_time`` is omitted, :func:`ring_polymer_rate` defaults to
+    ``0.3 * L * sqrt(beta * m_0)`` (thermal diffusion across the whole box).
+    On a barrier-crossing subspace grid, committed trajectories accelerate down
+    ``Delta V`` to ``v ~ sqrt(2 * Delta V + 2 / beta)`` and overrun compact
+    channel ends long after ``kappa(t)`` has plateaued (~6-8 ``1 / omega_b``).
+
+    Returns ``None`` whenever ``model`` is analytic, carries a position-dependent
+    metric, has no resolved interior barrier, or has an outward-rising boundary
+    slope on either side -- preserving the full default propagation so genuinely
+    truncated or walled boxes still fail the ``grid`` validity gate.  Even on
+    open channels, ``md_time`` is never reduced below the barrier-recrossing
+    floor ``c_min / omega_b`` (4 in 1D, 6 in 2D/3D), so boxes too short to hold
+    barrier recrossing still exit and fail ``outside_grid``.
+    """
+    if model is None or getattr(model, "function", None) is not None or getattr(model, "metric", None) is not None:
+        return None
+    axis0 = np.asarray(model.axes[0], dtype=float)
+    m0 = float(model.masses[0])
+    beta = float(beta)
+    if len(axis0) < 8 or not np.isfinite(beta) or beta <= 0.0 or not np.isfinite(m0) or m0 <= 0.0:
+        return None
+    default_time = 0.3 * float(axis0[-1] - axis0[0]) * float(np.sqrt(beta * m0))
+    if not np.isfinite(default_time) or default_time <= 0.0:
+        return None
+
+    n0 = len(axis0)
+    i_div = int(np.argmin(np.abs(axis0 - float(model.dividing_surface))))
+    if not (2 <= i_div <= n0 - 3):
+        return None
+
+    values = np.asarray(model.values, dtype=float)
+    if model.dimension == 1:
+        v_valley = values.copy()
+        s_valley = (axis0 - axis0[i_div]) * np.sqrt(m0)
+        i_lo, i_hi = 0, n0 - 1
+    else:
+        wmax = float(values.max())
+        has_wall = np.count_nonzero(values == wmax) >= 4
+        trans_shape = values.shape[1:]
+        coords = np.zeros((n0, model.dimension), dtype=float)
+        coords[:, 0] = axis0 * np.sqrt(m0)
+        v_valley = np.empty(n0, dtype=float)
+
+        if model.dimension == 2:
+            axis1 = np.asarray(model.axes[1], dtype=float)
+            n1 = len(axis1)
+            center1 = 0.0 if axis1[0] <= 0.0 <= axis1[-1] else 0.5 * float(axis1[0] + axis1[-1])
+            row_div = values[i_div]
+            local_mins = [
+                j for j in range(1, n1 - 1)
+                if row_div[j] <= row_div[j - 1] and row_div[j] <= row_div[j + 1]
+                and (not has_wall or row_div[j] < wmax - 1e-9 * max(1.0, abs(wmax)))
+            ]
+            j_div = (min(local_mins, key=lambda j: abs(float(axis1[j]) - center1))
+                     if local_mins else int(np.argmin(row_div)))
+            div_idx = (j_div,)
+        else:
+            div_idx = np.unravel_index(int(np.argmin(values[i_div])), trans_shape)
+
+        v_valley[i_div] = float(values[(i_div, *div_idx)])
+        if has_wall and v_valley[i_div] >= wmax:
+            return None
+        for a, idx_a in enumerate(div_idx):
+            coords[i_div, a + 1] = float(model.axes[a + 1][idx_a]) * np.sqrt(float(model.masses[a + 1]))
+
+        dx0 = float(axis0[1] - axis0[0]) * np.sqrt(m0)
+        radii = [
+            max(6, int(np.ceil(6.0 * dx0 / (float(model.spacing[a + 1]) * np.sqrt(float(model.masses[a + 1]))))))
+            for a in range(model.dimension - 1)
+        ]
+
+        def _track(indices):
+            prev = div_idx
+            last_valid = i_div
+            for i in indices:
+                slices = tuple(
+                    slice(max(0, prev[a] - radii[a]), min(trans_shape[a], prev[a] + radii[a] + 1))
+                    for a in range(model.dimension - 1)
+                )
+                sub = values[(i, *slices)]
+                local = np.unravel_index(int(np.argmin(sub)), sub.shape)
+                cur = tuple(slices[a].start + local[a] for a in range(len(local)))
+                val = float(values[(i, *cur)])
+                if has_wall and val >= wmax:
+                    break
+                v_valley[i] = val
+                for a, idx_a in enumerate(cur):
+                    coords[i, a + 1] = float(model.axes[a + 1][idx_a]) * np.sqrt(float(model.masses[a + 1]))
+                prev = cur
+                last_valid = i
+                if any(cur[a] == 0 or cur[a] == trans_shape[a] - 1 for a in range(len(cur))):
+                    break
+            return last_valid
+
+        i_lo = _track(range(i_div - 1, -1, -1))
+        i_hi = _track(range(i_div + 1, n0))
+        if i_div - i_lo < 3 or i_hi - i_div < 3:
+            return None
+
+        sub_coords = coords[i_lo:i_hi + 1].copy()
+        win = min(7, max(1, len(sub_coords) // 12))
+        if win >= 3:
+            if win % 2 == 0:
+                win += 1
+            pad = win // 2
+            kernel = np.ones(win, dtype=float) / win
+            for d_idx in range(1, model.dimension):
+                padded = np.pad(sub_coords[:, d_idx], pad, mode="edge")
+                sub_coords[:, d_idx] = np.convolve(padded, kernel, mode="valid")
+        seg = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(sub_coords, axis=0), axis=1))]
+        s_valley = np.zeros(n0, dtype=float)
+        s_valley[i_lo:i_hi + 1] = seg - seg[i_div - i_lo]
+
+    v_div = float(v_valley[i_div])
+    v_left = v_valley[i_lo:i_div + 1][::-1]
+    u_left = -s_valley[i_lo:i_div + 1][::-1]
+    v_right = v_valley[i_div:i_hi + 1]
+    u_right = s_valley[i_div:i_hi + 1]
+    if u_left[-1] <= 0.0 or u_right[-1] <= 0.0:
+        return None
+
+    from .subspace_rpmd import _EDGE_SLOPE_TOLERANCE
+
+    v_min_l, v_min_r = float(np.min(v_left)), float(np.min(v_right))
+    if v_div - max(v_min_l, v_min_r) <= 0.5 / beta:
+        return None
+    slope_scale = beta * float(np.sqrt(beta))
+    for u_side, v_side in ((u_left, v_left), (u_right, v_right)):
+        u_max = float(u_side[-1])
+        du_step = float(np.median(np.diff(u_side))) if len(u_side) > 1 else u_max
+        v_inner_wide = float(np.interp(0.85 * u_max, u_side, v_side))
+        if float(v_side[-1]) - v_inner_wide > 0.5 / beta:
+            return None
+        for span in (0.15 * u_max, max(4.0 * du_step, 0.08 * u_max)):
+            u_inner = max(0.0, u_max - span)
+            if u_max - u_inner <= 0.0:
+                continue
+            mask_tail = u_side >= u_inner
+            u_tail = (np.r_[u_inner, u_side[mask_tail]]
+                      if float(u_side[mask_tail][0]) > u_inner else u_side[mask_tail])
+            v_tail = np.interp(u_tail, u_side, v_side)
+            if len(u_tail) >= 3 and np.ptp(u_tail) > 0.0:
+                slope = float(np.polyfit(u_tail, v_tail, 1)[0])
+            else:
+                slope = (float(v_side[-1]) - float(np.interp(u_inner, u_side, v_side))) / (u_max - u_inner)
+            if slope_scale * slope > _EDGE_SLOPE_TOLERANCE:
+                return None
+
+    i_peak = i_lo + _barrier_peak_index(v_valley[i_lo:i_hi + 1], arc=s_valley[i_lo:i_hi + 1], target_arc=0.0)
+    if not (i_lo < i_peak < i_hi):
+        return None
+    v_top = float(v_valley[i_peak])
+    cap_drop = min(0.20 * max(v_top - max(v_min_l, v_min_r), 1e-12), 3.0 / beta)
+    lo_c = hi_c = i_peak
+    while lo_c > i_lo and v_valley[lo_c - 1] >= v_top - cap_drop:
+        lo_c -= 1
+    while hi_c < i_hi and v_valley[hi_c + 1] >= v_top - cap_drop:
+        hi_c += 1
+    lo_c = min(lo_c, max(i_lo, i_peak - 2))
+    hi_c = max(hi_c, min(i_hi, i_peak + 2))
+    if hi_c - lo_c < 2:
+        return None
+    ds_cap = s_valley[lo_c:hi_c + 1] - s_valley[i_peak]
+    if np.ptp(ds_cap) <= 0.0:
+        return None
+    a2 = float(np.polyfit(ds_cap, v_valley[lo_c:hi_c + 1], 2)[0])
+    if not np.isfinite(a2) or a2 >= -1e-16:
+        return None
+    omega_b = float(np.sqrt(-2.0 * a2))
+
+    # Exact free P-bead ring-polymer coordinate variance: beta * (1 - 1/P^2) / 12.
+    p = max(1, int(nbeads))
+    sigma_bead = float(np.sqrt(beta * (1.0 - 1.0 / (p * p)) / 12.0)) if p > 1 else 0.0
+    r_bead = 2.0 * sigma_bead
+
+    from scipy.integrate import trapezoid
+
+    exit_times = []
+    for u_side, v_side in ((u_left, v_left), (u_right, v_right)):
+        u_stop = float(u_side[-1]) - r_bead
+        if u_stop <= 0.0:
+            exit_times.append(0.0)
+            continue
+        mask = u_side < u_stop
+        u_seg = np.r_[u_side[mask], u_stop]
+        v_seg = np.interp(u_seg, u_side, v_side)
+        speed = np.sqrt(2.0 * np.maximum(v_div + 3.0 / beta - v_seg, 0.5 / beta))
+        exit_times.append(float(trapezoid(1.0 / speed, u_seg)))
+
+    t_exit = min(exit_times)
+    t_min = (4.0 if model.dimension == 1 else 6.0) / omega_b
+    t_target = (8.0 if model.dimension == 1 else 10.0) / omega_b
+    bounded = min(default_time, max(t_min, min(t_target, t_exit)))
+    return {
+        "md_time": float(bounded),
+        "default_md_time": float(default_time),
+        "barrier_frequency": omega_b,
+        "min_plateau_time": float(t_min),
+        "target_plateau_time": float(t_target),
+        "edge_transit_time": float(t_exit),
+        "bead_margin": float(r_bead),
+    }
+
+
+def _rpmd_options(options, run, model=None):
     rpmd = {k: v for k, v in options.items() if k != "nbeads"}
-    return rpmd, int(options.get("nbeads") or run.nbeads)
+    nbeads = int(options.get("nbeads") or run.nbeads)
+    if model is not None and rpmd.get("md_time") is None:
+        auto = _auto_rpmd_md_time(model, run.beta, nbeads)
+        if auto is not None and auto["md_time"] < auto["default_md_time"]:
+            rpmd["md_time"] = auto["md_time"]
+    return rpmd, nbeads
 
 
 def pipeline_identity(root, options):
@@ -1532,6 +1744,7 @@ def _build_cases(run, out_dir, options, base, reuse_key):
                                                                      ([int(requested)] if np.ndim(requested) == 0 else
                                                                       [int(d) for d in requested]))
     rpmd_options, nbeads = _rpmd_options(options["rpmd"], run)
+    explicit_md_time = options["rpmd"].get("md_time") is not None
     corrections, models, cases = {}, {}, {}
     validity = dict(options.get("validity") or {})
     diagnose = validity.get("on_invalid", "stop") == "diagnose"
@@ -1553,7 +1766,15 @@ def _build_cases(run, out_dir, options, base, reuse_key):
         with its plan, also under ``on_invalid = "diagnose"``: solving it
         would only fail later.
         """
-        plan = _solver_plan(dimension, case, budget)
+        rpmd_target = case.get("rpmd_model") if case.get("rpmd_model") is not None else case["model"]
+        auto_md = None if explicit_md_time else _auto_rpmd_md_time(rpmd_target, case["beta"], case["nbeads"])
+        case_rpmd = dict(case.get("rpmd_options") or {})
+        if auto_md is not None and auto_md["md_time"] < auto_md["default_md_time"]:
+            case_rpmd["md_time"] = auto_md["md_time"]
+        case = dict(case, rpmd_options=case_rpmd)
+        if auto_md is not None:
+            info["auto_rpmd_md_time"] = auto_md
+        plan = _solver_plan(dimension, case, budget, explicit_md_time=explicit_md_time, auto_md_time=auto_md)
         info["solver_plan"] = plan
         gates = validity_gates(case["model"].provenance, quantum_diagnostics=plan)
         if not plan["feasible"]:
@@ -1641,7 +1862,8 @@ def _build_cases(run, out_dir, options, base, reuse_key):
                 escalation=escalation, capacity=capacity, previous_anchor=previous_anchor)
 
 
-def _solver_plan(dimension, case, memory_limit_mb=None):
+def _solver_plan(dimension, case, memory_limit_mb=None, *, explicit_md_time: bool | None = None,
+                 auto_md_time: Mapping[str, Any] | None = None):
     """What the solves of one model will need, decided before any of them starts.
 
     The quantum route and size come from :func:`quantum_solver_plan`.  With an
@@ -1654,10 +1876,24 @@ def _solver_plan(dimension, case, memory_limit_mb=None):
     quantum = dict(case.get("quantum_options") or {})
     limits = [float(v) for v in (quantum.pop("memory_limit_mb", None), memory_limit_mb) if v is not None]
     plan = quantum_solver_plan(case["model"], **quantum, memory_limit_mb=min(limits) if limits else None)
+    rpmd_model = case.get("rpmd_model") if case.get("rpmd_model") is not None else case["model"]
+    rpmd_opts = dict(case.get("rpmd_options") or {})
+    if rpmd_opts.get("md_time") is not None:
+        planned_md = float(rpmd_opts["md_time"])
+    else:
+        axis0 = np.asarray(rpmd_model.axes[0], dtype=float)
+        planned_md = 0.3 * float(axis0[-1] - axis0[0]) * float(np.sqrt(float(case["beta"]) * float(rpmd_model.masses[0])))
+    if explicit_md_time is None:
+        explicit_md_time = rpmd_opts.get("md_time") is not None and auto_md_time is None
+    bounded_auto = (
+        not explicit_md_time
+        and auto_md_time is not None
+        and float(auto_md_time["md_time"]) < float(auto_md_time["default_md_time"])
+    )
+    plan["rpmd_md_time"] = planned_md
+    plan["rpmd_md_time_source"] = "explicit" if explicit_md_time else ("bounded_auto" if bounded_auto else "default")
     if memory_limit_mb is not None:
-        rpmd_model = case.get("rpmd_model") if case.get("rpmd_model") is not None else case["model"]
-        rpmd_mb = float(_memory_mb("rpmd", rpmd_model, case["beta"], case["nbeads"],
-                                   dict(case.get("rpmd_options") or {})))
+        rpmd_mb = float(_memory_mb("rpmd", rpmd_model, case["beta"], case["nbeads"], rpmd_opts))
         plan["rpmd_estimated_memory_mb"] = rpmd_mb
         if plan["feasible"] and rpmd_mb > float(memory_limit_mb):
             plan.update(feasible=False, status="memory_limit_exceeded",
@@ -1686,6 +1922,55 @@ def _solver_plan(dimension, case, memory_limit_mb=None):
             )
     plan["recommendations"] = recommendations
     return plan
+
+
+def _grid_exit_recommendations(dimension: int, detail: Mapping[str, Any], options: Mapping[str, Any],
+                               *, md_time: float | None = None) -> list[str]:
+    """Actionable input remedies when a solved model fails the ``outside_grid`` gate."""
+    detail = dict(detail or {})
+    q_opts = dict((options or {}).get("quantum") or {})
+    limit = float(detail.get("max_outside_fraction") if detail.get("max_outside_fraction") is not None else 0.01)
+    ti_out = float(detail.get("ti_sample_outside_fraction") or 0.0)
+    surf_out = float(detail.get("surface_sample_outside_fraction") or 0.0)
+    rec_out = float(detail.get("recrossing_contaminated_flux_fraction") or 0.0)
+    padding = float(q_opts.get("padding") if q_opts.get("padding") is not None else 40.0)
+    next_padding = max(padding + 20.0, round(1.5 * padding, 1))
+    drop_kt = float(q_opts.get("product_drop_kt", 15.0))
+    dense_limit = int(q_opts.get("dense_limit", 8000))
+    md_note = f" (currently {float(md_time):.0f} a.u.)" if md_time is not None and np.isfinite(float(md_time)) else ""
+
+    recs = []
+    if ti_out > limit or surf_out > limit:
+        if int(dimension) == 2:
+            recs.append(
+                f"increase quantum.padding (currently {padding:g}, e.g. {next_padding:g}) to widen the 2D box "
+                f"for TI/dividing-surface ring-polymer beads, and check solver_plans['2'] / quantum.dense_limit "
+                f"(currently {dense_limit}) or quantum.spacing_2d as retained DVR points grow"
+            )
+        else:
+            recs.append(
+                "extend the 1D reaction path so TI/dividing-surface ring-polymer beads remain inside the grid "
+                f"(lower path.asymptote_tolerance, lower path.reactant_xi, or raise quantum.product_drop_kt "
+                f"above {drop_kt:g})"
+            )
+    if rec_out > limit or not recs:
+        if int(dimension) == 2:
+            recs.append(
+                f"increase quantum.padding (currently {padding:g}, e.g. {next_padding:g}) or "
+                f"quantum.product_drop_kt (currently {drop_kt:g}) to extend the 2D box, checking "
+                f"solver_plans['2'] / quantum.dense_limit (currently {dense_limit}) for solver capacity"
+            )
+            recs.append(
+                f"or set a shorter rpmd.md_time{md_note} (~6-8 barrier timescales 1/omega_b) once kappa(t) "
+                "has plateaued so committed ballistic trajectories do not overrun the grid boundary"
+            )
+        else:
+            recs.append(
+                f"set a shorter rpmd.md_time{md_note} (~6-8 barrier timescales 1/omega_b) if kappa(t) has "
+                "already plateaued inside the 1D grid, or extend the path ends via quantum.product_drop_kt "
+                f"(currently {drop_kt:g}), path.reactant_xi, or path.asymptote_tolerance"
+            )
+    return recs
 
 
 def _with_solver_gate(gates, plan):
@@ -1846,8 +2131,9 @@ def _finish_pipeline(state, computed, apply):
             stale = False
         if stale:
             target.unlink()
-    dimension_validity = {str(d): c.validity for d, c in corrections.items()}
-    dimension_validity.update({str(d): gates for d, gates in rejected.items()})
+    saved_corrections = {str(d): json.loads((out_dir / f"C_S_{d}d.json").read_text(encoding="utf-8")) for d in corrections}
+    dimension_validity = {str(d): copy.deepcopy(dict(c.validity)) for d, c in corrections.items()}
+    dimension_validity.update({str(d): copy.deepcopy(dict(gates)) for d, gates in rejected.items()})
     for d, failure in solve_failures.items():
         dimension_validity[str(d)] = {"valid": False, "failures": [f"solve failed: {failure['type']}: {failure['message']}"],
                                       "overrides": [], "gates": [], "solve_failure": failure}
@@ -1864,6 +2150,31 @@ def _finish_pipeline(state, computed, apply):
     if chosen is not None and verdict > chosen and verdict in attempted:
         warnings.append(f"curvature x width recommends a {verdict}D subspace, but only {chosen}D passed; "
                         f"the applied factor is the {chosen}D one")
+    solver_plans = {str(d): info["solver_plan"] for d, info in models.items()
+                    if isinstance(info, dict) and "solver_plan" in info}
+    validity_recommendations = {}
+    for d_str in sorted(dimension_validity, key=int):
+        dim_int = int(d_str)
+        dim_rec = list(solver_plans.get(d_str, {}).get("recommendations") or [])
+        v_entry = dimension_validity[d_str]
+        corr_obj = corrections.get(dim_int)
+        used_md = None
+        if corr_obj is not None and getattr(corr_obj, "rpmd", None) is not None:
+            used_md = (corr_obj.rpmd.diagnostics or {}).get("md_time")
+        elif d_str in saved_corrections:
+            used_md = ((saved_corrections[d_str].get("rpmd") or {}).get("diagnostics") or {}).get("md_time")
+        for gate in v_entry.get("gates", []):
+            if gate.get("gate") == "grid" and not gate.get("passed") and not gate.get("overridden"):
+                grid_recs = _grid_exit_recommendations(dim_int, gate.get("detail") or {}, options, md_time=used_md)
+                gate["detail"] = dict(gate.get("detail") or {}, recommendations=grid_recs)
+                for rec in grid_recs:
+                    if rec not in dim_rec:
+                        dim_rec.append(rec)
+                warnings.append(f"{dim_int}D model failed the outside_grid validity gate ({gate['reason']}): "
+                                + "; ".join(grid_recs))
+        if dim_rec:
+            v_entry["recommendations"] = dim_rec
+            validity_recommendations[d_str] = dim_rec
     failures = {d: v.get("failures", []) for d, v in dimension_validity.items() if v.get("failures")}
     report = {
         "schema": "pyrpmd.subspace_pipeline", "schema_version": 1,
@@ -1874,17 +2185,17 @@ def _finish_pipeline(state, computed, apply):
         "dimension_escalation": escalation,
         "validity": {"valid": chosen is not None, "valid_dimensions": sorted(usable),
                      "rejected_before_solving": sorted(rejected), "failures": failures,
+                     "recommendations": validity_recommendations,
                      "refused_by_solver_plan": sorted(capacity), "failed_to_solve": sorted(solve_failures),
                      "dimensions": dimension_validity, "policy": options.get("validity")},
         "models": models,
         # Route, retained points and memory of each model's solves, decided before solving.
-        "solver_plans": {str(d): info["solver_plan"] for d, info in models.items()
-                         if isinstance(info, dict) and "solver_plan" in info},
+        "solver_plans": solver_plans,
         "solve_failures": {str(d): failure for d, failure in solve_failures.items()},
         "warnings": warnings,
         # Keep the saved quantum/RPMD curves when reusing a scalar correction
         # object (SubspaceCorrection.read deliberately loads only its summary).
-        "corrections": {str(d): json.loads((out_dir / f"C_S_{d}d.json").read_text(encoding="utf-8")) for d in corrections},
+        "corrections": saved_corrections,
         "nested_sensitivity": sensitivity,
         "applied_dimension": None if chosen is None else int(chosen), "applied_dimension_reason": reason,
         "corrected_rate": corrected,

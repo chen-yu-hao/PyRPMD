@@ -637,3 +637,82 @@ def test_real_bkmp2_h3_validity_gates_across_temperatures():
     gates_plane = validity_gates(m_plane.provenance)
     assert not gates_plane["valid"]
     assert any(g["gate"] == "bath" and not g["passed"] for g in gates_plane["gates"])
+
+
+@pytest.mark.skipif(
+    not (Path(__file__).resolve().parents[1] / "benchmarks" / "h3" / "build" / "libbkmp2.so").is_file(),
+    reason="build BKMP2 with benchmarks/h3/build_pes.py",
+)
+def test_real_bkmp2_h3_auto_preflight_and_bounded_rpmd_across_200_to_400k(tmp_path):
+    """Issue #195 follow-up: P=256 BKMP2 H+H2 across 200-400 K plans capacity cleanly and bounds omitted md_time."""
+    from benchmarks.h3.pes import build as build_bkmp2
+    from pyrpmd.analysis.subspace_rpmd import ring_polymer_rate
+    from pyrpmd.constants import AMU_TO_AU, KB_AU
+    from pyrpmd.cv import RPMDrateCoordinate
+
+    provider = build_bkmp2()
+    masses_au = np.full(3, 1.00782503223 * AMU_TO_AU)
+    ts_geom = np.array([[-1.7570000251, 0.0, 0.0], [0.0, 0.0, 0.0], [1.7570000251, 0.0, 0.0]])
+    coordinate = RPMDrateCoordinate([[0], [1, 2]], masses_au, ts_geom, [[0, 1]], [[1, 2]], 10.0,
+                                    equivalent_paths=[[0, 2, 1]])
+    bkmp2_validity = {"soft_mode_frequency": 4.5e-4, "max_curvature_width": 0.60}
+
+    for temp_k in (200.0, 250.0, 300.0, 350.0, 400.0):
+        run = pipeline.RateRun(
+            root=None,
+            config={},
+            system=SimpleNamespace(masses=masses_au, geometry=ts_geom),
+            reaction={"fragments": [[0], [1, 2]], "forming_bonds": [[0, 1]], "breaking_bonds": [[1, 2]]},
+            coordinate=coordinate,
+            provider=provider,
+            beta=1.0 / (KB_AU * temp_k),
+            nbeads=256,
+            xi_star=1.0,
+        )
+        # 1) Issue #195 exact reproduction (spacing_2d=None, dense_limit=11500): preflight catches 2D capacity cleanly.
+        raw_spec, _ = pipeline._read_specification({
+            "output": {"directory": str(tmp_path / f"auto_{int(temp_k)}k"), "reuse": False},
+            "path": {"source": "mep", "step": 10.0},
+            "subspace": {"dimension": "auto", "threshold": 0.5, "environment": "adiabatic", "model_2d": "rph"},
+            "quantum": {"refinement": 3, "truncation_kt": 30.0, "truncation_min": 0.10, "dense_limit": 11500},
+            "validity": bkmp2_validity,
+        })
+        state_auto = pipeline._prepare_pipeline(raw_spec, None, f"auto-{int(temp_k)}", run=run)
+        assert 1 in state_auto["cases"] and 2 in state_auto["capacity"]
+        plan2_auto = state_auto["models"][2]["solver_plan"]
+        assert not plan2_auto["feasible"] and plan2_auto["status"] == "dense_limit_exceeded"
+        assert plan2_auto["retained_points"] > 11500
+        assert any("quantum.dense_limit" in r for r in plan2_auto["recommendations"])
+        assert state_auto["models"][1]["solver_plan"]["rpmd_md_time_source"] == "bounded_auto"
+
+        # 2) With spacing_2d=[2.2, 2.2] (correct_200K.toml grid), 2D RPH fits dense_limit=11500 at every T (200-400 K).
+        fit_spec, _ = pipeline._read_specification({
+            "output": {"directory": str(tmp_path / f"fit_{int(temp_k)}k"), "reuse": False},
+            "path": {"source": "mep", "step": 10.0},
+            "subspace": {"dimension": "auto", "threshold": 0.5, "environment": "adiabatic", "model_2d": "rph"},
+            "quantum": {"spacing_2d": [2.2, 2.2], "refinement": 3, "truncation_kt": 30.0,
+                        "truncation_min": 0.10, "dense_limit": 11500},
+            "validity": bkmp2_validity,
+        })
+        state_fit = pipeline._prepare_pipeline(fit_spec, None, f"fit-{int(temp_k)}", run=run)
+        assert set(state_fit["cases"]) == {1, 2} and not state_fit["capacity"]
+        plan2_fit = state_fit["models"][2]["solver_plan"]
+        assert plan2_fit["feasible"] and plan2_fit["route"] == "sylvester"
+        assert plan2_fit["retained_points"] <= 11500
+        assert plan2_fit["rpmd_md_time_source"] == "bounded_auto"
+        expected_rule = "product_drop" if temp_k <= 300.0 else "product_asymptote"
+        assert state_fit["models"][2]["product_absorber"] == expected_rule
+
+        if temp_k in (200.0, 300.0, 400.0):
+            for dim_k in (1, 2):
+                case_d = state_fit["cases"][dim_k]
+                rm = case_d.get("rpmd_model") if case_d.get("rpmd_model") is not None else case_d["model"]
+                rpmd_res = ring_polymer_rate(
+                    rm, run.beta, 256,
+                    windows=12, walkers=12, burn_in=25, sweeps=50, trajectories=64,
+                    md_time=case_d["rpmd_options"].get("md_time"), seed=7, threads=4,
+                )
+                gates_d = validity_gates(case_d["model"].provenance, rpmd_res.diagnostics,
+                                         quantum_diagnostics=state_fit["models"][dim_k]["solver_plan"])
+                assert gates_d["valid"], f"T={temp_k}K {dim_k}D failed gates: {gates_d['failures']}"
+                assert rpmd_res.diagnostics["grid_exit"]["estimator_outside_fraction"] == 0.0
