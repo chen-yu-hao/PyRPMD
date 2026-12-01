@@ -337,17 +337,20 @@ def test_auto_md_time_never_hides_uphill_truncated_or_narrow_boxes_and_reports_r
     from pyrpmd.analysis import run_subspace_pipeline
     from pyrpmd.analysis import subspace_pipeline as pipeline
 
-    # 1. Outward-rising boundary slope (barrier(ramp=0.15)): _auto_rpmd_md_time declines to shorten md_time.
-    sloped_1d = barrier(ramp=0.15)
-    assert pipeline._auto_rpmd_md_time(sloped_1d, 8.0, 4) is None
-    spec_slope, _ = pipeline_spec(monkeypatch, tmp_path / "slope", termination=CONVERGED, model=sloped_1d, dimension=1)
-    rep_slope = run_subspace_pipeline(spec_slope)
-    assert rep_slope["status"] == "invalid_model" and rep_slope["corrected_rate"] is None
-    assert not (tmp_path / "slope" / "rate_quantum_corrected.json").exists()
-    assert rep_slope["solver_plans"]["1"]["rpmd_md_time_source"] == "default"
-    recs_1d = rep_slope["validity"]["recommendations"]["1"]
-    assert any("rpmd.md_time" in r and "product_drop_kt" in r for r in recs_1d)
-    assert any("outside_grid" in w and "rpmd.md_time" in w for w in rep_slope["warnings"])
+    # 1. Outward-rising boundary slopes (both mild ramp=0.05 with Delta V < 0.5 kT over 0.15*u_max
+    #    but dimensionless slope 1.13 > 0.1, and steeper ramp=0.15): _auto_rpmd_md_time returns None.
+    for ramp_val in (0.05, 0.15):
+        sloped_1d = barrier(ramp=ramp_val)
+        assert pipeline._auto_rpmd_md_time(sloped_1d, 8.0, 4) is None
+        out_sub = tmp_path / f"slope_{ramp_val:.2f}"
+        spec_slope, _ = pipeline_spec(monkeypatch, out_sub, termination=CONVERGED, model=sloped_1d, dimension=1)
+        rep_slope = run_subspace_pipeline(spec_slope)
+        assert rep_slope["status"] == "invalid_model" and rep_slope["corrected_rate"] is None
+        assert not (out_sub / "rate_quantum_corrected.json").exists()
+        assert rep_slope["solver_plans"]["1"]["rpmd_md_time_source"] == "default"
+        recs_1d = rep_slope["validity"]["recommendations"]["1"]
+        assert any("rpmd.md_time" in r and "product_drop_kt" in r for r in recs_1d)
+        assert any("outside_grid" in w and "rpmd.md_time" in w for w in rep_slope["warnings"])
 
     # 2. Longitudinal box truncated mid-hill [-1.2, 1.2]: barrier floor t_min keeps trajectories probing the edge.
     short_axis = np.linspace(-1.2, 1.2, 65)

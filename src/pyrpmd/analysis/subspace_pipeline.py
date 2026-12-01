@@ -1553,13 +1553,32 @@ def _auto_rpmd_md_time(model: SubspaceModel | None, beta: float, nbeads: int) ->
     if u_left[-1] <= 0.0 or u_right[-1] <= 0.0:
         return None
 
+    from .subspace_rpmd import _EDGE_SLOPE_TOLERANCE
+
     v_min_l, v_min_r = float(np.min(v_left)), float(np.min(v_right))
     if v_div - max(v_min_l, v_min_r) <= 0.5 / beta:
         return None
+    slope_scale = beta * float(np.sqrt(beta))
     for u_side, v_side in ((u_left, v_left), (u_right, v_right)):
-        v_inner = float(np.interp(0.85 * float(u_side[-1]), u_side, v_side))
-        if float(v_side[-1]) - v_inner > 0.5 / beta:
+        u_max = float(u_side[-1])
+        du_step = float(np.median(np.diff(u_side))) if len(u_side) > 1 else u_max
+        v_inner_wide = float(np.interp(0.85 * u_max, u_side, v_side))
+        if float(v_side[-1]) - v_inner_wide > 0.5 / beta:
             return None
+        for span in (0.15 * u_max, max(4.0 * du_step, 0.08 * u_max)):
+            u_inner = max(0.0, u_max - span)
+            if u_max - u_inner <= 0.0:
+                continue
+            mask_tail = u_side >= u_inner
+            u_tail = (np.r_[u_inner, u_side[mask_tail]]
+                      if float(u_side[mask_tail][0]) > u_inner else u_side[mask_tail])
+            v_tail = np.interp(u_tail, u_side, v_side)
+            if len(u_tail) >= 3 and np.ptp(u_tail) > 0.0:
+                slope = float(np.polyfit(u_tail, v_tail, 1)[0])
+            else:
+                slope = (float(v_side[-1]) - float(np.interp(u_inner, u_side, v_side))) / (u_max - u_inner)
+            if slope_scale * slope > _EDGE_SLOPE_TOLERANCE:
+                return None
 
     i_peak = i_lo + _barrier_peak_index(v_valley[i_lo:i_hi + 1], arc=s_valley[i_lo:i_hi + 1], target_arc=0.0)
     if not (i_lo < i_peak < i_hi):
