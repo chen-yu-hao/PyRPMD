@@ -4,26 +4,59 @@ Only algebraic built-in rate coordinates are accepted.  The objects in this
 module operate on ``[B,P,N,3]`` tensors and return the full-ring derivative,
 so umbrella and flux-metric forces can be added to :class:`TorchDynamics`
 without converting coordinates to NumPy.
+
+All hot-path evaluations are 100% device-resident tensor operations with zero
+per-step ``.item()`` or host-synchronization calls. Domain violations
+(coincident atoms, zero COM separation, singular/non-regular RPMDrate branch,
+nonpositive mass metric) propagate ``NaN`` through the affected trajectories so
+block-boundary finiteness checks reject and roll back the block atomically.
 """
 from __future__ import annotations
 
 import math
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 from .torch_backend import TensorPESResult
 
 
-def _distance(q, a, b):
+def _distance_with_valid(q: Tensor, a: int, b: int):
     delta = q[:, a] - q[:, b]
     radius = torch.linalg.vector_norm(delta, dim=-1)
-    if torch.any(radius < 1e-12).item():
-        raise ValueError("rate CV derivative is undefined for coincident atoms")
+    valid = torch.isfinite(radius) & (radius >= 1e-12)
+    safe_radius = torch.where(valid, radius, torch.ones_like(radius))
+    unit = delta / safe_radius[:, None]
     gradient = torch.zeros((*q.shape[:2], 3), dtype=q.dtype, device=q.device)
-    unit = delta / radius[:, None]
-    gradient[:, a], gradient[:, b] = unit, -unit
-    return radius, gradient
+    gradient[:, a] = unit
+    gradient[:, b] = -unit
+    return safe_radius, gradient, valid, unit
+
+
+def _distance(q: Tensor, a: int, b: int):
+    safe_radius, gradient, valid, _ = _distance_with_valid(q, a, b)
+    nan_s = torch.full_like(safe_radius, float("nan"))
+    nan_g = torch.full_like(gradient, float("nan"))
+    return (torch.where(valid, safe_radius, nan_s),
+            torch.where(valid[:, None, None], gradient, nan_g))
+
+
+def _norm_hvp(unit: Tensor, safe_radius: Tensor, direction: Tensor) -> Tensor:
+    proj = (unit * direction).sum(dim=-1, keepdim=True)
+    return (direction - proj * unit) / safe_radius[:, None]
+
+
+def _quotient_hvp(a: Tensor, ga: Tensor, ha: Tensor,
+                  b: Tensor, gb: Tensor, hb: Tensor, v: Tensor) -> Tensor:
+    da = (ga * v).sum(dim=(1, 2))
+    db = (gb * v).sum(dim=(1, 2))
+    b1 = b[:, None, None]
+    b2 = b1 * b1
+    b3 = b2 * b1
+    return (ha / b1
+            - (ga * db[:, None, None] + gb * da[:, None, None] + a[:, None, None] * hb) / b2
+            + 2.0 * (a * db)[:, None, None] * gb / b3)
 
 
 class TorchCV:
@@ -31,6 +64,19 @@ class TorchCV:
 
     def evaluate_centroid(self, centroid):
         raise NotImplementedError
+
+    def _evaluate_centroid_with_valid(self, centroid):
+        value, gradient = self.evaluate_centroid(centroid)
+        valid = torch.isfinite(value) & torch.isfinite(gradient).all(dim=(1, 2))
+        return value, gradient, valid
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        value, _, valid = self._evaluate_centroid_with_valid(centroid)
+        return value, valid
+
+    def evaluate_value_centroid(self, centroid):
+        value, valid = self._evaluate_value_centroid_with_valid(centroid)
+        return torch.where(valid, value, torch.full_like(value, float("nan")))
 
     def evaluate_tensor(self, q):
         if q.ndim != 4 or q.shape[-1] != 3:
@@ -46,8 +92,28 @@ class TorchDistanceCV(TorchCV):
             raise ValueError("distance CV needs two distinct atoms")
         self.atoms = tuple(int(x) for x in atoms)
 
+    def _evaluate_centroid_with_valid(self, centroid):
+        safe_radius, gradient, valid, _ = _distance_with_valid(centroid, *self.atoms)
+        return safe_radius, gradient, valid
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        delta = centroid[:, self.atoms[0]] - centroid[:, self.atoms[1]]
+        radius = torch.linalg.vector_norm(delta, dim=-1)
+        valid = torch.isfinite(radius) & (radius >= 1e-12)
+        return torch.where(valid, radius, torch.ones_like(radius)), valid
+
     def evaluate_centroid(self, centroid):
         return _distance(centroid, *self.atoms)
+
+    def _evaluate_centroid_metric_hvp_with_valid(self, centroid, masses):
+        a, b = self.atoms
+        safe_radius, gradient, valid, unit = _distance_with_valid(centroid, a, b)
+        direction = gradient / masses[None, :, None]
+        h = _norm_hvp(unit, safe_radius, direction[:, a] - direction[:, b])
+        hvp = torch.zeros_like(centroid)
+        hvp[:, a] = h
+        hvp[:, b] = -h
+        return safe_radius, gradient, hvp, valid
 
 
 class TorchCartesianCV(TorchCV):
@@ -56,15 +122,30 @@ class TorchCartesianCV(TorchCV):
         if self.axis not in (0, 1, 2) or self.atom < 0:
             raise ValueError("invalid Cartesian CV")
 
+    def _evaluate_centroid_with_valid(self, centroid):
+        value = centroid[:, self.atom, self.axis]
+        gradient = torch.zeros_like(centroid)
+        gradient[:, self.atom, self.axis] = 1.0
+        return value, gradient, torch.isfinite(value)
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        value = centroid[:, self.atom, self.axis]
+        return value, torch.isfinite(value)
+
     def evaluate_centroid(self, centroid):
         value = centroid[:, self.atom, self.axis]
         gradient = torch.zeros_like(centroid)
         gradient[:, self.atom, self.axis] = 1.0
         return value, gradient
 
+    def _evaluate_centroid_metric_hvp_with_valid(self, centroid, masses):
+        value, gradient, valid = self._evaluate_centroid_with_valid(centroid)
+        return value, gradient, torch.zeros_like(centroid), valid
+
 
 class TorchRPMDrateCV(TorchCV):
-    """Tensor implementation of ``RPMDrateCoordinate``'s regular branch."""
+    """Vectorized, zero-sync tensor implementation of ``RPMDrateCoordinate``."""
+
     def __init__(self, coordinate):
         self.rinf = float(coordinate.rinf)
         self.weights = None
@@ -72,57 +153,156 @@ class TorchRPMDrateCV(TorchCV):
         self.reference_difference = tuple(float(x) for x in coordinate.reference_difference)
         self.regular_branch_only = bool(getattr(coordinate, "regular_branch_only", False))
         self._weights_np = np.asarray(coordinate.com.weights, dtype=np.float64)
+        n_paths = len(self.paths)
+        n_bonds = len(self.reference_difference)
+        form_a = np.empty((n_paths, n_bonds), dtype=np.int64)
+        form_b = np.empty((n_paths, n_bonds), dtype=np.int64)
+        break_a = np.empty((n_paths, n_bonds), dtype=np.int64)
+        break_b = np.empty((n_paths, n_bonds), dtype=np.int64)
+        for s_idx, (forming, breaking) in enumerate(self.paths):
+            if len(forming) != n_bonds or len(breaking) != n_bonds:
+                raise ValueError("RPMDrate equivalent paths must match reference bond count")
+            for m_idx, (f_pair, b_pair) in enumerate(zip(forming, breaking)):
+                form_a[s_idx, m_idx], form_b[s_idx, m_idx] = int(f_pair[0]), int(f_pair[1])
+                break_a[s_idx, m_idx], break_b[s_idx, m_idx] = int(b_pair[0]), int(b_pair[1])
+        self._form_a_np = form_a
+        self._form_b_np = form_b
+        self._break_a_np = break_a
+        self._break_b_np = break_b
+        self._ref_diff_np = np.asarray(self.reference_difference, dtype=np.float64).reshape(1, 1, n_bonds)
+        self._device_cache: dict[tuple[torch.device, torch.dtype], tuple] = {}
 
-    def _weights(self, q):
-        if self.weights is None or self.weights.device != q.device:
-            self.weights = torch.as_tensor(self._weights_np, dtype=q.dtype, device=q.device)
-        return self.weights
+    def _device_tensors(self, q: Tensor):
+        key = (q.device, q.dtype)
+        cached = self._device_cache.get(key)
+        if cached is None:
+            weights = torch.as_tensor(self._weights_np, dtype=q.dtype, device=q.device)
+            form_a = torch.as_tensor(self._form_a_np, dtype=torch.long, device=q.device)
+            form_b = torch.as_tensor(self._form_b_np, dtype=torch.long, device=q.device)
+            break_a = torch.as_tensor(self._break_a_np, dtype=torch.long, device=q.device)
+            break_b = torch.as_tensor(self._break_b_np, dtype=torch.long, device=q.device)
+            ref_diff = torch.as_tensor(self._ref_diff_np, dtype=q.dtype, device=q.device)
+            cached = (weights, form_a, form_b, break_a, break_b, ref_diff)
+            self._device_cache[key] = cached
+            self.weights = weights
+        return cached
 
-    def evaluate_surfaces_centroid(self, centroid):
+    def _weights(self, q: Tensor) -> Tensor:
+        return self._device_tensors(q)[0]
+
+    def _surfaces_core(self, centroid: Tensor, *, need_gradients: bool = True,
+                       check_branch: bool = True):
         batch, atoms = centroid.shape[:2]
-        weights = self._weights(centroid)
+        weights, form_a, form_b, break_a, break_b, ref_diff = self._device_tensors(centroid)
         com = (centroid * weights[None, :, None]).sum(dim=1)
         radius = torch.linalg.vector_norm(com, dim=-1)
-        if torch.any(radius < 1e-12).item():
-            raise ValueError("rate CV COM distance derivative is undefined")
-        com_unit = com / radius[:, None]
-        gcom = weights[None, :, None] * com_unit[:, None, :]
+        valid_com = torch.isfinite(radius) & (radius >= 1e-12)
+        safe_radius = torch.where(valid_com, radius, torch.ones_like(radius))
         s0 = self.rinf - radius
-        gs0 = -gcom
 
-        candidate_values = []
-        candidate_gradients = []
-        for path, differences in zip(self.paths, (self.reference_difference for _ in self.paths)):
-            values, gradients = [], []
-            forming, breaking = path
-            for ref, f, b in zip(differences, forming, breaking):
-                rf, gf = _distance(centroid, *f)
-                rb, gb = _distance(centroid, *b)
-                values.append(float(ref) - rf + rb)
-                gradients.append(-gf + gb)
-            candidate_values.append(torch.stack(values, dim=1))
-            candidate_gradients.append(torch.stack(gradients, dim=1))
-        values = torch.stack(candidate_values, dim=1)       # [B,S,M]
-        gradients = torch.stack(candidate_gradients, dim=1) # [B,S,M,N,3]
-        maxima = values.amax(dim=1)
-        bond = maxima.argmin(dim=1)
+        df = centroid[:, form_a] - centroid[:, form_b]       # [B,S,M,3]
+        rf = torch.linalg.vector_norm(df, dim=-1)            # [B,S,M]
+        db = centroid[:, break_a] - centroid[:, break_b]     # [B,S,M,3]
+        rb = torch.linalg.vector_norm(db, dim=-1)            # [B,S,M]
+        valid_rf = torch.isfinite(rf) & (rf >= 1e-12)
+        valid_rb = torch.isfinite(rb) & (rb >= 1e-12)
+        valid_pairs = valid_rf.all(dim=(1, 2)) & valid_rb.all(dim=(1, 2))
+
+        values = ref_diff - rf + rb                          # [B,S,M]
+        maxima = values.amax(dim=1)                          # [B,M]
+        bond = maxima.argmin(dim=1)                          # [B]
         rows = torch.arange(batch, device=centroid.device)
-        s1 = maxima[rows, bond]
-        path = values[rows, :, bond].argmax(dim=1)
-        g1 = gradients[rows, path, bond]
+        s1 = maxima[rows, bond]                              # [B]
+        path = values[rows, :, bond].argmax(dim=1)           # [B]
+
         b = s0 - s1
-        if self.regular_branch_only and torch.any(b <= 1e-10).item():
-            raise ValueError("RPMDrate xi left the regular branch")
-        if torch.any(torch.abs(b) < 1e-10).item():
-            raise ValueError("RPMDrate xi is singular where s0=s1")
-        return s0, gs0, s1, g1
+        if check_branch:
+            if self.regular_branch_only:
+                valid_b = torch.isfinite(b) & (b > 1e-10)
+            else:
+                valid_b = torch.isfinite(b) & (torch.abs(b) >= 1e-10)
+            valid = valid_com & valid_pairs & valid_b
+            safe_b = torch.where(valid_b, b, torch.ones_like(b))
+        else:
+            valid = valid_com & valid_pairs & torch.isfinite(s0) & torch.isfinite(s1)
+            safe_b = torch.ones_like(b)
+
+        if not need_gradients:
+            return s0, s1, safe_b, valid
+
+        com_unit = com / safe_radius[:, None]
+        gs0 = -weights[None, :, None] * com_unit[:, None, :]
+
+        fa = form_a[path, bond]
+        fb = form_b[path, bond]
+        ba = break_a[path, bond]
+        bb = break_b[path, bond]
+        safe_rf = torch.where(valid_rf, rf, torch.ones_like(rf))
+        safe_rb = torch.where(valid_rb, rb, torch.ones_like(rb))
+        rf_win = safe_rf[rows, path, bond]
+        rb_win = safe_rb[rows, path, bond]
+        uf = df[rows, path, bond] / rf_win[:, None]
+        ub = db[rows, path, bond] / rb_win[:, None]
+
+        gf_coeff = (F.one_hot(fa, atoms).to(dtype=centroid.dtype)
+                    - F.one_hot(fb, atoms).to(dtype=centroid.dtype))
+        gb_coeff = (F.one_hot(ba, atoms).to(dtype=centroid.dtype)
+                    - F.one_hot(bb, atoms).to(dtype=centroid.dtype))
+        g1 = (-gf_coeff[:, :, None] * uf[:, None, :]
+              + gb_coeff[:, :, None] * ub[:, None, :])
+        aux = (weights, com_unit, safe_radius, rows, fa, fb, ba, bb,
+               uf, rf_win, ub, rb_win, gf_coeff, gb_coeff)
+        return s0, gs0, s1, g1, safe_b, valid, aux
+
+    @staticmethod
+    def _surface_hvps(aux, direction: Tensor):
+        (weights, com_unit, safe_radius, rows, fa, fb, ba, bb,
+         uf, rf_win, ub, rb_win, gf_coeff, gb_coeff) = aux
+        com_dir = (weights[None, :, None] * direction).sum(dim=1)
+        h_s0 = -weights[None, :, None] * _norm_hvp(com_unit, safe_radius, com_dir)[:, None, :]
+        vf = direction[rows, fa] - direction[rows, fb]
+        vb = direction[rows, ba] - direction[rows, bb]
+        h_s1 = (-gf_coeff[:, :, None] * _norm_hvp(uf, rf_win, vf)[:, None, :]
+                + gb_coeff[:, :, None] * _norm_hvp(ub, rb_win, vb)[:, None, :])
+        return h_s0, h_s1
+
+    def evaluate_surfaces_centroid(self, centroid):
+        s0, gs0, s1, g1, _, valid, _ = self._surfaces_core(centroid, need_gradients=True, check_branch=True)
+        nan_s = torch.full_like(s0, float("nan"))
+        nan_g = torch.full_like(gs0, float("nan"))
+        mask_g = valid[:, None, None]
+        return (torch.where(valid, s0, nan_s),
+                torch.where(mask_g, gs0, nan_g),
+                torch.where(valid, s1, nan_s),
+                torch.where(mask_g, g1, nan_g))
+
+    def _evaluate_centroid_with_valid(self, centroid):
+        s0, gs0, s1, g1, safe_b, valid, _ = self._surfaces_core(centroid, need_gradients=True, check_branch=True)
+        gb = gs0 - g1
+        value = s0 / safe_b
+        gradient = gs0 / safe_b[:, None, None] - s0[:, None, None] * gb / safe_b.square()[:, None, None]
+        return value, gradient, valid
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        s0, _, safe_b, valid = self._surfaces_core(centroid, need_gradients=False, check_branch=True)
+        return s0 / safe_b, valid
 
     def evaluate_centroid(self, centroid):
-        s0, gs0, s1, g1 = self.evaluate_surfaces_centroid(centroid)
-        b = s0 - s1
-        value = s0 / b
-        gradient = gs0 / b[:, None, None] - s0[:, None, None] * g1 / b.square()[:, None, None]
-        return value, gradient
+        value, gradient, valid = self._evaluate_centroid_with_valid(centroid)
+        nan_v = torch.full_like(value, float("nan"))
+        nan_g = torch.full_like(gradient, float("nan"))
+        return (torch.where(valid, value, nan_v),
+                torch.where(valid[:, None, None], gradient, nan_g))
+
+    def _evaluate_centroid_metric_hvp_with_valid(self, centroid, masses):
+        s0, gs0, s1, g1, safe_b, valid, aux = self._surfaces_core(centroid, need_gradients=True, check_branch=True)
+        gb = gs0 - g1
+        value = s0 / safe_b
+        gradient = gs0 / safe_b[:, None, None] - s0[:, None, None] * gb / safe_b.square()[:, None, None]
+        direction = gradient / masses[None, :, None]
+        h_s0, h_s1 = self._surface_hvps(aux, direction)
+        hvp = _quotient_hvp(s0, gs0, h_s0, safe_b, gb, h_s0 - h_s1, direction)
+        return value, gradient, hvp, valid
 
 
 class TorchRateSurface(TorchCV):
@@ -130,10 +310,37 @@ class TorchRateSurface(TorchCV):
         self.xi = float(surface.xi)
         self.coordinate = TorchRPMDrateCV(surface.coordinate)
 
+    def _evaluate_centroid_with_valid(self, centroid):
+        s0, g0, s1, g1, _, valid, _ = self.coordinate._surfaces_core(
+            centroid, need_gradients=True, check_branch=False
+        )
+        return ((1.0 - self.xi) * s0 + self.xi * s1,
+                (1.0 - self.xi) * g0 + self.xi * g1,
+                valid)
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        s0, s1, _, valid = self.coordinate._surfaces_core(
+            centroid, need_gradients=False, check_branch=False
+        )
+        return (1.0 - self.xi) * s0 + self.xi * s1, valid
+
     def evaluate_centroid(self, centroid):
-        s0, g0, s1, g1 = self.coordinate.evaluate_surfaces_centroid(centroid)
-        return ((1 - self.xi) * s0 + self.xi * s1,
-                (1 - self.xi) * g0 + self.xi * g1)
+        value, gradient, valid = self._evaluate_centroid_with_valid(centroid)
+        nan_v = torch.full_like(value, float("nan"))
+        nan_g = torch.full_like(gradient, float("nan"))
+        return (torch.where(valid, value, nan_v),
+                torch.where(valid[:, None, None], gradient, nan_g))
+
+    def _evaluate_centroid_metric_hvp_with_valid(self, centroid, masses):
+        s0, g0, s1, g1, _, valid, aux = self.coordinate._surfaces_core(
+            centroid, need_gradients=True, check_branch=False
+        )
+        value = (1.0 - self.xi) * s0 + self.xi * s1
+        gradient = (1.0 - self.xi) * g0 + self.xi * g1
+        direction = gradient / masses[None, :, None]
+        h_s0, h_s1 = self.coordinate._surface_hvps(aux, direction)
+        hvp = (1.0 - self.xi) * h_s0 + self.xi * h_s1
+        return value, gradient, hvp, valid
 
 
 class TorchCVStack(TorchCV):
@@ -143,9 +350,35 @@ class TorchCVStack(TorchCV):
             raise ValueError("Torch CV stack cannot be empty")
         self.dimension = len(self.cvs)
 
+    def _evaluate_centroid_with_valid(self, centroid):
+        if len(self.cvs) == 1:
+            value, gradient, valid = self.cvs[0]._evaluate_centroid_with_valid(centroid)
+            return value[:, None], gradient[:, None], valid
+        results = [cv._evaluate_centroid_with_valid(centroid) for cv in self.cvs]
+        values = torch.stack([r[0] for r in results], dim=1)
+        gradients = torch.stack([r[1] for r in results], dim=1)
+        valid = results[0][2]
+        for r in results[1:]:
+            valid = valid & r[2]
+        return values, gradients, valid
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        if len(self.cvs) == 1:
+            value, valid = self.cvs[0]._evaluate_value_centroid_with_valid(centroid)
+            return value[:, None], valid
+        results = [cv._evaluate_value_centroid_with_valid(centroid) for cv in self.cvs]
+        values = torch.stack([r[0] for r in results], dim=1)
+        valid = results[0][1]
+        for r in results[1:]:
+            valid = valid & r[1]
+        return values, valid
+
     def evaluate_centroid(self, centroid):
-        values, gradients = zip(*(cv.evaluate_centroid(centroid) for cv in self.cvs))
-        return torch.stack(values, dim=1), torch.stack(gradients, dim=1)
+        values, gradients, valid = self._evaluate_centroid_with_valid(centroid)
+        nan_v = torch.full_like(values, float("nan"))
+        nan_g = torch.full_like(gradients, float("nan"))
+        return (torch.where(valid[:, None], values, nan_v),
+                torch.where(valid[:, None, None, None], gradients, nan_g))
 
     def evaluate_tensor(self, q):
         values, gradient = self.evaluate_centroid(q.mean(dim=1))
@@ -181,27 +414,86 @@ def _displacement(value, center, periods):
 class TorchUmbrellaBias:
     def __init__(self, cv, center, stiffness, periods=()):
         self.cv = cv
-        self.center_np = np.asarray(center, dtype=np.float64)
+        center_arr = np.asarray(center, dtype=np.float64)
+        if center_arr.ndim not in (1, 2):
+            raise ValueError("GPU umbrella center must have shape [D] or [B,D]")
+        dim = center_arr.shape[-1]
         matrix = np.asarray(stiffness, dtype=np.float64)
-        if matrix.ndim == 0:
-            matrix = np.eye(len(self.center_np)) * matrix
-        if matrix.ndim == 1:
-            matrix = np.diag(matrix)
-        if matrix.shape != (len(self.center_np), len(self.center_np)):
-            raise ValueError("GPU umbrella stiffness has the wrong dimension")
-        if not np.allclose(matrix, matrix.T) or np.linalg.eigvalsh(matrix).min() <= 0:
-            raise ValueError("GPU umbrella stiffness must be positive definite")
+        if center_arr.ndim == 1:
+            if matrix.ndim == 0:
+                matrix = np.eye(dim) * matrix
+            elif matrix.ndim == 1:
+                matrix = np.diag(matrix)
+            if matrix.shape != (dim, dim):
+                raise ValueError("GPU umbrella stiffness has the wrong dimension")
+            if not np.allclose(matrix, matrix.T) or np.linalg.eigvalsh(matrix).min() <= 0:
+                raise ValueError("GPU umbrella stiffness must be positive definite")
+        else:
+            batch = center_arr.shape[0]
+            if matrix.ndim == 0:
+                matrix = np.broadcast_to(np.eye(dim) * matrix, (batch, dim, dim)).copy()
+            elif matrix.ndim == 1 and matrix.shape == (dim,):
+                matrix = np.broadcast_to(np.diag(matrix), (batch, dim, dim)).copy()
+            elif matrix.ndim == 2 and matrix.shape == (dim, dim):
+                matrix = np.broadcast_to(matrix, (batch, dim, dim)).copy()
+            elif matrix.ndim == 2 and matrix.shape == (batch, dim):
+                out = np.zeros((batch, dim, dim), dtype=np.float64)
+                idx = np.arange(dim)
+                out[:, idx, idx] = matrix
+                matrix = out
+            if matrix.shape != (batch, dim, dim):
+                raise ValueError("GPU umbrella stiffness has the wrong dimension")
+            for k_mat in matrix:
+                if not np.allclose(k_mat, k_mat.T) or np.linalg.eigvalsh(k_mat).min() <= 0:
+                    raise ValueError("GPU umbrella stiffness must be positive definite")
+        self.center_np = center_arr
         self.stiffness_np = matrix
         self.periods = tuple(periods)
         self._center = self._matrix = None
 
-    def evaluate_tensor(self, q):
-        values, jacobian = self.cv.evaluate_tensor(q)
-        if self._center is None or self._center.device != q.device:
+    def _params(self, q: Tensor):
+        if (self._center is None or self._center.device != q.device
+                or self._center.dtype != q.dtype):
             self._center = torch.as_tensor(self.center_np, dtype=q.dtype, device=q.device)
             self._matrix = torch.as_tensor(self.stiffness_np, dtype=q.dtype, device=q.device)
-        delta = _displacement(values, self._center, self.periods)
-        kd = delta @ self._matrix.T
+        return self._center, self._matrix
+
+    def _centroid_energy_force(self, values: Tensor, centroid_grad: Tensor,
+                               valid: Tensor | None = None):
+        center, matrix = self._params(values)
+        delta = _displacement(values, center, self.periods)
+        if matrix.ndim == 2:
+            kd = delta @ matrix.T
+        else:
+            kd = torch.einsum("bij,bj->bi", matrix, delta)
+        physical = 0.5 * (kd * delta).sum(dim=1)
+        # Centroid Jacobian is centroid_grad / beads; force = -beads * kd @ (centroid_grad / beads)
+        force_centroid = -torch.einsum("bd,bdna->bna", kd, centroid_grad)
+        if valid is not None:
+            physical = torch.where(valid, physical, torch.full_like(physical, float("nan")))
+            force_centroid = torch.where(valid[:, None, None], force_centroid,
+                                         torch.full_like(force_centroid, float("nan")))
+        return physical, force_centroid
+
+    def _from_centroid_values(self, values: Tensor, centroid_grad: Tensor,
+                              beads: int, valid: Tensor | None = None) -> TensorPESResult:
+        physical, force_centroid = self._centroid_energy_force(values, centroid_grad, valid)
+        return TensorPESResult(
+            physical[:, None].expand(-1, beads),
+            force_centroid[:, None].expand(-1, beads, -1, -1),
+        )
+
+    def evaluate_tensor(self, q):
+        if hasattr(self.cv, "_evaluate_centroid_with_valid"):
+            values, centroid_grad, valid = self.cv._evaluate_centroid_with_valid(q.mean(dim=1))
+            if values.ndim == 1:
+                values = values[:, None]
+                centroid_grad = centroid_grad[:, None]
+            return self._from_centroid_values(values, centroid_grad, q.shape[1], valid)
+        values, jacobian = self.cv.evaluate_tensor(q)
+        center, matrix = self._params(values)
+        delta = _displacement(values, center, self.periods)
+        kd = delta @ matrix.T if matrix.ndim == 2 else torch.einsum("bij,bj->bi", matrix, delta)
         physical = 0.5 * (kd * delta).sum(dim=1)
         beads = q.shape[1]
         force = -beads * torch.einsum("bd,bdpna->bpna", kd, jacobian)
@@ -213,32 +505,107 @@ class TorchFluxMetricBias:
         self.cv = cv
         self.masses_np = np.asarray(masses, dtype=np.float64)
         self.beta = float(beta)
+        self._masses = None
+
+    def _masses_tensor(self, q: Tensor) -> Tensor:
+        if (self._masses is None or self._masses.device != q.device
+                or self._masses.dtype != q.dtype):
+            self._masses = torch.as_tensor(self.masses_np, dtype=q.dtype, device=q.device)
+        return self._masses
+
+    def _centroid_energy_force(self, gradient: Tensor, hvp: Tensor, masses: Tensor,
+                               cv_valid: Tensor):
+        metric = (gradient.square() / masses[None, :, None]).sum(dim=(1, 2))
+        valid = cv_valid & torch.isfinite(metric) & (metric > 1e-30)
+        safe_metric = torch.where(valid, metric, torch.ones_like(metric))
+        fs = torch.sqrt(safe_metric / (2.0 * math.pi * self.beta))
+        physical = torch.where(valid, -torch.log(fs) / self.beta,
+                               torch.full_like(metric, float("nan")))
+        force = torch.where(valid[:, None, None],
+                            hvp / (self.beta * safe_metric)[:, None, None],
+                            torch.full_like(hvp, float("nan")))
+        return physical, force
+
+    def _from_metric_hvp(self, gradient: Tensor, hvp: Tensor, masses: Tensor,
+                         cv_valid: Tensor, beads: int) -> TensorPESResult:
+        physical, force = self._centroid_energy_force(gradient, hvp, masses, cv_valid)
+        return TensorPESResult(
+            physical[:, None].expand(-1, beads),
+            force[:, None].expand(-1, beads, -1, -1),
+        )
 
     def evaluate_tensor(self, q):
-        # The CV gradient is differentiable with respect to the centroid. The
-        # autograd scope is local to this observable; the physical JaxPIP
-        # module still returns analytic forces and is never differentiated.
+        masses = self._masses_tensor(q)
+        beads = q.shape[1]
+        centroid = q.mean(dim=1)
+        analytic = getattr(self.cv, "_evaluate_centroid_metric_hvp_with_valid", None)
+        if callable(analytic):
+            _, gradient, hvp, cv_valid = analytic(centroid, masses)
+            return self._from_metric_hvp(gradient, hvp, masses, cv_valid, beads)
+
+        # Fallback for custom differentiable TorchCV subclasses: local autograd
+        # with zero per-step host syncs.
         with torch.enable_grad():
-            centroid = q.mean(dim=1).detach().requires_grad_(True)
-            value, gradient = self.cv.evaluate_centroid(centroid)
-            masses = torch.as_tensor(self.masses_np, dtype=q.dtype, device=q.device)
+            c_leaf = centroid.detach().requires_grad_(True)
+            _, gradient, cv_valid = self.cv._evaluate_centroid_with_valid(c_leaf)
             metric = (gradient.square() / masses[None, :, None]).sum(dim=(1, 2))
-            if torch.any(metric <= 1e-30).item():
-                raise ValueError("rate coordinate has an invalid GPU mass metric")
-            hvp = torch.autograd.grad(metric.sum(), centroid, create_graph=False)[0] / 2
-            fs = torch.sqrt(metric / (2 * math.pi * self.beta))
-            physical = -torch.log(fs) / self.beta
-            force = hvp / (self.beta * metric)[:, None, None]
-            beads = q.shape[1]
-            return TensorPESResult(physical[:, None].expand(-1, beads),
-                                   force[:, None].expand(-1, beads, -1, -1))
+            valid = cv_valid & torch.isfinite(metric) & (metric > 1e-30)
+            safe_metric = torch.where(valid, metric, torch.ones_like(metric))
+            if safe_metric.requires_grad:
+                grad_out = torch.autograd.grad(
+                    safe_metric.sum(), c_leaf, create_graph=False, allow_unused=True
+                )[0]
+                hvp = torch.zeros_like(c_leaf) if grad_out is None else grad_out / 2.0
+            else:
+                hvp = torch.zeros_like(c_leaf)
+            fs = torch.sqrt(safe_metric / (2.0 * math.pi * self.beta))
+            physical = torch.where(valid, -torch.log(fs) / self.beta,
+                                   torch.full_like(metric, float("nan")))
+            force = torch.where(valid[:, None, None],
+                                hvp / (self.beta * safe_metric)[:, None, None],
+                                torch.full_like(hvp, float("nan")))
+            return TensorPESResult(
+                physical.detach()[:, None].expand(-1, beads),
+                force.detach()[:, None].expand(-1, beads, -1, -1),
+            )
 
 
 class TorchBiasStack:
     def __init__(self, biases):
         self.biases = tuple(biases)
+        self._fused_umbrella_flux = self._detect_fused_pair()
+
+    def _detect_fused_pair(self):
+        if len(self.biases) != 2:
+            return None
+        first, second = self.biases
+        if not (isinstance(first, TorchUmbrellaBias) and isinstance(second, TorchFluxMetricBias)):
+            return None
+        if not callable(getattr(second.cv, "_evaluate_centroid_metric_hvp_with_valid", None)):
+            return None
+        u_cv = first.cv
+        if u_cv is second.cv:
+            return first, second
+        if isinstance(u_cv, TorchCVStack) and len(u_cv.cvs) == 1 and u_cv.cvs[0] is second.cv:
+            return first, second
+        return None
 
     def evaluate_tensor(self, q):
+        if self._fused_umbrella_flux is not None:
+            umbrella, flux = self._fused_umbrella_flux
+            masses = flux._masses_tensor(q)
+            beads = q.shape[1]
+            value, gradient, hvp, cv_valid = flux.cv._evaluate_centroid_metric_hvp_with_valid(
+                q.mean(dim=1), masses
+            )
+            u_e, u_f = umbrella._centroid_energy_force(
+                value[:, None], gradient[:, None], cv_valid
+            )
+            f_e, f_f = flux._centroid_energy_force(gradient, hvp, masses, cv_valid)
+            total_e = (u_e + f_e)[:, None].expand(-1, beads)
+            total_f = (u_f + f_f)[:, None].expand(-1, beads, -1, -1)
+            return TensorPESResult(total_e, total_f)
+
         energy = torch.zeros(q.shape[:2], dtype=q.dtype, device=q.device)
         force = torch.zeros_like(q)
         for bias in self.biases:

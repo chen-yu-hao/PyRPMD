@@ -9,10 +9,11 @@ requires an explicit additive energy decomposition; it is not force masking.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import numbers
 from typing import Sequence
+import weakref
 
 import torch
 from torch import Tensor
@@ -259,14 +260,17 @@ class TorchRPCTerm:
         result = self.potential.evaluate_tensor(contracted.reshape(b * c, selected.shape[2], 3))
         energy = result.energy.reshape(b, c)
         forces = result.forces.reshape(b, c, selected.shape[2], 3)
+        virial = None
         if c != p:
             energy = energy.mean(dim=1, keepdim=True).expand(b, p)
             forces = (p / c) * torch.einsum("cj,bcna->bjna", self._matrix, forces)
+        elif self._indices is None and result.virial is not None:
+            virial = result.virial.reshape(b, p, 3, 3)
         if self._indices is not None:
             full = torch.zeros_like(q)
             full.index_copy_(2, self._indices, forces)
             forces = full
-        return TensorPESResult(energy, forces)
+        return TensorPESResult(energy, forces, virial)
 
 
 class TorchSplitPotential:
@@ -290,11 +294,21 @@ class TorchSplitPotential:
         # Own the accumulators: components may share/reuse model output storage.
         energy = torch.zeros(q.shape[:2], dtype=q.dtype, device=q.device)
         force = torch.zeros_like(q)
+        virial = None
+        all_virial = True
         for term in terms:
             result = term.evaluate_tensor(q)
             energy.add_(result.energy)
             force.add_(result.forces)
-        return TensorPESResult(energy, force)
+            if result.virial is None:
+                all_virial = False
+                virial = None
+            elif all_virial:
+                if virial is None:
+                    virial = result.virial.clone()
+                else:
+                    virial.add_(result.virial)
+        return TensorPESResult(energy, force, virial)
 
     def evaluate_fast(self, q):
         return self._evaluate(self.fast, q)
@@ -306,6 +320,92 @@ class TorchSplitPotential:
         return self._evaluate(self.fast + self.slow, q)
 
 
+def _weak_or_strong(obj):
+    try:
+        return (True, weakref.ref(obj))
+    except TypeError:
+        return (False, obj)
+
+
+def _deref(ref):
+    is_weak, target = ref
+    return target() if is_weak else target
+
+
+def _array_token(value):
+    if value is None:
+        return None
+    if isinstance(value, Tensor):
+        return ("tensor", id(value), value._version, tuple(value.shape), value.device)
+    if hasattr(value, "tobytes"):
+        return ("bytes", value.tobytes(), getattr(value, "shape", None))
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    return value
+
+
+def _single_pes_token(pot):
+    chain = []
+    seen = set()
+    queue = [pot]
+    while queue:
+        obj = queue.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        if getattr(obj, "closed", False):
+            return None
+        chain.append((
+            id(obj),
+            str(getattr(obj, "device", "")),
+            _array_token(getattr(obj, "cell", None)),
+            _array_token(getattr(obj, "pbc", None)),
+            id(getattr(obj, "_cached_cell", None)),
+            id(getattr(obj, "_cached_pbc", None)),
+        ))
+        for attr in ("provider", "adapter"):
+            child = getattr(obj, attr, None)
+            if child is not None:
+                queue.append(child)
+    return tuple(chain)
+
+
+def _potential_identity_key(potential):
+    if isinstance(potential, TorchSplitPotential):
+        if (len(potential.fast) == 1 and not potential.slow
+                and potential.fast[0].contracted_beads == potential.fast[0].nbeads
+                and potential.fast[0].atoms is None):
+            return ("single", id(potential.fast[0].potential))
+        return (
+            "split",
+            tuple((id(t.potential), t.nbeads, t.contracted_beads, t.atoms) for t in potential.fast),
+            tuple((id(t.potential), t.nbeads, t.contracted_beads, t.atoms) for t in potential.slow),
+        )
+    return ("single", id(potential))
+
+
+def _potential_state_token(potential):
+    if isinstance(potential, TorchSplitPotential):
+        tokens = []
+        for term in (*potential.fast, *potential.slow):
+            tok = _single_pes_token(term.potential)
+            if tok is None:
+                return None
+            tokens.append(tok)
+        return tuple(tokens)
+    return _single_pes_token(potential)
+
+
+def _potential_refs(potential):
+    if isinstance(potential, TorchSplitPotential):
+        if (len(potential.fast) == 1 and not potential.slow
+                and potential.fast[0].contracted_beads == potential.fast[0].nbeads
+                and potential.fast[0].atoms is None):
+            return (_weak_or_strong(potential.fast[0].potential),)
+        return tuple(_weak_or_strong(t.potential) for t in (*potential.fast, *potential.slow))
+    return (_weak_or_strong(potential),)
+
+
 @dataclass
 class TorchState:
     """Owned detached q,p tensors [trajectories,beads,atoms,3]."""
@@ -313,6 +413,7 @@ class TorchState:
     p: Tensor
     step: int = 0
     time: float = 0.0
+    _pes_cache: dict | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.q, Tensor) or self.q.ndim != 4 or min(self.q.shape) < 1:
@@ -326,6 +427,66 @@ class TorchState:
         self.time = _positive(self.time, "time", allow_zero=True)
         self.q = self.q.detach().clone(memory_format=torch.contiguous_format)
         self.p = self.p.detach().clone(memory_format=torch.contiguous_format)
+        self._pes_cache = None
+
+    def invalidate_cache(self):
+        """Drop any cached endpoint PES evaluation stored on this state."""
+        self._pes_cache = None
+
+    def _set_pes_cache(self, *, potential, bias, physical, fast_total, slow=None, fast_physical=None):
+        token = _potential_state_token(potential)
+        if token is None:
+            self._pes_cache = None
+            return
+        self._pes_cache = {
+            "q": self.q,
+            "q_ptr": self.q.untyped_storage().data_ptr(),
+            "q_version": self.q._version,
+            "q_shape": tuple(self.q.shape),
+            "q_device": self.q.device,
+            "pot_key": _potential_identity_key(potential),
+            "pot_refs": _potential_refs(potential),
+            "pot_token": token,
+            "bias_ref": None if bias is None else _weak_or_strong(bias),
+            "physical": physical,
+            "fast_physical": physical if fast_physical is None else fast_physical,
+            "fast_total": fast_total,
+            "slow": slow,
+        }
+
+    def _get_pes_cache(self, *, potential, bias=None, require_bias_match=True):
+        cache = self._pes_cache
+        if cache is None:
+            return None
+        if (cache["q"] is not self.q
+                or cache["q_ptr"] != self.q.untyped_storage().data_ptr()
+                or cache["q_version"] != self.q._version
+                or cache["q_shape"] != tuple(self.q.shape)
+                or cache["q_device"] != self.q.device):
+            self._pes_cache = None
+            return None
+        if cache["pot_key"] != _potential_identity_key(potential):
+            return None
+        # Confirm every referenced potential object is still alive (guards against id() reuse).
+        cur_refs = _potential_refs(potential)
+        if len(cur_refs) != len(cache["pot_refs"]) or any(
+            _deref(saved) is not _deref(cur)
+            for saved, cur in zip(cache["pot_refs"], cur_refs)
+        ):
+            self._pes_cache = None
+            return None
+        token = _potential_state_token(potential)
+        if token is None or token != cache["pot_token"]:
+            self._pes_cache = None
+            return None
+        if require_bias_match:
+            if bias is None:
+                if cache["bias_ref"] is not None:
+                    return None
+            else:
+                if cache["bias_ref"] is None or _deref(cache["bias_ref"]) is not bias:
+                    return None
+        return cache
 
     @classmethod
     def from_arrays(cls, q, p, *, device="cpu", step=0, time=0.0):
@@ -377,14 +538,20 @@ class TorchDynamics:
 
     A propagate block is atomic, including RNG rollback on failure. Finite
     status is accumulated on device and read once at the block boundary.
-    There is no persistent force cache across blocks or external state edits.
+    When ``reuse_endpoint_forces=True``, validated end-of-block PES evaluations
+    carried on :class:`TorchState` are reused across blocks and observers with
+    automatic invalidation on coordinate, potential, bias, or cell mutation.
     """
     def __init__(self, potential, masses, beta, nbeads, dt, *, inner_steps=1,
                  integrator="normal-mode-bab", thermostat=None, gamma_centroid=1.0,
-                 seed=0, normal_mode_layout="rfft", bias=None):
+                 seed=0, normal_mode_layout="rfft", bias=None,
+                 reuse_endpoint_forces=False):
         if normal_mode_layout not in ("rfft", "rpmdrate"):
             raise ValueError("normal_mode_layout must be rfft or rpmdrate")
+        if not isinstance(reuse_endpoint_forces, bool):
+            raise ValueError("reuse_endpoint_forces must be a boolean")
         self.normal_mode_layout = normal_mode_layout
+        self.reuse_endpoint_forces = reuse_endpoint_forces
         self.nbeads = _integer(nbeads, "nbeads")
         self.inner_steps = _integer(inner_steps, "inner_steps")
         self.beta, self.dt = _positive(beta, "beta"), _positive(dt, "dt")
@@ -448,12 +615,13 @@ class TorchDynamics:
         self.generator = torch.Generator(device=self.device)
         self.generator.manual_seed(_integer(seed, "seed", 0))
         self.force_evaluations = {"fast": 0, "slow": 0}
+        self._step_observer = None
         self._parameters = self._signature()
 
     def _signature(self):
         return (self.nbeads, self.inner_steps, self.beta, self.dt, self.integrator,
                 self.thermostat, self.gamma_centroid, id(self.potential), self.normal_mode_layout,
-                id(self.bias))
+                id(self.bias), self.reuse_endpoint_forces)
 
     def _check(self, state):
         if not isinstance(state, TorchState):
@@ -524,11 +692,34 @@ class TorchDynamics:
         qk, pk = a * qk + b * pk / self._mass, a * pk - c * self._mass * qk
         return modes.inverse(qk, bead_axis=1), modes.inverse(pk, bead_axis=1)
 
+    @staticmethod
+    def _clone_result(result: TensorPESResult | None) -> TensorPESResult | None:
+        if result is None:
+            return None
+        return TensorPESResult(
+            result.energy.detach().clone(),
+            result.forces.detach().clone(),
+            None if result.virial is None else result.virial.detach().clone(),
+        )
+
+    @staticmethod
+    def _combine_results(fast_res: TensorPESResult, slow_res: TensorPESResult | None) -> TensorPESResult:
+        if slow_res is None:
+            return fast_res
+        virial = (None if fast_res.virial is None or slow_res.virial is None
+                  else fast_res.virial + slow_res.virial)
+        return TensorPESResult(
+            fast_res.energy + slow_res.energy,
+            fast_res.forces + slow_res.forces,
+            virial,
+        )
+
     def step(self, state):
         return self.propagate(state, 1)
 
     @torch.no_grad()
-    def propagate(self, state, steps):
+    def _run_steps(self, state, steps, *, collision_offsets=None,
+                   sample_momenta_fn=None, observer=None):
         steps = _integer(steps, "steps", 0)
         self._check(state)
         if steps == 0:
@@ -540,25 +731,53 @@ class TorchDynamics:
         rng_state = self.generator.get_state()
         valid = torch.isfinite(q).all() & torch.isfinite(p).all()
 
-        def force(kind):
+        def evaluate(kind):
             nonlocal valid
             self.force_evaluations[kind] += 1
             evaluator = self.potential.evaluate_fast if kind == "fast" else self.potential.evaluate_slow
-            result = evaluator(q)
+            physical = evaluator(q)
             if kind == "fast" and self.bias is not None:
                 biased = self.bias.evaluate_tensor(q)
-                result = TensorPESResult(result.energy + biased.energy,
-                                         result.forces + biased.forces,
-                                         result.virial)
-            valid = valid & torch.isfinite(result.energy).all() & torch.isfinite(result.forces).all()
-            return result.forces.clone()
+                total = TensorPESResult(physical.energy + biased.energy,
+                                        physical.forces + biased.forces,
+                                        physical.virial)
+            else:
+                total = physical
+            valid = valid & torch.isfinite(total.energy).all() & torch.isfinite(total.forces).all()
+            if total.virial is not None:
+                valid = valid & torch.isfinite(total.virial).all()
+            return physical, total
 
+        cached = (
+            state._get_pes_cache(potential=self.potential, bias=self.bias, require_bias_match=True)
+            if self.reuse_endpoint_forces else None
+        )
         try:
-            fast = force("fast")
-            slow = force("slow") if self.potential.slow else None
+            if cached is not None and cached["fast_total"] is not None:
+                last_fast_tot = cached["fast_total"]
+                last_fast_phys = cached["fast_physical"]
+                fast = last_fast_tot.forces.clone()
+                valid = valid & torch.isfinite(last_fast_tot.energy).all() & torch.isfinite(last_fast_tot.forces).all()
+            else:
+                last_fast_phys, last_fast_tot = evaluate("fast")
+                fast = last_fast_tot.forces.clone()
+            if self.potential.slow:
+                if cached is not None and cached["slow"] is not None:
+                    last_slow = cached["slow"]
+                    slow = last_slow.forces.clone()
+                    valid = valid & torch.isfinite(last_slow.energy).all() & torch.isfinite(last_slow.forces).all()
+                else:
+                    last_slow, _ = evaluate("slow")
+                    slow = last_slow.forces.clone()
+            else:
+                last_slow = slow = None
+
             h = self.dt / self.inner_steps
             middle_ou = self.integrator == "cayley-bcocb"
-            for _ in range(steps):
+            for step_idx in range(steps):
+                if collision_offsets and step_idx in collision_offsets:
+                    p = (self.sample_momenta(q.shape[0])
+                         if sample_momenta_fn is None else sample_momenta_fn(step_idx, p))
                 if not middle_ou:
                     p = self._thermostat(p)
                 if slow is not None:
@@ -571,14 +790,22 @@ class TorchDynamics:
                         # With no thermostat the two square roots collapse
                         # to the existing full C map, without extra FFTs.
                         q, p = self._free(q, p)
-                    fast = force("fast")
+                    last_fast_phys, last_fast_tot = evaluate("fast")
+                    fast = last_fast_tot.forces.clone()
                     p.add_(fast, alpha=h / 2)
                 if slow is not None:
-                    slow = force("slow")
+                    last_slow, _ = evaluate("slow")
+                    slow = last_slow.forces.clone()
                     p.add_(slow, alpha=self.dt / 2)
                 if not middle_ou:
                     p = self._thermostat(p)
                 valid = valid & torch.isfinite(q).all() & torch.isfinite(p).all()
+                if observer is not None:
+                    phys_now = self._combine_results(last_fast_phys, last_slow)
+                    tot_now = self._combine_results(last_fast_tot, last_slow)
+                    obs_ok = observer(step_idx + 1, q, p, phys_now, tot_now)
+                    if obs_ok is not None:
+                        valid = valid & obs_ok
             if not valid.item():
                 raise FloatingPointError("nonfinite model result or integration state; block rolled back")
         except BaseException:
@@ -588,18 +815,73 @@ class TorchDynamics:
         state.p.copy_(p)
         state.step += steps
         state.time = final_time
+        cached_fast_tot = self._clone_result(last_fast_tot)
+        cached_fast_phys = (cached_fast_tot if self.bias is None
+                            else self._clone_result(last_fast_phys))
+        cached_slow = self._clone_result(last_slow)
+        cached_phys = self._combine_results(cached_fast_phys, cached_slow)
+        state._set_pes_cache(
+            potential=self.potential,
+            bias=self.bias,
+            physical=cached_phys,
+            fast_physical=cached_fast_phys,
+            fast_total=cached_fast_tot,
+            slow=cached_slow,
+        )
         return state
+
+    @torch.no_grad()
+    def propagate(self, state, steps):
+        return self._run_steps(state, steps, observer=self._step_observer)
+
+    @torch.no_grad()
+    def propagate_andersen(self, state, steps, *, collision_offsets=(),
+                           sample_momenta_fn=None, observer=None):
+        """Propagate ``steps`` with scheduled momentum refreshes in one device block.
+
+        Momenta are refreshed before each 0-based step offset in
+        ``collision_offsets`` without re-evaluating position-only PES forces or
+        synchronizing between collisions.
+        """
+        return self._run_steps(
+            state,
+            steps,
+            collision_offsets=collision_offsets,
+            sample_momenta_fn=sample_momenta_fn,
+            observer=observer,
+        )
 
     @torch.no_grad()
     def energy(self, state):
         """Return one sum-beads Hamiltonian per trajectory, still on device."""
         self._check(state)
-        result = self.potential.evaluate_tensor(state.q)
-        if self.bias is not None:
-            biased = self.bias.evaluate_tensor(state.q)
-            result = TensorPESResult(result.energy + biased.energy,
-                                     result.forces + biased.forces,
-                                     result.virial)
+        cached = (
+            state._get_pes_cache(potential=self.potential, bias=self.bias, require_bias_match=True)
+            if self.reuse_endpoint_forces else None
+        )
+        if (cached is not None and cached["fast_total"] is not None
+                and (not self.potential.slow or cached["slow"] is not None)):
+            result = self._combine_results(cached["fast_total"], cached["slow"])
+        else:
+            physical = self.potential.evaluate_tensor(state.q)
+            if self.bias is not None:
+                biased = self.bias.evaluate_tensor(state.q)
+                result = TensorPESResult(physical.energy + biased.energy,
+                                         physical.forces + biased.forces,
+                                         physical.virial)
+            else:
+                result = physical
+            if self.reuse_endpoint_forces and not self.potential.slow:
+                cloned_tot = self._clone_result(result)
+                cloned_phys = cloned_tot if self.bias is None else self._clone_result(physical)
+                state._set_pes_cache(
+                    potential=self.potential,
+                    bias=self.bias,
+                    physical=cloned_phys,
+                    fast_physical=cloned_phys,
+                    fast_total=cloned_tot,
+                    slow=None,
+                )
         kinetic = (state.p.square() / (2 * self._mass)).sum(dim=(1, 2, 3))
         dq = state.q - torch.roll(state.q, -1, dims=1)
         spring = 0.5 * (self.nbeads / self.beta) ** 2 * (self._mass * dq.square()).sum(dim=(1, 2, 3))
