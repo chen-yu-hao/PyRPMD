@@ -30,19 +30,18 @@ print(summary.get("files", {}))
 
 ## FES：密度、概率质量与自由能
 
-FES 写出 `fes.npz`、`fes.csv` 和 `fes.h5`；摘要中的 `files` 给出路径。CSV 每个 CV 一个坐标列，并含以下列：
+网格型 FES 方法（`umbrella`、`metadynamics`、`opes`、`abf`、`eabf` 与 `ves`）写出 `fes.npz`、`fes.csv` 和 `fes.json`（伞形 FES 另写出 `fes.h5`；`steered` 写出 `steered.npz` 并在 `summary.json` 中报告端点非平衡功估计）；摘要中的 `files` 给出路径。CSV 每个 CV 一个坐标列，并含以下列：
 
 | 列 | 含义 |
 | --- | --- |
 | `cv0_bohr` 等 | 网格中心；列名带单位 |
 | `free_energy_hartree` | 由概率密度得到的相对自由能 |
-| `standard_error_hartree` | 计算时给出的 bootstrap 标准误 |
-| `probability_mass` | 该格的概率质量 |
-| `density` | 单位 CV 体积上的概率密度 |
-| `masked` | 没有采样支持或被诊断排除的格子 |
+| `uncertainty_hartree` | 伞形采样的分块 bootstrap 标准误（`1 SE`），或 MetaD/OPES/ABF/eABF/VES 的独立副本离散度（`1 SD`）；不可用时为 `NaN` |
+| `masked` | 没有采样支持或被诊断排除的格子（`1` 为屏蔽，`0` 为有支持） |
+| `uncertainty_masked` | 主误差估计不可用的格子（`1` 为屏蔽，`0` 为可用） |
 | `raw_count` | 该格的样本数 |
 
-概率质量与密度相差格子体积。在相同的 CV、分箱和测度下比较 FES 曲线；气相速率使用单独的 `rate_flux` PMF。
+数组容器 `fes.npz`（以及伞形采样的 `fes.h5`）另保存多维数组 `probability_mass`（格子概率质量）、`density`（单位 CV 体积的概率密度）、`edges_0` 等网格边界、`standard_error` 与 `replica_spread`。概率质量与密度相差格子体积。在相同的 CV、分箱和测度下比较 FES 曲线；气相速率使用单独的 `rate_flux` PMF（`rate_pmf.csv` 中误差列名为 `standard_error_hartree`）。
 
 ```python
 import numpy as np
@@ -69,7 +68,7 @@ bootstrap 给出保存样本的统计误差。没有有效误差时该字段为 
 
 保存的气相速率结果可用 `pyrpmd rate-postprocess RUN --bootstrap 200` 重分析。
 [速率后处理指南](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rate-postprocessing.md)说明二维分割曲线积分、
-参考归一化和有符号通量。后处理结果单独写出，并保留原始能量与收敛诊断。
+参考归一化和有符号通量。后处理结果单独写出，并保留原始能量与收敛诊断。当速率运行包含后处理的量子子空间修正产物（`[rate.subspace_correction]`、`pyrpmd run ... --stage subspace` 或 `pyrpmd subspace-correct` 写出的 `RUN/subspace/`，或 `correct_rate_run` 默认写出的 `RUN/rate_quantum_corrected.json`）时，`pyrpmd analyze RUN`（`analyze_run`）在不改写磁盘上 `summary.json` 或 `results/summary.json` 的前提下动态附加最新的 `subspace_correction` 状态与有效的 `quantum_corrected_rate`；见[子空间速率修正](../subspace-correction.md)。
 
 气相 `rate` 遵循 Bennett–Chandler 流程：静态 PMF/QTST 因子与动态传输系数共同给出速率。检查 PMF 测度、分割面、
 反应物归一化、受约束母链和回穿平台。`site_rate` 与 `surface_rate` 使用显式反应物盆地和一个有向边界，给出单位为

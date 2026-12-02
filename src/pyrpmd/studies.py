@@ -24,6 +24,7 @@ import numpy as np
 
 from .constants import KB_AU, KCAL_MOL_TO_AU
 from .input import InputError, JobSpec
+from .input_tasks import evaluate_reaction_electronic
 from .io import fingerprint, jsonable, referenced_files, write_json
 from .system import System
 from .units import parse_quantity, time_steps
@@ -96,7 +97,6 @@ not assume that low-temperature tunnelling rates actually obey Arrhenius law.
         "r_squared_ln_k": None if total == 0 else float(1 - residual @ residual / total),
         "degrees_of_freedom": len(t) - 2,
         "uncertainty_model": "independent log-rate errors (delta approximation)" if standard_errors is not None else "unweighted residual variance",
-        "physical_converged": False,
         "note": "Inspect residuals and temperature range; an Arrhenius fit does not validate rates or exclude tunnelling curvature.",
     }
 
@@ -316,6 +316,11 @@ Numerical quantities follow PyRPMD atomic units; strings accept explicit units.
         for key in ("masses_amu", "isotopes"):
             config["system"].pop(key, None)
         config["system"]["masses"] = isotope_system.masses.tolist()
+        if config.get("reaction", {}).get("electronic"):
+            # A level-resolved electronic factor is temperature dependent.
+            evaluated = evaluate_reaction_electronic(config["reaction"], temperature, isotope_system)
+            config["reaction"].update(electronic_weight=evaluated["electronic_weight"],
+                                      electronic_weight_model=evaluated)
         if task == "rate":
             config["reaction"].update(rinf=setting["separation"], rinf_au=setting["separation"])
             config["reaction"].pop("Rinf", None)
@@ -449,7 +454,6 @@ def analyze_rate_study(plan, records):
     return {"schema": "pyrpmd.rate-study.results", "schema_version": 1, "rate_unit": unit,
             "rows": rows, "arrhenius": fits, "kinetic_isotope_effects": kies, "convergence_checks": checks,
             "numerically_converged_on_tested_grid": bool(checks) and all(c["passed"] for c in checks),
-            "physical_converged": False,
             "notes": ["Only accepted workflow rates are fitted; diagnostic rate_estimate values are never substituted.",
                       "Convergence requires |difference| + z*SE(difference) <= atol + rtol*|finer rate|.",
                       "A tested grid does not establish sampling, PMF-domain, recrossing-time, classifier or PES validity.",

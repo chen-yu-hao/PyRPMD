@@ -30,7 +30,6 @@ def test_bootstrap_matches_exact_two_molecule_resampling_distribution(example):
     assert result["percentile_95_interval_cm1"]["band_first_moment_cm1"] == [3200., 4000.]
     assert result["conditional_on_fixed_potential_and_dynamics"] is True
     assert result["includes_training_uncertainty"] is False
-    assert result["physical_converged"] is False
 
 
 def test_statistics_use_mean_spectrum_instead_of_mean_of_molecular_moments(example):

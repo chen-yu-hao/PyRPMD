@@ -24,7 +24,7 @@ from ._qcmd_sampling import ConstrainedQuasiCentroidSampler
 from .checkpoint import atomic_savez, load_checkpoint
 from .cmd import _integer, _real, _scalar, ibi_update
 from .io import fingerprint_payload, jsonable, referenced_files
-from .potentials.base import Potential, PESResult, coordinates, validate_result
+from .potentials.base import Potential, PESResult, coordinates, evaluate_checked, validate_result
 
 
 __all__ = [
@@ -291,8 +291,7 @@ class FQCMDPotential(Potential):
                          "thread_safety": base_metadata.get("thread_safety", "context_serial"),
                          "quasicentroid_pmf_beta_au": model.beta,
                          "fqcmd_model_sha256": model.fingerprint,
-                         "approximation": "separable-intramolecular-IBI",
-                         "physical_converged": False}
+                         "approximation": "separable-intramolecular-IBI"}
         self._group_indices = [np.nonzero(model.groups == i) for i in range(len(model.edges))]
 
     @property
@@ -317,7 +316,7 @@ class FQCMDPotential(Potential):
         extra = np.zeros_like(q)
         # Triatomics are disjoint: direct scatter has no duplicate-index loss.
         extra[:, np.asarray(model.geometry.molecules)] = local_force
-        base = validate_result(self.base_potential.evaluate(q), q.shape)
+        base = evaluate_checked(self.base_potential, q)
         virial = (None if base.virial is None else
                   base.virial + np.einsum("bni,bnj->bij", q, extra))
         return validate_result(PESResult(base.energy + energy, base.forces + extra,
@@ -416,7 +415,7 @@ def update_fqcmd_model(model, target_counts, sampled_counts, *, damping=1.,
     return updated, {"iteration": len(history), "sampled_model_sha256": model.fingerprint,
                      "updated_model_sha256": updated.fingerprint,
                      "comparison": "pre-update classical vs target marginals", "groups": diagnostics,
-                     "converged": False, "physical_converged": False}
+                     "converged": False}
 
 
 def _hcmd_partitions(partitions, geometry, groups):
@@ -659,8 +658,7 @@ class HCMDPotential(Potential):
                          "hybrid_centroid_pmf_beta_au": model.beta,
                          "hcmd_model_sha256": model.fingerprint,
                          "hcmd_partitions": model.partitions,
-                         "approximation": "molecular-partitioned-separable-intramolecular-IBI",
-                         "physical_converged": False}
+                         "approximation": "molecular-partitioned-separable-intramolecular-IBI"}
 
     @property
     def model(self):

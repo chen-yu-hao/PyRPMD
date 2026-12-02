@@ -279,7 +279,6 @@ def prepare_spectroscopy(config, system, *, potential=None):
         "replicas": options["replicas"],
         "saved_frames_per_replica": options["production_steps"] // options["sample_interval"] + 1,
         "sample_timestep_au": options["dt"] * options["sample_interval"],
-        "physical_converged": False,
     }
     if options["method"] == "pa-cmd":
         result["target_angular_frequency_au"] = options["target_frequency"]
@@ -299,10 +298,10 @@ def prepare_spectroscopy(config, system, *, potential=None):
         # Constructor checks also enforce the fitted-PMF temperature for f-CMD.
         _, production = _engines(config, system, potential, options, np.random.default_rng(0))
         if options["method"] in _CORRECTION_MODELS:
-            from ..potentials.base import validate_result
+            from ..potentials.base import evaluate_checked
 
             q = system.geometry[None]
-            validate_result(production.potential.evaluate(q), q.shape)
+            evaluate_checked(production.potential, q)
             prefix = _CORRECTION_MODELS[options["method"]][0]
             result[f"{prefix}_model_sha256"] = options[f"{prefix}_model_sha256"]
             if options["method"] == "h-cmd":
@@ -534,8 +533,7 @@ def _analyze(config, system, output, options, streams, *, trace_metadata=None):
         files[name] = str(target)
         metadata[name] = scalars
     summary = {
-        "task": "spectroscopy", "status": "complete", "method": options["method"],
-        "physical_converged": False, "converged": False,
+        "task": "spectroscopy", "status": "complete", "method": options["method"], "converged": False,
         "replicas": len(streams), "saved_frames_per_replica": len(next(iter(streams[0].values()))),
         "sample_interval_au": dt, "beta_au": config["beta"], "beads": config["beads"],
         "equilibration_steps": options["equilibration_steps"],

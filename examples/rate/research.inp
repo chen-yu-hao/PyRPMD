@@ -31,28 +31,36 @@ integrator = "cayley-bcb"
 timestep = "0.1 fs"
 
 [rate]
-dividing_surface = 1.0
+# Select xi* from the supported PMF maximum rather than fixing xi=1.0.
+pmf_points = 401
+
+# Select reconstruction at the rate boundary, independently of window sampling.
+[rate.pmf]
+method = "umbrella"
+estimator = "ui"
 
 [umbrella]
 coordinate = "xi"
-# Bare force_constant means k/T in atomic stiffness units per kelvin ("1/T").
-# Here k = 0.00016 * 1000 = 0.16 hartree, preserving the teaching pilot strength.
-force_constant = 0.00016
+# Bare force_constant = k/T; 0.1 matches the RPMDrate H+H2 example.
+# Here k = 0.1 * 1000 = 100 hartree (RPMDrate H+H2 convention).
+# Thermal sigma_xi ~= 0.00563 in both regions; spacing is 0.005.
+# Dense windows and stronger springs require fresh stability/overlap checks.
+force_constant = 0.1
 
 [[umbrella.regions]]
 id = "entrance"
 start = 0.0
 stop = 0.8
-spacing = 0.05
+spacing = 0.005
 include_endpoints = "left"
 
 [[umbrella.regions]]
 id = "barrier"
 start = 0.8
 stop = 1.05
-spacing = 0.01
+spacing = 0.005
 include_endpoints = "both"
-force_constant = 0.00032
+force_constant = 0.1
 
 [umbrella.sampling]
 equilibration = "5 fs"
@@ -66,9 +74,9 @@ scheme = "global_refresh"
 schedule = "fixed"
 refresh_every = "2 fs"
 
-[umbrella.analysis]
-estimator = "ui"
-integration_points = 401
+[rate.pmf.analysis]
+# Estimator is selected by [rate.pmf]; no generic analysis.method required.
+# The UI grid is controlled by rate.pmf_points in [rate].
 bins = 50
 bootstrap_replicates = 10
 

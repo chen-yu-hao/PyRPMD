@@ -15,6 +15,292 @@ from . import __version__
 from .input import JobSpec, InputError, fes_method, normalize_fes_task
 from .io import write_json, referenced_files, fingerprint, jsonable, _windows_drive_files
 from .system import System
+from .stability import classify_stability
+
+
+def _planned_propagation_steps(config):
+    """Conservatively estimate the declared propagation work budget."""
+    sampling = config.get("sampling", {})
+    total = 0
+    if isinstance(sampling, Mapping):
+        total += int(sampling.get("equilibration_steps", 0) or 0)
+        total += int(sampling.get("production_steps", 0) or 0)
+        total *= max(1, int(sampling.get("replicas", 1) or 1))
+    collision = config.get("collision", {})
+    if isinstance(collision, Mapping):
+        total += int(collision.get("max_steps", 0) or 0) * max(
+            1, int(collision.get("trajectories", 1) or 1))
+    recrossing = config.get("recrossing", {})
+    if isinstance(recrossing, Mapping):
+        parents = int(recrossing.get("parent_replicas", 1) or 1) * int(
+            recrossing.get("parent_samples", 1) or 1)
+        total += parents * int(recrossing.get("child_pairs", 1) or 1) * int(
+            recrossing.get("child_steps", 0) or 0)
+        total += int(recrossing.get("parent_replicas", 1) or 1) * int(
+            recrossing.get("parent_samples", 1) or 1) * int(
+            recrossing.get("parent_interval_steps", 0) or 0)
+    return max(0, total)
+
+
+def propagation_backend_plan(config, system, *, potential=None):
+    """Describe the backend selected for each planned workflow stage.
+
+    This constructs provider/CV descriptors but never evaluates a PES or
+    advances a state, making it safe for ``pyrpmd validate``. An optional live
+    potential is borrowed from preparation and remains owned by its caller.
+    """
+    if (config.get("task") in ("pimd", "diffusion", "rate")
+            and config.get("sampling", {}).get("engine") == "torch"):
+        return [{
+            "stage": ("production" if config["task"] == "diffusion" else
+                       "rate_gpu" if config["task"] == "rate" else "propagation"),
+            "backend": "unknown",
+            "reason": (
+                "Torch/JAX device-resident rate workflow; device and execution backend are confirmed at runtime"
+                if config["task"] == "rate" else
+                "Torch tensor workflow; device and execution backend are confirmed at runtime"
+            ),
+            "planned_steps": _planned_propagation_steps(config),
+        }]
+
+    from .propagation import native_support_reason
+
+    if config.get("task") == "rate":
+        from .workflows.prepare import prepare_rate
+        from .workflows.rate_pmf import configure_rate_umbrella
+        try:
+            preparation = prepare_rate(config, system, numerical=False)
+            config = configure_rate_umbrella(config, system, preparation["reaction"])
+        except (KeyError, ValueError):
+            # Inferred reactions need numerical preparation before their CVs
+            # exist; the stage below reports that unavailable plan explicitly.
+            pass
+
+    options = config.get("dynamics", {})
+    if not isinstance(options, Mapping):
+        options = {}
+    provider = potential
+    provider_owned = potential is None and isinstance(config.get("potential"), Mapping)
+    dynamics = None
+    base_reason = None
+    base_backend = "native"
+    try:
+        from .potentials import make_potential
+        from .dynamics import Dynamics
+        potential_spec = config["potential"]
+        kind = (potential_spec.get("provider", potential_spec.get("type", "builtin"))
+                if isinstance(potential_spec, Mapping) else None)
+        cheap_kinds = {"builtin", "free", "harmonic", "morse_pair", "double_well", "periodic_cosine"}
+        if options.get("loop_backend") == "python" or not config.get("native", options.get("native", True)):
+            base_reason = "explicit Python loop backend or native=False"
+            base_backend = "python"
+        elif config.get("parallel", {}).get("bead_workers", 1) > 1:
+            base_reason = "distributed bead PES callbacks require Python scheduling"
+            base_backend = "python"
+        elif kind is not None and kind not in cheap_kinds:
+            base_reason = f"PES provider '{kind}' binding is checked at runtime"
+            base_backend = "unknown"
+            provider = None
+            dynamics = None
+        else:
+            provider = potential if potential is not None else make_potential(potential_spec, system)
+            dynamics = Dynamics(
+                provider, system.masses, config["beta"], config["beads"], config["dt_au"],
+                native=config.get("native", options.get("native", True)),
+                threads=config.get("parallel", {}).get("threads_per_rank", 1),
+                fixed_atoms=getattr(system, "fixed_atoms", ()),
+                fixed_positions=system.geometry if getattr(system, "fixed_atoms", ()) else None,
+                **{key: options[key] for key in ("loop_backend", "block_steps", "integrator")
+                   if key in options},
+            )
+            base_reason = native_support_reason(dynamics)
+            base_backend = "python" if base_reason else "native"
+    except Exception as exc:
+        base_reason = f"validation could not construct native plan: {exc}"
+        base_backend = "unknown"
+
+    planned = _planned_propagation_steps(config)
+    stages = []
+
+    def add(stage, reason=None, *, steps=planned, backend=None):
+        selected = base_reason if reason is None else reason
+        selected_backend = base_backend if reason is None else "python"
+        stages.append({"stage": stage, "backend": backend or selected_backend,
+                       "reason": selected, "planned_steps": steps})
+
+    task = config.get("task")
+    if task in ("fes", "rate", "surface_rate", "site_rate"):
+        try:
+            from .input import rate_pmf_options, rate_pmf_stage
+            from .workflows.fes import resolve_window_plan
+            from .workflows.umbrella_plan import window_sampling
+            from .bias import UmbrellaBias
+            stage_config = (rate_pmf_stage(config, system) if task == "rate" else None) or config
+            external = task == "rate" and rate_pmf_options(config)["source"] is not None
+            if stage_config is not config:
+                # Independent PMF stages own their integrator, clock, native
+                # switch and thermostat; use the same resolved stage as run_rate.
+                stages.extend(propagation_backend_plan(stage_config, system, potential=provider))
+            elif not external:
+                cv, _, windows = resolve_window_plan(stage_config, system)
+                steps = sum(
+                    (int(sampling.get("equilibration_steps", 0))
+                     + int(sampling.get("production_steps", 0)))
+                    * int(sampling.get("replicas", 1))
+                    for sampling in (window_sampling(stage_config, w) for w in windows)
+                )
+                reason = None
+                backend = None
+                from .workflows.sampling import fes_sampler
+                sampler = fes_sampler(stage_config)
+                if (sampler.thermostat == "pile-l" and sampler.thermostat_spec is None
+                        and options.get("loop_backend", "auto") != "native"):
+                    reason = "PILE-L umbrella force steps use Python scheduling"
+                elif sampler.thermostat != "andersen":
+                    reason = "sampling operator backend is checked at runtime"
+                    backend = "unknown"
+                elif dynamics is not None:
+                    reason = native_support_reason(
+                        dynamics, bias=UmbrellaBias(cv, windows[0].center, windows[0].stiffness),
+                        observe=cv)
+                add("umbrella", reason, steps=steps, backend=backend)
+        except Exception as exc:
+            add("umbrella", f"CV/bias plan unavailable: {exc}", backend="unknown")
+    elif task == "diffusion" and config.get("electronic_friction") is not None:
+        provider_kind = config.get("electronic_friction", {}).get("provider", "constant")
+        if provider_kind != "constant":
+            add("production", "electronic friction provider callbacks require the Python loop")
+        elif dynamics is None or base_backend != "native":
+            add("production")
+        else:
+            # Constant scalar or diagonal centroid friction has a fused native
+            # block; ask the same eligibility check that execution uses.
+            friction = None
+            try:
+                from .electronic_friction import ElectronicFrictionDynamics, make_electronic_friction
+                from .friction_block import native_friction_plan
+                from .propagation import NativeUnavailableError
+                friction = make_electronic_friction(config, system)
+                driver = ElectronicFrictionDynamics(
+                    provider, system.masses, config["beta"], config["beads"], config["dt_au"], friction,
+                    native=config.get("native", options.get("native", True)),
+                    threads=config.get("parallel", {}).get("threads_per_rank", 1),
+                    fixed_atoms=getattr(system, "fixed_atoms", ()),
+                    fixed_positions=system.geometry if getattr(system, "fixed_atoms", ()) else None,
+                    **{key: options[key] for key in ("loop_backend", "block_steps", "integrator")
+                       if key in options},
+                )
+                try:
+                    native_friction_plan(driver)
+                    add("production")
+                except NativeUnavailableError as exc:
+                    add("production", str(exc))
+            except Exception as exc:
+                add("production", f"electronic-friction plan could not be inspected: {exc}",
+                    backend="unknown")
+            finally:
+                if callable(getattr(friction, "close", None)):
+                    friction.close()
+    elif task != "diffusion":
+        add("propagation")
+
+    if task in ("rate", "surface_rate", "site_rate"):
+        from .workflows.rate_options import _recrossing_options, _recrossing_spec
+        recrossing = _recrossing_options(config)
+        parent_steps = recrossing["parent_replicas"] * (
+            recrossing["equilibration_steps"]
+            + recrossing["parent_samples"] * recrossing["parent_interval_steps"])
+        child_steps = (2 * recrossing["parent_replicas"] * recrossing["parent_samples"]
+                       * recrossing["child_pairs"] * recrossing["child_steps"])
+        if task == "site_rate":
+            add("site parent", "centroid RATTLE parent sampling uses the Python loop", steps=parent_steps)
+            add("site child", "checkpointed child classification uses the Python loop", steps=child_steps)
+        else:
+            parent_reason = child_reason = None
+            parent_backend = child_backend = base_backend
+            if dynamics is not None:
+                try:
+                    from .block_propagation import _native_plan, NotNative
+                    from .propagation import NativeUnavailableError
+                    from .workflows.rate_constraints import rate_coordinate
+                    dividing_surface = 1.0
+                    if task == "surface_rate":
+                        from .workflows.surface import surface_definition
+                        dividing_surface = surface_definition(config, system)["dividing_surface_bohr"]
+                    surface = rate_coordinate(config, system).dividing_surface(dividing_surface)
+                    child_reason = native_support_reason(dynamics, observe=surface)
+                    child_backend = "python" if child_reason else "native"
+                    if dynamics.loop_backend == "python":
+                        parent_reason = "explicit Python loop backend"
+                    else:
+                        try:
+                            _native_plan(dynamics, None, None, surface, (), 1e-10, False, 0.0)
+                        except (NotNative, NativeUnavailableError) as exc:
+                            parent_reason = str(exc)
+                    parent_backend = "python" if parent_reason else "native"
+                except Exception as exc:
+                    parent_reason = child_reason = f"rate surface plan unavailable: {exc}"
+                    parent_backend = child_backend = "unknown"
+            raw = _recrossing_spec(config)
+            if raw.get("dynamics", "rpmd") == "trpmd" or raw.get("child_batch_pairs", 1) > 1:
+                child_reason = "TRPMD or batched child propagation uses Python scheduling"
+                child_backend = "python"
+            add("recrossing parent", parent_reason, steps=parent_steps, backend=parent_backend)
+            add("recrossing child", child_reason, steps=child_steps, backend=child_backend)
+    elif task == "diffusion" and config.get("electronic_friction") is None:
+        add("production")
+
+    if provider_owned and provider is not None:
+        close = getattr(provider, "close", None)
+        if callable(close):
+            close()
+    return stages
+
+
+def _append_backend_warnings(config, plan):
+    """Warn once when a large declared stage resolves to Python."""
+    warnings = config.setdefault("_warnings", [])
+    for item in plan:
+        if item.get("backend") == "python" and item.get("planned_steps", 0) > 1_000_000:
+            message = (f"{item['stage']}: Python propagation loop selected for "
+                       f"{item['planned_steps']:,} planned steps ({item.get('reason')}); "
+                       "this may be substantially slower than the native loop.")
+            if message not in warnings:
+                warnings.append(message)
+
+
+def _summary_propagation(result):
+    """Expose propagation totals while preserving each workflow's public shape."""
+    if not isinstance(result, Mapping):
+        return result
+    existing = result.get("propagation")
+    if (isinstance(existing, Mapping)
+            and {"native_steps", "python_steps", "fallback_reasons"}.issubset(existing)):
+        return result
+    records = []
+
+    def visit(value):
+        if isinstance(value, Mapping):
+            if {"native_steps", "python_steps"}.issubset(value):
+                records.append(value)
+                return  # This node already aggregates any nested stage details.
+            for key, child in value.items():
+                if key != "propagation_totals":
+                    visit(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child)
+
+    visit(result)
+    from .propagation import combine_propagation_stats
+    combined = combine_propagation_stats(records)
+    if isinstance(existing, Mapping):
+        # Preserve stage-specific detail while making the aggregate counters
+        # available at the stable top level expected by result consumers.
+        return {**result, "propagation": {**existing, **combined}}
+    if isinstance(existing, (list, tuple)):
+        return {**result, "propagation_totals": combined}
+    return {**result, "propagation": combined}
 
 
 def _read_identity(config, directory):
@@ -35,7 +321,9 @@ def _spec(value):
     return JobSpec.from_mapping(value)
 
 
-def _validate_resume_identity(config, system, path, old, hashes, digest):
+def _validate_resume_identity(
+    config, system, path, old, hashes, digest, *, allow_mutable_input=False
+):
     """Authenticate a resume without changing saved inputs or manifest bytes."""
     from .propagation import scientific_config
 
@@ -65,7 +353,19 @@ def _validate_resume_identity(config, system, path, old, hashes, digest):
             migrated_fes = fingerprint(scientific_config(normalized), stored_system) == digest
         if not migrated_fes:
             raise InputError("Cannot resume with changed scientific settings or system")
+    mutable_inputs = set()
+    if allow_mutable_input or (
+        config.get("task") == "rate" and "subspace_correction" in config.get("rate", {})
+    ):
+        stored_config = json.loads((path / "input" / "resolved.json").read_text())
+        # Physics equality was established above. Allow editing only the .inp
+        # wrapper to tune postprocessing, never a PES/model dependency.
+        source = stored_config.get("_input_path")
+        if source and Path(source).suffix.lower() in (".inp", ".toml"):
+            mutable_inputs = {source, str(Path(source).resolve())}
     for file, sha in old.get("files", {}).items():
+        if file in mutable_inputs:
+            continue
         if hashes.get(file) != sha:
             raise InputError(f"Input/model file changed or is missing: {file}")
 
@@ -114,7 +414,7 @@ def _check_extension_provenance(directory):
     )
 
 
-def _initialize_output(config, system, output, resume=False):
+def _initialize_output(config, system, output, resume=False, initialized_from=None):
     from .propagation import scientific_config
 
     path = Path(output)
@@ -186,6 +486,13 @@ def _initialize_output(config, system, output, resume=False):
             "time": "atomic",
         },
     }
+    if config.get("warm_start"):
+        # Provenance only: the imported configuration itself is part of the
+        # resolved input and therefore of this run's own physics fingerprint.
+        manifest["initialized_from"] = {
+            **config["warm_start"]["initialized_from"],
+            **({"run": str(initialized_from)} if initialized_from is not None else {}),
+        }
     if config["task"] == "pcet":
         manifest["model_schema"] = "pyrpmd.pcet-model"
         manifest["checkpoint_schema"] = "pyrpmd.pcet-case"
@@ -199,34 +506,69 @@ def _initialize_output(config, system, output, resume=False):
     identity_file = "model.json" if config["task"] == "pcet" else "system.json"
     write_json(path / "input" / identity_file, system.to_dict())
     if config.get("_input_path"):
-        source = Path(config["_input_path"])
+        source = Path(config["_input_path"]).resolve()
         shutil.copy2(source, path / "input" / ("original" + source.suffix))
 
 
-def run(job, *, output=None, resume=False):
-    """Execute a JobSpec, mapping, .inp or .py file and return the root summary."""
+def run(job, *, output=None, resume=False, init_from=None, init_index=None, init_bias=False, stage="all"):
+    """Execute a JobSpec, mapping, .inp or .py file and return the root summary.
+
+    ``init_from`` warm-starts a *new* run from a configuration saved by an
+    earlier run (a run directory or one of its checkpoint files). The new run
+    keeps its own scientific settings and fingerprint; see
+    :mod:`pyrpmd.warm_start`. ``init_index`` selects one configuration from a
+    checkpoint holding several, and ``init_bias=True`` additionally imports
+    the parent's metadynamics hills as an initial bias.
+    ``stage="subspace"`` validates an existing rate run and executes only its
+    configured subspace postprocessing, without preparation or new dynamics.
+    """
     spec = _spec(job)
     if output is not None:
         spec = spec.with_overrides(output=output)
     config, system = spec.resolve()
-    return run_resolved(config, system, output=output, resume=resume)
+    return run_resolved(config, system, output=output, resume=resume, init_from=init_from,
+                        init_index=init_index, init_bias=init_bias, stage=stage)
 
 
-def run_resolved(config, system, *, output=None, resume=False):
+def run_resolved(config, system, *, output=None, resume=False, init_from=None, init_index=None,
+                 init_bias=False, stage="all"):
     config = normalize_fes_task(copy.deepcopy(config))
+    if stage not in ("all", "subspace"):
+        raise InputError("stage must be all or subspace")
+    if stage == "subspace":
+        if config.get("task") != "rate":
+            raise InputError("--stage subspace requires task='rate'")
+        if resume or init_from is not None or init_index is not None or init_bias:
+            raise InputError("--stage subspace cannot be combined with resume or warm-start options")
+        from .parallel import root_call
+        from .workflows.rate_subspace import run_subspace_stage
+
+        return root_call(run_subspace_stage, config, system, output or config["output"]["directory"])
+    if config.get("task") == "rate":
+        from .input_subspace import normalize_rate_subspace
+
+        normalize_rate_subspace(config)
+    parent_run = None
+    if init_from is None and (init_index is not None or init_bias):
+        raise InputError("init_index and init_bias require init_from")
+    if init_from is not None:
+        if resume:
+            raise InputError("A warm start creates a new run; it cannot be combined with resume. "
+                             "Resume the warm-started run without init_from.")
+        from . import warm_start
+
+        config, parent_run = warm_start.prepare(config, system, init_from, index=init_index,
+                                                import_bias_history=init_bias)
     from .workflows import validate_bond_constraint_workflow
     from .workflows.sampling import validate_andersen_schedule
 
     validate_bond_constraint_workflow(system, config.get("task"))
     validate_andersen_schedule(config, config.get("task"))
-    if config.get("sampling", {}).get("engine") == "torch":
-        # Direct resolved calls must reject unsupported tensor combinations
-        # before creating or migrating an output directory.
-        from .workflows.torch_materials import resolve_torch_materials
-        resolve_torch_materials(config, system)
-    if getattr(system, "bond_constraints", ()):
-        # Direct resolved callers must fail before output creation, provider
-        # construction or dispatch when the materials engine is incompatible.
+    if ((config.get("task") in ("pimd", "diffusion") and "path_integral" not in config)
+            or config.get("sampling", {}).get("engine") == "torch"
+            or getattr(system, "bond_constraints", ())):
+        # All materials backends share preflight, including direct resolved
+        # calls, before creating or migrating an output directory.
         from .workflows.materials import resolve_materials
         resolve_materials(config, system)
     if (config.get("task") == "plumed" and resume
@@ -248,76 +590,117 @@ def run_resolved(config, system, *, output=None, resume=False):
     config["resume"] = bool(resume)
     from .parallel import root_call, is_root
 
+    maturity = classify_stability(config)
+    if is_root() and maturity["level"] == "research":
+        import warnings
+
+        warnings.warn(f"Research-level workflow: {maturity['scope']}", UserWarning, stacklevel=2)
     # Reject before initialization can migrate a legacy manifest bound by the ledger.
     if (resume and config["task"] == "rate"
             and (Path(target) / "results" / "extensions.json").is_file()):
         raise InputError("This rate run has an authorized extension budget; use resume_run or pyrpmd resume")
+    if "tempering" in config:
+        from .workflows.tempering import validate_tempering
+
+        root_call(validate_tempering, config, system)
     if config["task"] == "fes":
         from .workflows.fes_dispatch import validate_fes
 
         root_call(validate_fes, config, system)
-    root_call(_initialize_output, config, system, target, resume)
-    if config["task"] == "spectroscopy":
-        from .workflows.spectroscopy import run_spectroscopy
+    if config["task"] == "path_sampling":
+        from .workflows.path_sampling import resolve_path_sampling
 
-        result = run_spectroscopy(config, system, Path(target))
-    elif config["task"] == "plumed":
-        from .workflows.plumed import run_plumed
+        root_call(resolve_path_sampling, config, system)
+    if (parent_run is not None and Path(parent_run).resolve() == Path(target).resolve()):
+        raise InputError("A warm start needs a new output directory, not the parent run directory")
+    backend_plan = [] if config.get("task") == "pcet" else propagation_backend_plan(config, system)
+    _append_backend_warnings(config, backend_plan)
 
-        result = run_plumed(config, system, Path(target))
-    elif config["task"] == "pcet":
-        from .workflows.pcet import run_pcet
+    root_call(_initialize_output, config, system, target, resume, parent_run)
+    from .progress import RunProgress
 
-        result = run_pcet(config, system, Path(target))
-    elif config["task"] == "nonadiabatic":
-        from .workflows.nonadiabatic import run_nonadiabatic
+    with RunProgress(target, config, backend_plan) as progress:
+        if config["task"] == "path_sampling":
+            from .workflows.path_sampling import run_path_sampling
 
-        result = run_nonadiabatic(config, system, Path(target))
-    elif config["task"] == "drpmd":
-        from .workflows.drpmd import run_drpmd
+            result = run_path_sampling(config, system, Path(target))
+        elif "tempering" in config:
+            from .workflows.tempering import run_tempering
 
-        result = run_drpmd(config, system, Path(target))
-    elif config["task"] == "fes":
-        from .workflows.fes_dispatch import run_fes
+            result = run_tempering(config, system, Path(target))
+        elif config["task"] == "spectroscopy":
+            from .workflows.spectroscopy import run_spectroscopy
 
-        result = run_fes(config, system, Path(target))
-    elif config["task"] == "rate":
-        from .workflows.rate import run_rate
+            result = run_spectroscopy(config, system, Path(target))
+        elif config["task"] == "plumed":
+            from .workflows.plumed import run_plumed
 
-        result = run_rate(config, system, Path(target))
-    elif config["task"] == "surface_rate":
-        from .workflows.surface import run_surface_rate
+            result = run_plumed(config, system, Path(target))
+        elif config["task"] == "pcet":
+            from .workflows.pcet import run_pcet
 
-        result = run_surface_rate(config, system, Path(target))
-    elif config["task"] == "network":
-        from .workflows.network import run_network
+            result = run_pcet(config, system, Path(target))
+        elif config["task"] == "nonadiabatic":
+            from .workflows.nonadiabatic import run_nonadiabatic
 
-        result = run_network(config, system, Path(target))
-    elif config["task"] == "pimd" and "path_integral" in config:
-        from .workflows.path_integral import run_path_integral
+            result = run_nonadiabatic(config, system, Path(target))
+        elif config["task"] == "drpmd":
+            from .workflows.drpmd import run_drpmd
 
-        result = run_path_integral(config, system, Path(target))
-    elif config["task"] in ("pimd", "diffusion"):
-        from .workflows.materials import run_materials
+            result = run_drpmd(config, system, Path(target))
+        elif config["task"] == "fes":
+            from .workflows.fes_dispatch import run_fes
 
-        result = run_materials(config, system, Path(target))
-    elif config["task"] == "site_rate":
-        from .workflows.site_rate import run_site_rate
+            result = run_fes(config, system, Path(target))
+        elif config["task"] == "rate":
+            from .workflows.rate import run_rate
 
-        result = run_site_rate(config, system, Path(target))
-    else:
-        raise InputError("Unknown workflow")
-    if is_root() and result is not None:
-        result = {
-            **result,
-            "software": "PyRPMD",
-            "version": __version__,
-            "output": target,
-            "preset": config.get("preset", "pilot"),
-            "input_warnings": config.get("_warnings", []),
-        }
-        write_json(Path(target) / "results" / "summary.json", result)
-    return result
+            result = run_rate(config, system, Path(target))
+        elif config["task"] == "surface_rate":
+            from .workflows.surface import run_surface_rate
+
+            result = run_surface_rate(config, system, Path(target))
+        elif config["task"] == "network":
+            from .workflows.network import run_network
+
+            result = run_network(config, system, Path(target))
+        elif config["task"] == "pimd" and "path_integral" in config:
+            from .workflows.path_integral import run_path_integral
+
+            result = run_path_integral(config, system, Path(target))
+        elif config["task"] in ("pimd", "diffusion"):
+            from .workflows.materials import run_materials
+
+            result = run_materials(config, system, Path(target))
+        elif config["task"] == "site_rate":
+            from .workflows.site_rate import run_site_rate
+
+            result = run_site_rate(config, system, Path(target))
+        else:
+            raise InputError("Unknown workflow")
+        if is_root() and result is not None:
+            result = _summary_propagation(result)
+            result = {
+                **result,
+                "software": "PyRPMD",
+                "version": __version__,
+                "output": target,
+                "preset": config.get("preset", "pilot"),
+                "input_warnings": config.get("_warnings", []),
+                "stability": classify_stability(config),
+                "propagation_plan": backend_plan,
+            }
+            if config.get("warm_start"):
+                from .warm_start import report
+
+                result["warm_start"] = report(config)
+            # dRPMD returns records for API compatibility, but persists the full
+            # table separately so the run's summary stays bounded in size.
+            stored = ({key: value for key, value in result.items() if key != "records"}
+                      if config["task"] == "drpmd" else result)
+            write_json(Path(target) / "results" / "summary.json", stored)
+        progress.result = result
+        return result
 
 
 def _resume_parallel(current, overrides):
@@ -471,13 +854,143 @@ def extend_run(directory, *, max_time=None, production_steps=None):
     return extend_drpmd(directory, max_time=max_time)
 
 
+def _attach_subspace_analysis(path: Path, result: dict) -> dict:
+    """Attach post-hoc subspace correction status and corrected rate without mutating saved summaries."""
+    def _load_dict(candidate: Path):
+        if not candidate.is_file():
+            return None, -1
+        try:
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+            mtime = candidate.stat().st_mtime_ns
+        except (OSError, ValueError):
+            return None, -1
+        return (data, mtime) if isinstance(data, dict) else (None, -1)
+
+    status_path = path / "subspace" / "status.json"
+    pipeline_path = path / "subspace" / "subspace_pipeline.json"
+    status_data, status_mtime = _load_dict(status_path)
+    if status_data is not None and status_data.get("schema") != "pyrpmd.rate_subspace":
+        status_data, status_mtime = None, -1
+    pipeline_data, pipeline_mtime = _load_dict(pipeline_path)
+    if pipeline_data is not None and pipeline_data.get("schema") != "pyrpmd.subspace_pipeline":
+        pipeline_data, pipeline_mtime = None, -1
+
+    subspace_summary = None
+    subspace_mtime = -1
+    if status_data is not None and (pipeline_data is None or status_mtime >= pipeline_mtime):
+        subspace_summary = status_data
+        subspace_mtime = status_mtime
+    elif pipeline_data is not None:
+        subspace_mtime = pipeline_mtime
+        corrections = pipeline_data.get("corrections")
+        factors = ({str(d): c.get("factor") for d, c in corrections.items() if isinstance(c, dict)}
+                   if isinstance(corrections, dict) else {})
+        subspace_summary = {
+            "schema": "pyrpmd.subspace_pipeline",
+            "schema_version": pipeline_data.get("schema_version", 1),
+            "status": pipeline_data.get("status"),
+            "mode": pipeline_data.get("mode"),
+            "directory": str(pipeline_path.parent),
+            "validity": pipeline_data.get("validity"),
+            "dimensions_computed": pipeline_data.get("dimensions_computed", []),
+            "selected_dimension": pipeline_data.get("applied_dimension"),
+            "correction_factors": factors,
+            "solver_plans": pipeline_data.get("solver_plans", {}),
+            "solve_failures": pipeline_data.get("solve_failures", {}),
+            "warnings": pipeline_data.get("warnings", []),
+            "report": str(pipeline_path),
+        }
+        pipe_corr = pipeline_data.get("corrected_rate")
+        if isinstance(pipe_corr, dict):
+            unit = "s_inv" if pipe_corr.get("task") == "surface_rate" else "cm3_s"
+            subspace_summary.update({
+                "corrected_rate_file": str(pipeline_path.parent / "rate_quantum_corrected.json"),
+                f"corrected_rate_{unit}": pipe_corr.get(f"corrected_rate_{unit}"),
+                f"corrected_rate_estimate_{unit}": pipe_corr.get(f"corrected_rate_estimate_{unit}"),
+                f"corrected_rate_standard_error_{unit}": pipe_corr.get(f"corrected_rate_standard_error_{unit}"),
+            })
+
+    corrected_records = []
+    for candidate in (path / "subspace" / "rate_quantum_corrected.json", path / "rate_quantum_corrected.json"):
+        corr_data, corr_mtime = _load_dict(candidate)
+        if corr_data is not None and corr_data.get("schema") == "pyrpmd.rate_quantum_corrected":
+            corrected_records.append((candidate, corr_data, corr_mtime))
+
+    chosen_corrected = None
+    if corrected_records:
+        preferred = subspace_summary.get("corrected_rate_file") if isinstance(subspace_summary, dict) else None
+        if isinstance(subspace_summary, dict) and (
+            subspace_summary.get("status") != "complete" or subspace_summary.get("mode") == "factor_only"
+        ):
+            newer = [item for item in corrected_records if item[2] > subspace_mtime]
+            if newer:
+                chosen_corrected = max(newer, key=lambda item: item[2])
+        else:
+            if preferred:
+                for item in corrected_records:
+                    if item[0].resolve() == Path(preferred).resolve():
+                        chosen_corrected = item
+                        break
+            if chosen_corrected is None:
+                chosen_corrected = max(corrected_records, key=lambda item: item[2])
+
+    if subspace_summary is None and chosen_corrected is None:
+        return result
+
+    out = dict(result)
+    if chosen_corrected is not None:
+        corr_path, corr_data, _ = chosen_corrected
+        unit = "s_inv" if corr_data.get("task") == "surface_rate" else "cm3_s"
+        corr_obj = corr_data.get("correction") if isinstance(corr_data.get("correction"), dict) else {}
+        qc_summary = {
+            "file": str(corr_path),
+            "rate_unit": corr_data.get("rate_unit"),
+            "source_rate_publishable": corr_data.get("source_rate_publishable"),
+            f"rpmd_rate_estimate_{unit}": corr_data.get(f"rpmd_rate_estimate_{unit}"),
+            f"corrected_rate_{unit}": corr_data.get(f"corrected_rate_{unit}"),
+            f"corrected_rate_estimate_{unit}": corr_data.get(f"corrected_rate_estimate_{unit}"),
+            f"corrected_rate_standard_error_{unit}": corr_data.get(f"corrected_rate_standard_error_{unit}"),
+            "dimension": corr_obj.get("dimension"),
+            "correction_factor": corr_obj.get("factor"),
+            "log_standard_error": corr_obj.get("log_standard_error"),
+            "valid": corr_obj.get("valid"),
+            "approximation": corr_data.get("approximation"),
+        }
+        out["quantum_corrected_rate"] = qc_summary
+        if subspace_summary is None:
+            dim = corr_obj.get("dimension")
+            subspace_summary = {
+                "schema": "pyrpmd.rate_quantum_corrected",
+                "status": "complete",
+                "mode": "apply",
+                "selected_dimension": dim,
+                "correction_factors": {str(dim): corr_obj.get("factor")} if dim is not None else {},
+                "corrected_rate_file": str(corr_path),
+                f"corrected_rate_{unit}": corr_data.get(f"corrected_rate_{unit}"),
+                f"corrected_rate_estimate_{unit}": corr_data.get(f"corrected_rate_estimate_{unit}"),
+                f"corrected_rate_standard_error_{unit}": corr_data.get(f"corrected_rate_standard_error_{unit}"),
+            }
+    if subspace_summary is not None:
+        out["subspace_correction"] = subspace_summary
+    return out
+
+
 def analyze_run(directory, *, recompute=False, bins=None, bootstrap=None, diffusion=None):
     """Read results or reanalyze saved FES/transport data without new trajectories."""
     path = Path(directory).resolve()
+    if not path.is_dir():
+        raise InputError(
+            f"No run directory at {path}; pass the --output directory of a finished 'pyrpmd run'"
+        )
     if not recompute and bins is None and bootstrap is None and diffusion is None:
         summary = path / "results" / "summary.json"
         if not summary.is_file():
             summary = path / "summary.json"
+        if not summary.is_file():
+            raise InputError(
+                f"No saved summary in {path}; the run has not finished. Continue it with "
+                f"'pyrpmd resume {path}', or pass the directory of a completed run"
+            )
         result = json.loads(summary.read_text())
         if "rate_extension" in result:
             from .rate_artifacts import active_rate_directory
@@ -488,8 +1001,32 @@ def analyze_run(directory, *, recompute=False, bins=None, bootstrap=None, diffus
 
             if (path / "fes.npz").is_file():
                 return FESResult.read(path, summary=result).summary()
-        return result
+        return _attach_subspace_analysis(path, result)
+    if not (path / "input" / "resolved.json").is_file():
+        raise InputError(
+            f"No saved input in {path}; reanalysis needs the run directory written by "
+            "'pyrpmd run' (it contains manifest.json and input/resolved.json)"
+        )
     config = json.loads((path / "input" / "resolved.json").read_text())
+    if "tempering" in config:
+        if bins is not None or bootstrap is not None or diffusion is not None:
+            raise InputError("Tempering reanalysis does not accept FES/diffusion overrides")
+        from .workflows.tempering import reanalyze_tempering
+        from .parallel import root_call
+
+        system = _read_identity(config, path)
+        _initialize_output(config, system, path, resume=True)
+        result = reanalyze_tempering(config, system, path)
+        if result is None:
+            return None
+        result = {
+            **result, "software": "PyRPMD", "version": __version__,
+            "output": str(path), "preset": config.get("preset", "pilot"),
+            "input_warnings": config.get("_warnings", []),
+            "stability": classify_stability(config),
+        }
+        root_call(write_json, path / "results" / "summary.json", result)
+        return result
     if config["task"] == "nonadiabatic":
         if bins is not None or bootstrap is not None or diffusion is not None:
             raise InputError("Nonadiabatic time-series analysis does not accept FES/diffusion overrides")
@@ -500,7 +1037,7 @@ def analyze_run(directory, *, recompute=False, bins=None, bootstrap=None, diffus
         result = analyze_nonadiabatic(config, system, path)
         result.update(software="PyRPMD", version=__version__, output=str(path),
                       preset=config.get("preset", "pilot"),
-                      input_warnings=config.get("_warnings", []))
+                      input_warnings=config.get("_warnings", []), stability=classify_stability(config))
         write_json(path / "results" / "summary.json", result)
         return result
     if config["task"] not in ("fes", "metadynamics", "opes", "diffusion", "spectroscopy"):
@@ -545,6 +1082,7 @@ def analyze_run(directory, *, recompute=False, bins=None, bootstrap=None, diffus
             **result, "software": "PyRPMD", "version": __version__,
             "output": str(path), "preset": config.get("preset", "pilot"),
             "input_warnings": config.get("_warnings", []),
+            "stability": classify_stability(config),
         }
         root_call(write_json, path / "results" / "summary.json", result)
         return result
@@ -583,21 +1121,39 @@ def analyze_run(directory, *, recompute=False, bins=None, bootstrap=None, diffus
         "preset": config.get("preset", "pilot"),
         "analysis_settings": analysis,
         "input_warnings": config.get("_warnings", []),
+        "stability": classify_stability(config),
     }
     root_call(write_json, path / "results" / "summary.json", result)
     return result
 
 
 def prepare(job, *, numerical=False):
+    from .resources import resource_report
+
     spec = _spec(job)
     config, system = spec.resolve()
+    resources = resource_report(config)
+    result = _prepare(spec, numerical=numerical and resources["available"], _resolved=(config, system))
+    result.update(resources=resources, ready=bool(result.get("ready", True) and resources["available"]),
+                  stability=classify_stability(config))
+    return result
+
+
+def _prepare(job, *, numerical=False, _resolved=None):
+    spec = _spec(job)
+    config, system = spec.resolve() if _resolved is None else _resolved
+    backend_plan = []
     if config["task"] == "nonadiabatic":
         from .workflows.nonadiabatic import prepare_nonadiabatic
 
+        preparation = prepare_nonadiabatic(config, system, numerical=numerical)
+        backend_plan = propagation_backend_plan(config, system)
+        _append_backend_warnings(config, backend_plan)
         return {
             "task": "nonadiabatic", "resolved": config, "system": system.to_dict(),
             "diagnostics": config.get("_warnings", []), "ready": True,
-            "nonadiabatic_preparation": prepare_nonadiabatic(config, system, numerical=numerical),
+            "propagation_plan": backend_plan,
+            "nonadiabatic_preparation": preparation,
         }
     if config["task"] == "pcet":
         from .workflows.pcet import prepare_pcet
@@ -605,6 +1161,7 @@ def prepare(job, *, numerical=False):
         return {
             "task": "pcet", "resolved": config, "model": system.to_dict(),
             "diagnostics": config.get("_warnings", []),
+            "propagation_plan": backend_plan,
             "ready": True, "pcet_preparation": prepare_pcet(config, system, numerical=numerical),
         }
     result = {
@@ -612,6 +1169,7 @@ def prepare(job, *, numerical=False):
         "resolved": config,
         "system": system.to_dict(),
         "diagnostics": config.get("_warnings", []),
+        "propagation_plan": backend_plan,
         "ready": True,
     }
     if config["task"] == "fes":
@@ -662,6 +1220,23 @@ def prepare(job, *, numerical=False):
                     sampling_config = planned if stage is None else stage
                     validate_fes_request(sampling_config, system)
                     preview = plan_preview(sampling_config, system)
+                    if preview["dimension"] == 1:
+                        # Report the harmonic thermal width alongside actual
+                        # center spacing; nominal spring coefficients alone
+                        # obscure when Gaussian UI windows are too broad.
+                        locations = np.asarray(
+                            [w["center_au"][0] for w in preview["windows"]], float
+                        )
+                        for window in preview["windows"]:
+                            spring = float(window["stiffness_au"][0][0])
+                            gaps = np.abs(locations - window["center_au"][0])
+                            gaps = gaps[gaps > 1e-12]
+                            window["thermal_sigma_xi"] = float(
+                                np.sqrt(1.0 / (config["beta"] * spring))
+                            )
+                            window["nearest_center_spacing_xi"] = (
+                                float(gaps.min()) if len(gaps) else None
+                            )
                     result["umbrella_preparation"] = {
                         "dimension": preview["dimension"],
                         "cv_units": preview["cv_units"],
@@ -713,7 +1288,7 @@ def prepare(job, *, numerical=False):
 
         validate_opes(config, system)
         result["opes_preparation"] = config["opes"]
-    elif config["task"] == "fes" and fes_method(config) in ("abf", "eabf", "steered"):
+    elif config["task"] == "fes" and fes_method(config) in ("abf", "eabf", "steered", "ves"):
         from .workflows.fes_dispatch import validate_fes
 
         validate_fes(config, system)
@@ -724,6 +1299,8 @@ def prepare(job, *, numerical=False):
 
         result["network_preparation"] = prepare_network(config, system, numerical=numerical)
         result["ready"] = result["network_preparation"].get("ready", False)
+        result["propagation_plan"] = propagation_backend_plan(config, system)
+        _append_backend_warnings(config, result["propagation_plan"])
         return result
     elif config["task"] == "spectroscopy":
         from .workflows.spectroscopy import prepare_spectroscopy
@@ -790,46 +1367,26 @@ def prepare(job, *, numerical=False):
 
         # The provider itself validates array shape, status and finite results.
         provider = make_potential(config["potential"], system)
-        native_engine = None
         try:
             x = system.geometry[None, :, :]
             if (config["task"] == "spectroscopy"
                     or (getattr(provider, "metadata", {}) or {}).get("ring_polymer_coupled")):
                 x = np.repeat(x, config["beads"], axis=0)
-            from .potentials import validate_result
+            from .potentials import evaluate_checked, validate_result
 
-            if config.get("sampling", {}).get("engine") == "torch":
-                from .workflows.torch_materials import check_torch_materials
-                result["pes_check"] = check_torch_materials(config, system, provider)
-            elif config["task"] == "pimd" and config.get("sampling", {}).get("engine", "legacy") == "native":
-                from .potentials.base import PESResult
-                from .workflows.native_pimd import _engine
+            specialized_check = None
+            if config["task"] in ("pimd", "diffusion") and "path_integral" not in config:
+                from .workflows.pimd import select_engine
 
-                # Use the actual native thermostat/barostat and compiled PES
-                # contract. Construction evaluates the initial full ring;
-                # no trajectory, checkpoint, or production step is created.
-                native_engine = _engine(config, system, 0, provider)
-                initial = native_engine.state()
-                checked = validate_result(PESResult(
-                    initial["energy"], initial["force"], virial=initial["virial"],
-                ), (config["beads"], system.natoms, 3))
-                if any(not np.isfinite(initial[key]).all()
-                       for key in ("q", "p", "aux", "cell", "cell_p")):
-                    raise FloatingPointError("nonfinite native PIMD initial state")
-                result["pes_check"] = {
-                    "engine": "native", "backend": "native-cxx17",
-                    "energy_hartree": checked.energy.tolist(),
-                    "status": checked.status.tolist(),
-                    "initial_virial_hartree": checked.virial.tolist(),
-                    "step": initial["step"],
-                    "force_evaluations": initial["force_evaluations"],
-                }
+                specialized_check = select_engine(config).check(config, system, provider)
+            if specialized_check is not None:
+                result["pes_check"] = specialized_check
             elif config["task"] == "pimd" and "path_integral" in config:
                 from .workflows.path_integral import _action
 
                 action = _action(config, system, provider)
                 q = np.repeat(system.geometry[None], config["beads"], axis=0)
-                checked = validate_result(action.evaluate(q), q.shape)
+                checked = evaluate_checked(action, q)
                 result["pes_check"] = {
                     "energy_hartree": checked.energy.tolist(),
                     "status": checked.status.tolist(),
@@ -891,9 +1448,8 @@ def prepare(job, *, numerical=False):
                                         **materials_options["barostat"])
                     q = np.repeat(x, config["beads"], axis=0)
                     result["pes_check"]["initial_configurational_pressure_au"] = piston.pressure(State(q, np.zeros_like(q)))
+            backend_plan = propagation_backend_plan(config, system, potential=provider)
         finally:
-            # Destroy the temporary native engine before releasing its PES.
-            native_engine = None
             close = getattr(provider, "close", None)
             if callable(close):
                 close()
@@ -908,4 +1464,8 @@ def prepare(job, *, numerical=False):
                 close = getattr(friction, "close", None)
                 if callable(close):
                     close()
+    if not numerical:
+        backend_plan = propagation_backend_plan(config, system)
+    result["propagation_plan"] = backend_plan
+    _append_backend_warnings(config, backend_plan)
     return result

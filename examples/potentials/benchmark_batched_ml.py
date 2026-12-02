@@ -171,9 +171,21 @@ def run(*, beads=(8, 32, 64), atoms=(64, 512), trajectories=1,
                                 synchronize()
                                 elapsed[name].append(time.perf_counter() - start)
                         expected, actual = outputs["scalar"], outputs["batch"]
+                        if dtype == "float64":
+                            virial_tolerance = tolerance
+                        else:
+                            # Total cell virial is an extensive sum over N atoms
+                            # (unlike intensive per-atom forces); on symmetric cells
+                            # where off-diagonal W_ab cancel near zero, float32
+                            # tree/scatter_add reduction rounding scales from the
+                            # N=8 baseline tolerance (3e-8 Ha = 3.75e-9 Ha/atom).
+                            virial_tolerance = {
+                                "rtol": tolerance["rtol"],
+                                "atol": tolerance["atol"] * max(1.0, n / 8.0),
+                            }
                         np.testing.assert_allclose(actual.energy, expected.energy, **tolerance)
                         np.testing.assert_allclose(actual.forces, expected.forces, **tolerance)
-                        np.testing.assert_allclose(actual.virial, expected.virial, **tolerance)
+                        np.testing.assert_allclose(actual.virial, expected.virial, **virial_tolerance)
                         if counters != {"scalar": repeats * frames, "batch": repeats}:
                             raise RuntimeError(f"unexpected model forward counts: {counters}")
                         scalar_median = float(np.median(elapsed["scalar"]))
@@ -191,6 +203,8 @@ def run(*, beads=(8, 32, 64), atoms=(64, 512), trajectories=1,
                             "forces_relative_norm_error": _relative_norm(actual.forces, expected.forces),
                             "virial_relative_norm_error": _relative_norm(actual.virial, expected.virial),
                             "maximum_force_error_hartree_per_bohr": float(np.max(np.abs(actual.forces - expected.forces))),
+                            "maximum_virial_error_hartree": float(np.max(np.abs(actual.virial - expected.virial))),
+                            "virial_atol": virial_tolerance["atol"],
                         })
                         print(f"{target}: P={p}, N={n}: {1000 * scalar_median:.3f} -> "
                               f"{1000 * batch_median:.3f} ms ({scalar_median / batch_median:.2f}x)", file=sys.stderr)

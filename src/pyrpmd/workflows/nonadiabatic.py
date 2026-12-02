@@ -29,6 +29,13 @@ from ..system import System
 
 _KIND = "PyRPMD.nonadiabatic_trajectory.v1"
 _HISTORY = ("density", "energy", "norm", "centroid_q", "centroid_p")
+_OPERATOR_KIND = "pyrpmd.nrpmd_auxiliary_state.v2"
+_OPERATOR_VERSION = 2
+
+
+def _operator_path(path):
+    path = Path(path)
+    return path.with_name(path.stem + ".operator.npz")
 
 
 def _driver(config, system, potential, rng):
@@ -100,6 +107,24 @@ def _save(path, config, identity, index, state, rng, history):
         arrays.update(coefficients=state.coefficients,
                       active_surface=np.asarray(state.active_surface))
     atomic_savez(path, kind=_KIND, **arrays)
+    if isinstance(state, NRPMDState):
+        operator_metadata = {
+            "format": _OPERATOR_KIND,
+            "version": _OPERATOR_VERSION,
+            "physics_fingerprint": identity,
+            "trajectory": int(index),
+            "method": "nrpmd",
+            "step": int(state.step),
+            "rng_in_primary_checkpoint": True,
+        }
+        atomic_savez(
+            _operator_path(path),
+            kind=_OPERATOR_KIND,
+            metadata=np.asarray(json.dumps(jsonable(operator_metadata), sort_keys=True,
+                                           allow_nan=False)),
+            mapping_q=state.mapping_q,
+            mapping_p=state.mapping_p,
+        )
 
 
 def _load(path, config, identity, index, dynamics, rng):
@@ -223,6 +248,43 @@ def _load(path, config, identity, index, dynamics, rng):
     except (ValueError, TypeError, KeyError) as error:
         raise CheckpointError("invalid nonadiabatic random generator checkpoint") from error
     rng.bit_generator.state = copy.deepcopy(restored_rng.bit_generator.state)
+    if config["method"] == "nrpmd":
+        operator_path = _operator_path(path)
+        if operator_path.exists():
+            with load_checkpoint(operator_path, expected_kind=_OPERATOR_KIND,
+                                 require_integrity=True) as saved:
+                operator_data = {key: saved[key] for key in saved.files}
+            if set(operator_data) != {"metadata", "mapping_q", "mapping_p"}:
+                raise CheckpointError("NRPMD auxiliary checkpoint payload inventory mismatch")
+            raw_operator_metadata = operator_data["metadata"]
+            if raw_operator_metadata.shape != () or raw_operator_metadata.dtype.kind != "U":
+                raise CheckpointError("invalid NRPMD auxiliary checkpoint metadata")
+            operator_metadata = json.loads(str(raw_operator_metadata.item()))
+            expected_keys = {
+                "format", "version", "physics_fingerprint", "trajectory", "method",
+                "step", "rng_in_primary_checkpoint",
+            }
+            if (set(operator_metadata) != expected_keys
+                    or operator_metadata["format"] != _OPERATOR_KIND
+                    or operator_metadata["version"] != _OPERATOR_VERSION
+                    or operator_metadata["physics_fingerprint"] != identity
+                    or type(operator_metadata["trajectory"]) is not int
+                    or operator_metadata["trajectory"] != index
+                    or operator_metadata["method"] != "nrpmd"
+                    or type(operator_metadata["step"]) is not int
+                    or operator_metadata["rng_in_primary_checkpoint"] is not True):
+                raise CheckpointError("NRPMD auxiliary checkpoint identity mismatch")
+            if operator_metadata["step"] > state.step:
+                raise CheckpointError("NRPMD auxiliary checkpoint is ahead of primary checkpoint")
+            if operator_metadata["step"] < state.step:
+                return state, history
+            for name in ("mapping_q", "mapping_p"):
+                value = operator_data[name]
+                actual = getattr(state, name)
+                if (value.dtype.kind != "f" or value.dtype.itemsize != 8
+                        or value.shape != actual.shape or not np.isfinite(value).all()
+                        or not np.array_equal(value, actual)):
+                    raise CheckpointError(f"NRPMD auxiliary checkpoint mismatch for {name}")
     return state, history
 
 
@@ -273,7 +335,7 @@ def _trajectory(task):
 
 
 def prepare_nonadiabatic(config, system, *, numerical=False):
-    if config["method"] in {"iesh", "multistate-mash"}:
+    if config["method"] in {"iesh", "rp-iesh", "multistate-mash"}:
         from .nonadiabatic_multistate import prepare_multistate_nonadiabatic
         return prepare_multistate_nonadiabatic(config, system, numerical=numerical)
     if config["method"] not in {"nrpmd", "rpsh"}:
@@ -288,8 +350,7 @@ def prepare_nonadiabatic(config, system, *, numerical=False):
         result = {"method": config["method"], "nstates": potential.nstates,
                   "model": config["model"], "initialization": config["initial"]["kind"],
                   "state_shape": list(state.q.shape),
-                  "initial_energy_hartree": checked["energy"],
-                  "physical_converged": False}
+                  "initial_energy_hartree": checked["energy"]}
         if numerical:
             from ..potentials.diabatic import check_diabatic_potential
             result["matrix_gradient_check"] = check_diabatic_potential(potential, state.q, potential.nstates)
@@ -301,7 +362,7 @@ def prepare_nonadiabatic(config, system, *, numerical=False):
 def run_nonadiabatic(config, system, directory):
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "nonadiabatic")
-    if config["method"] in {"iesh", "multistate-mash"}:
+    if config["method"] in {"iesh", "rp-iesh", "multistate-mash"}:
         from .nonadiabatic_multistate import run_multistate_nonadiabatic
         return run_multistate_nonadiabatic(config, system, directory)
     if config["method"] not in {"nrpmd", "rpsh"}:
@@ -322,7 +383,7 @@ def analyze_nonadiabatic(config, system, directory):
     """Verify and reduce all completed trajectory checkpoints, without propagation."""
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "nonadiabatic")
-    if config["method"] in {"iesh", "multistate-mash"}:
+    if config["method"] in {"iesh", "rp-iesh", "multistate-mash"}:
         from .nonadiabatic_multistate import analyze_multistate_nonadiabatic
         return analyze_multistate_nonadiabatic(config, system, directory)
     if config["method"] not in {"nrpmd", "rpsh"}:
@@ -369,8 +430,7 @@ def analyze_nonadiabatic(config, system, directory):
         "max_abs_energy_drift_at_saved_frames_hartree": float(np.max(np.abs(result.energy_drift))),
         "max_electronic_norm_drift_at_saved_frames": float(np.max(np.abs(result.norm_drift))),
         "final_active_surface_fractions": (None if result.method == "nrpmd"
-                                           else result.active_surface_fractions[-1].tolist()),
-        "physical_converged": False, "completed": True,
+                                           else result.active_surface_fractions[-1].tolist()), "completed": True,
         "initialization": config["initial"], "physics_fingerprint": identity,
         "arrays": str(directory/"results"/"nonadiabatic.npz"),
         "time_series": str(directory/"results"/"populations.csv"),
@@ -379,8 +439,7 @@ def analyze_nonadiabatic(config, system, directory):
 
 def _write_results(directory, result, config, identity, centroid_q, centroid_p):
     metadata = {"format": "PyRPMD.nonadiabatic_ensemble.v1", "method": result.method,
-                "physics_fingerprint": identity, "independent_trajectories": result.independent,
-                "physical_converged": False, "population_basis": "fixed_diabatic",
+                "physics_fingerprint": identity, "independent_trajectories": result.independent, "population_basis": "fixed_diabatic",
                 "density_basis": "fixed_diabatic", "statistics_axis": "trajectory",
                 "population_estimator": ("signed_mmst" if result.method == "nrpmd"
                                          else "amplitude_density"),

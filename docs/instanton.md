@@ -32,9 +32,8 @@ separate from the path-only result documented here.
 
 No transverse vibrational, rotational, translational, molecular symmetry, or
 three-dimensional bimolecular standard-state factor is guessed. An optimized
-action by itself is **not a multidimensional rate**. `physical_converged=false`
-is retained in results; numerical stationarity does not establish bead, PES,
-partition-function or semiclassical accuracy. Periodic paths must be supplied
+action by itself is **not a multidimensional rate**. Numerical stationarity
+does not establish bead, PES, partition-function or semiclassical accuracy. Periodic paths must be supplied
 in a continuous, unwrapped Cartesian representation with a PES that implements
 the required boundary conditions; the solver does not infer winding sectors.
 
@@ -122,6 +121,35 @@ Set `retain_hessian=True` when the orbit will be passed to the multidimensional
 rate postprocessor. This caches the final action Hessian without additional PES
 calls and leaves the path diagnostic JSON unchanged; see
 [Hessian reuse](low-temperature.md#multidimensional-thermal-instanton-rate).
+
+### Steepest-descent RPMD defect
+
+Below the crossover temperature the RPMD rate and the instanton rate differ, to
+steepest-descent order, only in the factor of the unstable mode
+(Richardson and Althorpe, J. Chem. Phys. 131, 214106 (2009)):
+
+```python
+from pyrpmd.instanton import steepest_descent_rpmd_defect
+
+defect = steepest_descent_rpmd_defect(orbit)
+defect["log_defect"]             # ln[2 pi / (beta hbar eta_1)]
+defect["unstable_frequency_au"]  # eta_1
+```
+
+`-eta_1^2` is the negative eigenvalue of the mass-weighted Hessian of the
+ring-polymer potential at the orbit; it is read from `orbit.hessian_eigenvalues`,
+so no further PES call is made. `eta_1` equals the barrier frequency at the
+crossover, where the factor is one, and lies below the first Matsubara frequency
+`2 pi / (beta hbar)` under it. The orbit must be converged with exactly one
+negative mode; anything else raises `InstantonError`.
+
+`log_defect` is the leading part of `ln(k_QM / k_RPMD)` and not the whole of it:
+anharmonic fluctuations about the instanton, and the entire difference above the
+crossover, are missing. `steepest_descent_rpmd_defect` is a standalone diagnostic
+of how far an RPMD rate lies from the quantum rate and of what a
+[subspace correction](subspace-instanton-anchor.md) has to carry; opt-in skeleton
+anchoring of subspace corrections is configured separately via
+`rate.subspace_correction.anchor = "skeleton"`.
 
 ### Hessian providers and optimizer choice
 
@@ -216,7 +244,6 @@ than silently skipping a failed calculation.
 | `numerical_converged` | Every requested orbit and prefactor passed their stationarity/mode checks |
 | `bead_convergence` | Successive rate changes, the chosen tolerance and the requirement of two passing refinements |
 | `discretization_converged`, `converged` | Both of the last two rate refinements passed the requested tolerance |
-| `physical_converged` | Always false; semiclassical, PES, Hessian and reactant-model errors require independent validation |
 | `rows` | Every optimized path, Hessian spectrum, cost counters, partition components and rate |
 | `physics_fingerprint`, `scientific_identity` | Versioned identity and all resolved scientific settings |
 
@@ -372,7 +399,8 @@ which reports SCI rates on BKMP2 to two significant figures. All three results
 are within those rounding intervals. The largest relative difference from
 the printed number is 2.10% at 200 K; this does not justify a claim of matching
 more digits than the reference supplies. All three scans pass the requested
-two-successive-refinement 1% criterion and retain `physical_converged=false`.
+two-successive-refinement 1% criterion; semiclassical and model validation
+remain separate.
 
 The same table's exact quantum rates are 3.24e-16, 3.67e-17 and 2.01e-18 cm³/s
 at 300, 250 and 200 K, respectively. The substantial difference near crossover
@@ -579,7 +607,7 @@ The golden-rule report has a separate versioned identity. Both PES identities,
 coupling, all resolved controls, paths, active mask, masses, reactant data and
 three convergence scans enter that identity. Original thermal-rate and splitting
 identity contents are unchanged. Outputs are atomic result files, not new
-optimizer checkpoints; `physical_converged` remains false.
+optimizer checkpoints.
 
 ```bash
 pyrpmd instanton examples/instanton/golden_rule.py --output golden-rule.json
@@ -659,5 +687,4 @@ spectra, and iteration histories can be regenerated with `run_instanton`;
 the [CLI example result](validation/golden-rule-instanton-2026-11-02/workflow.json)
 retains those arrays for its smaller example. The [run record](validation/golden-rule-instanton-2026-11-02/run.json)
 links the raw test and documentation-build logs. Numerical and discretization
-success are reported separately; every study retains
-`physical_converged=false`.
+success are reported separately.

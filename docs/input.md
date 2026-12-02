@@ -20,7 +20,7 @@ below remain supported for old inputs and checkpoints.
 | Field | Type, units and meaning |
 | --- | --- |
 | `schema_version` | 1 (legacy, default); 2 selects the new explicit rate defaults. Dedicated model schemas remain separate. |
-| `task` | `rate`, `drpmd`, `fes`, `surface_rate`, `network`, `metadynamics`, `opes`, `pcet`, `pimd`, `diffusion`, `site_rate` |
+| `task` | `rate`, `drpmd`, `fes`, `surface_rate`, `network`, `pcet`, `pimd`, `diffusion`, `site_rate`, `nonadiabatic`, `spectroscopy`, `path_sampling`, `plumed` (plus deprecated aliases `metadynamics`, `opes`) |
 | `preset` | `pilot` (default) or `production` |
 | `temperature` | Positive temperature, for example `"300 K"`; bare numbers also mean K |
 | `beads` | Positive integer; `auto` uses P=32 only in a pilot and marks it unconverged |
@@ -258,6 +258,41 @@ exits are explicitly included. Users still supply `electronic_weight` and any
 additional `symmetry_factor` for the selected PES and channel definition.
 `reaction.entry_side` selects either end of the numerical downhill paths.
 
+### Temperature-dependent electronic factor
+
+Instead of a fixed `electronic_weight`, `[reaction.electronic]` lists the electronic
+levels of the transition state and of each reactant fragment (in `fragments` order).
+PyRPMD then uses
+
+    electronic_weight(T) = Q_el^TS(T) / prod_r Q_el^r(T),   Q_el(T) = sum_i g_i exp(-E_i / k_B T)
+
+at the job temperature, and re-evaluates it for every temperature in `pyrpmd study`:
+
+```toml
+[reaction.electronic]
+transition_state = "doublet"                 # lowest reactive surface, spin doublet
+reactants = ["Cl(2P)", "singlet"]            # Cl(2P3/2, 2P1/2) + H2(X 1Σg+)
+```
+
+Each entry is a preset name, a level list such as
+`[{energy = 0, degeneracy = 4}, {energy = "882.3515 cm-1", degeneracy = 2}]`
+(or `[[energy, degeneracy], ...]`; a bare number is hartree), or a table
+`{preset = ...}` / `{levels = [...]}`. Presets are `singlet`, `doublet`, `triplet`,
+`H(2S)`, `F(2P)`, `Cl(2P)`, `Br(2P)`, `I(2P)`, `O(3P)` and `S(3P)`; atomic
+fine-structure energies are NIST ASD values measured from the lowest J level.
+Each species' level energies are measured from that species' energy on the PES used
+for the simulation. Presets assume the PES correlates with the lowest listed level, so
+it sits at zero. Shifting all levels of one species by `c` multiplies the weight by
+`exp(-c/k_B T)` (or its inverse for a reactant); this is not a convention that cancels.
+Use such a shift only when it is physical, for example the spin-orbit lowering of a
+reactant asymptote relative to a spin-orbit-free PES. Nothing is inferred from atom
+labels.
+`electronic_weight` and `[reaction.electronic]` are mutually exclusive, and the table
+is rejected for state-selected ensembles without a thermal temperature. The resolved
+value and per-species log partition functions are recorded as
+`reaction.electronic_weight_model`. Python users can call
+`pyrpmd.electronic_partition.electronic_weight(ts, reactants, temperature)` directly.
+
 The main `[recrossing]` fields are `parent_replicas`, `parent_samples`,
 `equilibration`, `parent_interval`, `child_pairs`, `child_time`, `dividing_surface`,
 `plateau_fraction`, `plateau_tolerance` and `bootstrap`. Corresponding `_steps` fields
@@ -309,7 +344,12 @@ and block status. More bootstrap draws do not replace more independent productio
 Omitting `dividing_surface` or using `"auto"` selects the peak automatically;
 `rate.pmf_search_range=[0.8,1.1]` restricts the search. MBAR uses supported, unsmoothed
 bin centers; the entire interval from reference point to dividing surface must have
-continuous support. Bootstrap keeps the chosen surface fixed and excludes uncertainty
+continuous support. Every endpoint must lie within the histogram bin *centers*; with
+explicit `analysis.ranges` this is checked during input preflight and is never clipped.
+`rate.pmf_min_weight_ess` (default 2), `rate.pmf_min_endpoint_ess` (default 2) and
+`rate.pmf_max_window_displacement` (default 20 bias widths) are hard rate gates; see
+[support, weight and stream gates](rate-pmf-selection.md#support-weight-and-stream-gates).
+Bootstrap keeps the chosen surface fixed and excludes uncertainty
 in automatic peak selection. Legacy `recrossing.dividing_surface` remains available;
 inconsistent values specified in both places raise an error. Parent/child checkpoints
 cannot be reused after changing the PMF method or dividing surface.
@@ -578,6 +618,7 @@ Constrained recrossing parents, dRPMD collisions and native-capable FES/PMF samp
 use `propagate_block()`, limited to 4096 steps per call. Workflows cap larger
 `block_steps` at that limit while preserving thermostat, classification, sampling and
 checkpoint schedules. The accepted input range and default remain 1..65536 and 256.
-Recrossing children and ordinary Andersen thermalization continue to use `propagate()`.
+Unthermostatted `diffusion` production uses it too, with blocks ending at each saved
+sample and checkpoint. Recrossing children and ordinary Andersen thermalization continue to use `propagate()`.
 See [native propagation](native-propagation.md) and the [block API](block-propagation.md)
 for supported combinations and the two APIs' failure semantics.

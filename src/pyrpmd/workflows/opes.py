@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
+from ..warm_start import initial_ring
 
 from ..checkpoint import load_checkpoint
 from ..bias import CompositeBias, FluxMetricBias
@@ -19,14 +20,14 @@ from ..propagation import loop_options
 from ..units import parse_quantity
 from .common import (_atomic_npz, _fingerprint, _dimension, checked_integer,
                      fingerprint_matches, resolve_cvs)
-from .biased_sampling import SamplingRuntime, run_biased_sampling, dispatch_replicas
+from .biased_sampling import SamplingRuntime, run_biased_sampling, dispatch_replicas, failure_writer, supersede_failure
 from ..analysis.fes_result import FESResult, write_fes_result, estimate_fes_uncertainty
 from .sampling import (fes_sampler, checkpoint_cv_config, read_operator_checkpoint,
                        validate_andersen_schedule)
 
 
 OPES_FIELDS = {"cvs", "sigma", "sigma_au", "barrier", "barrier_au", "bias_factor", "pace",
-               "freeze_after_steps", "freeze_equilibration_steps", "mode", "adaptive_sigma", "sigma_min", "sigma_min_au"}
+               "freeze_after_steps", "freeze_equilibration_steps", "mode", "adaptive_sigma", "sigma_min", "sigma_min_au", "walkers_mode"}
 
 
 def _stream_fingerprint(config, system, replica):
@@ -142,11 +143,18 @@ def resolve_opes(config, system):
             if not hi > lo or (period is not None and not np.isclose(hi - lo, period, rtol=1e-10, atol=1e-12)):
                 raise ValueError("analysis.ranges must increase and periodic ranges must span one period")
             ranges.append([lo, hi])
-    return cv, selected, {"sigma": sigma, "barrier": barrier, "bias_factor": bias.bias_factor,
+    options = {"sigma": sigma, "barrier": barrier, "bias_factor": bias.bias_factor,
         "bias_mode": bias.mode, "adaptive_sigma": bias.adaptive_sigma, "sigma_min": minimum,
         "pace": pace, "neq": neq, "nprod": nprod, "interval": interval, "freeze": freeze,
         "freeze_equilibration_steps": relax, "method": method, "measure": measure, "bins": bins, "ranges": ranges,
         "min_count": checked_integer(analysis.get("min_count", 1), "analysis.min_count")}
+    mode = table.get("walkers_mode", "serial")
+    if mode not in ("serial", "mpi-sync", "async-files"):
+        raise ValueError("opes.walkers_mode must be serial, mpi-sync or async-files")
+    if mode != "serial":
+        from ._distributed_opes_common import _validate_shared_options
+        _validate_shared_options(config, options)
+    return cv, selected, options
 
 
 def validate_opes(config, system):
@@ -260,6 +268,14 @@ def _read_stream(config, system, output, replica, cv, options):
                 "checkpoint": str(checkpoint), "complete": elapsed == options["neq"] + options["nprod"]}
 
 
+def _opes_bias_summary(bias):
+    state = bias.state_dict()
+    steps = state.get("steps", [])
+    return {"kind": "opes", "method": state.get("method"), "kernel_count": len(state.get("centers", [])),
+            "last_kernel_step": steps[-1] if len(steps) else None, "log_z": state.get("log_z"),
+            "barrier": state.get("barrier"), "bias_factor": state.get("bias_factor")}
+
+
 def _sample_replica(task):
     config, system, output, replica = task["config"], task["system"], task["output"], task["replica"]
     cv, _, options = resolve_opes(config, system)
@@ -267,7 +283,9 @@ def _sample_replica(task):
     store_operators = sampler.operator_checkpoint
     checkpoint = _checkpoint_path(output, replica)
     saved = _read_stream(config, system, output, replica, cv, options) if checkpoint.exists() else None
+    failure_path = Path(output) / "failures" / f"opes_{replica:04d}.json"
     if saved is not None and saved["complete"]:
+        supersede_failure(failure_path, checkpoint=checkpoint, elapsed_steps=saved["elapsed"])
         return saved
     fingerprint = _stream_fingerprint(config, system, replica)
     provider = make_task_potential(config["potential"], system)
@@ -286,7 +304,7 @@ def _sample_replica(task):
         samples, clocks, biases, energies = [], [], [], []
         elapsed = 0
         if saved is None:
-            state = State(np.repeat(system.geometry[None], config["beads"], axis=0), dynamics.sample_momenta())
+            state = State(initial_ring(config, system), dynamics.sample_momenta())
         else:
             state, elapsed = saved["state"], saved["elapsed"]
             if "operator_state" in saved:
@@ -324,9 +342,18 @@ def _sample_replica(task):
                             interval=options["interval"], sampling=config["sampling"],
                             checkpoint_steps=config.get("output", {}).get("checkpoint_steps", 1000),
                             update=update, sampler=sampler, save=save,
+                            pair_distance_log=(
+                                Path(output) / "diagnostics" / f"opes_{replica:04d}.pair-distances.jsonl"
+                                if config["sampling"].get("monitor_pair_distances", False) else None),
                             active_bias=lambda elapsed, current: total_bias(current),
                             energy_bias=total_bias,
-                            fallback_reason="OPES probability updates require the Python workflow")
+                            fallback_reason="OPES probability updates require the Python workflow",
+                            failure=failure_writer(
+                                failure_path,
+                                dynamics, cv, identity={"method": "opes", "replica": replica},
+                                neq=options["neq"], nprod=options["nprod"], checkpoint=checkpoint,
+                                bias_state=lambda: _opes_bias_summary(update.bias)))
+        supersede_failure(failure_path, checkpoint=checkpoint, elapsed_steps=runtime.elapsed)
         return _read_stream(config, system, output, replica, cv, options)
     finally:
         if hasattr(provider, "close"):
@@ -444,8 +471,45 @@ def _analyze(streams, config, system, output, return_data):
     return {"summary": summary, "data": data, "streams": streams} if return_data else summary
 
 
+class _DistributedFESSampler:
+    """Preserve the serial history-dependent Andersen refresh clock."""
+
+    def __init__(self, delegate, interval):
+        self._delegate = delegate
+        self._interval = interval
+
+    def __getattr__(self, name):
+        return getattr(self._delegate, name)
+
+    def step(self, dynamics, state, bias):
+        if (self._delegate.thermostat == "andersen"
+                and state.step % self._interval == 0):
+            state.p[:] = dynamics.sample_momenta()
+        return self._delegate.step(dynamics, state, bias)
+
+
+def _distributed_fes_sampler(config):
+    return _DistributedFESSampler(
+        fes_sampler(config),
+        config.get("sampling", {}).get("andersen_interval", 10),
+    )
+
+
 def run_opes(config, system, output, executor=None, return_data=False):
-    """Run independent OPES histories through the existing task scheduler."""
+    """Run independent histories or explicitly distributed shared walkers."""
+    selected = config.get("opes", {}).get("walkers_mode", "serial")
+    if selected != "serial":
+        if executor is not None:
+            raise ValueError(
+                "distributed OPES owns walker scheduling and does not accept an executor")
+        from . import validate_bond_constraint_workflow
+        validate_bond_constraint_workflow(system, "opes")
+        validate_opes(config, system)
+        if selected == "mpi-sync":
+            from ._distributed_opes_mpi import _run_mpi
+            return _run_mpi(config, system, output, return_data=return_data)
+        from ._distributed_opes_async import _run_async
+        return _run_async(config, system, output, return_data=return_data)
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "opes")
     from .sampling import validate_andersen_schedule
@@ -459,6 +523,14 @@ def run_opes(config, system, output, executor=None, return_data=False):
 
 def reanalyze_opes(config, system, output, return_data=False):
     """Recompute saved OPES estimates without constructing a potential."""
+    selected = config.get("opes", {}).get("walkers_mode", "serial")
+    if selected != "serial":
+        cv, _, options = resolve_opes(config, system)
+        if selected == "mpi-sync":
+            from ._distributed_opes_mpi import reanalyze_mpi
+            return reanalyze_mpi(config, system, output, cv, options, return_data=return_data)
+        from ._distributed_opes_async_io import _collect_async
+        return _collect_async(config, system, output, cv, options, return_data=return_data)
     def analyze():
         cv, _, options = resolve_opes(config, system)
         streams = [_read_stream(config, system, output, replica, cv, options)

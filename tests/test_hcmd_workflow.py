@@ -53,7 +53,7 @@ def test_zero_correction_matches_classical_and_records_explicit_partitions(tmp_p
     result = run_spectroscopy(config, system, tmp_path / "hybrid")
     assert result["method"] == "h-cmd"
     assert result["beads"] == 1
-    assert result["converged"] is result["physical_converged"] is False
+    assert result["converged"] is False
     assert result["production_centroid_thermostat"] is False
     assert "hybrid" in result["property_estimator"]
     assert result["hcmd_partitions"] == {"f-qcmd": [0], "f-cmd": [1]}
@@ -329,7 +329,7 @@ def test_input_and_cli_validate_run_resume_offline_analysis(tmp_path, capsys):
     summary = json.loads((output / "results" / "summary.json").read_text())
     assert summary["method"] == "h-cmd"
     assert summary["hcmd_partitions"] == {"f-qcmd": [0], "f-cmd": [1]}
-    assert summary["physical_converged"] is False
+    assert summary["converged"] is False
 
 
 def test_existing_fqcmd_trace_identity_stays_byte_compatible():
@@ -360,6 +360,6 @@ def test_cli_info_advertises_available_hcmd_without_claiming_realtime_qcmd(capsy
 
     assert main(["info"]) == 0
     info = json.loads(capsys.readouterr().out)
-    assert {"f-qcmd", "h-cmd"} <= set(info["spectroscopy_methods"])
+    assert {"f-qcmd_experimental_bent_triatomic", "h-cmd"} <= set(info["spectroscopy_methods"])
     assert "h-cmd" not in info["unimplemented_methods"]
     assert "qcmd" in info["unimplemented_methods"]

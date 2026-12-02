@@ -11,7 +11,8 @@ IBI iteration samples their combined corrected potential.
 
 The saved hcmd-input.py can subsequently be passed to ``pyrpmd validate``,
 ``pyrpmd run`` and the usual spectroscopy resume/reanalysis commands. The
-default is a short research demonstration; physical_converged remains false.
+default is a short research demonstration and does not establish spectral
+convergence.
 """
 
 from __future__ import annotations
@@ -129,8 +130,7 @@ def run(options):
                   "settings": scientific_settings, "source_sha256": file_sha256(source),
                   "training_script_sha256": file_sha256(Path(__file__)),
                   "thermostat": "PILE-L; gamma_centroid=0.05 fs^-1",
-                  "ibi_damping": .5, "ibi_regularization": .01, "ibi_polynomial_degree": 2,
-                  "physical_converged": False}
+                  "ibi_damping": .5, "ibi_regularization": .01, "ibi_polynomial_degree": 2}
     correction = FQCMDModel(geometry, groups, edges, [np.zeros(len(edge) - 1) for edge in edges],
                             beta=config["beta"], base_identity=fqcmd_base_identity(config["potential"], system),
                             provenance=provenance)
@@ -165,7 +165,7 @@ def run(options):
               "model_file_sha256": file_sha256(options.output / "hcmd-model.npz"),
               "target_wall_seconds": target_seconds, "ibi": records,
               "force_check": check_potential(HCMDPotential(base, model), system.geometry[None]),
-              "physical_converged": False, "converged": False,
+              "converged": False,
               "limitations": ["Short illustrative run with no quantum spectral reference.",
                               "No intermolecular correction; nonperiodic bent triatomics only.",
                               "PIMD bead/time-step/sampling and IBI basis/regularization remain unconverged.",

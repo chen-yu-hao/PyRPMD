@@ -14,8 +14,9 @@ import os
 from pathlib import Path
 
 import numpy as np
+from ..warm_start import initial_ring
 
-from pyrpmd.propagation import loop_options
+from pyrpmd.propagation import combine_propagation_stats, loop_options
 
 from ..analysis.fes import reconstruct_fes
 from ..analysis.fes_result import FESResult, write_fes_result
@@ -28,7 +29,7 @@ from ..trajectory import TrajectoryStream, _descriptor, _walk_reverse, materiali
 from ..trajectory_batch import task_provider, trajectory_batch_size
 from ..units import parse_quantity
 from .sampling import AndersenSchedule, fes_sampler, validate_andersen_schedule
-from .biased_sampling import SamplingRuntime, run_biased_sampling, dispatch_tasks
+from .biased_sampling import SamplingRuntime, run_biased_sampling, dispatch_tasks, failure_writer, supersede_failure
 from .common import (
     _atomic_npz, _fingerprint, _dimension, checked_integer, write_json, jsonable,
     fingerprint_matches,
@@ -69,6 +70,7 @@ def _window_identity(task):
         **({"window_id": task["window_id"]} if "window_id" in task else {"window": task["window"]}),
         "replica": task["replica"],
         "center": np.asarray(task["center"]), "stiffness": np.asarray(task["stiffness"]),
+        **({"initialization": task["initialization"]} if "initialization" in task else {}),
     }
 
 
@@ -199,7 +201,9 @@ def _read_window_checkpoint(task, cv, *, production_steps=None, materialize=Fals
             if not operator_state.get("sampling"):
                 raise ValueError("umbrella checkpoint is missing thermostat auxiliary state")
         result = {"state": state, "rng": rng, "elapsed": elapsed, "propagation": propagation,
-                  "operator_state": operator_state}
+                  "operator_state": operator_state,
+                  "centroid_moments": {key: np.array(saved[key]) for key in saved.files
+                                       if key.startswith("centroid_path_")} or None}
         collision_clock = AndersenSchedule(
             checked_integer(sampling.get("andersen_interval", 10), "sampling.andersen_interval"),
             validate_andersen_schedule(config, "fes"),
@@ -307,7 +311,11 @@ def validate_fes_request(config, system):
         )
         checked_integer(sampling["equilibration_steps"], "sampling.equilibration_steps", 0)
         checked_integer(sampling.get("replicas", 1), "sampling.replicas")
-        fes_sampler({**config, "sampling": sampling})
+        if config.get("sampling", {}).get("engine") == "torch":
+            if config.get("task") != "rate" or sampling.get("thermostat", "andersen") != "andersen":
+                raise ValueError("GPU rate umbrella validation requires Andersen sampling")
+        else:
+            fes_sampler({**config, "sampling": sampling})
         if production // interval < 2:
             raise ValueError(
                 "sampling.production_steps must include at least two saved samples per umbrella; "
@@ -460,8 +468,14 @@ def separate_reactants_to_xi(geometry, coordinate, target, masses):
 
 
 def _sample_window(task):
+    if task["config"].get("sampling", {}).get("engine") == "torch":
+        from .gpu_rate import sample_window
+        return sample_window(task)
     config, system = task["config"], task["system"]
     cv = make_cvs(task["specs"], system)
+    for component in cv.cvs:
+        if isinstance(component, RPMDrateCoordinate):
+            component.regular_branch_only = True
     center = np.asarray(task["center"])
     stiffness = np.asarray(task["stiffness"])
     window, replica = task["window"], task["replica"]
@@ -524,6 +538,14 @@ def _sample_window(task):
         saved_elapsed = None
         descriptor = None
         store_operators = sampler.operator_checkpoint
+        accumulator = _centroid_accumulator(config, system, cv)
+        if accumulator is not None and saved is not None:
+            if saved.get("centroid_moments"):
+                accumulator.restore(saved["centroid_moments"])
+            elif saved["elapsed"] > neq:
+                # Samples recorded before accumulation was switched on are
+                # missing; the window is marked incomplete in the path file.
+                accumulator.restored_incomplete = True
         if saved is not None:
             state = saved["state"]
             dynamics.rng.bit_generator.state = saved["rng"]
@@ -544,7 +566,14 @@ def _sample_window(task):
             # Rigid fragment translations and equivalent-path permutations
             # assume every atom is mobile. With any fixed atoms, retain the
             # reference geometry and use the fixed-aware steering below.
-            if isinstance(cv.cvs[0], RPMDrateCoordinate) and not dynamics.fixed_atoms:
+            initialization = task.get("initialization", {})
+            if "q" in initialization:
+                pass  # continuation supplies only coordinates; RNG and momenta remain independent
+            elif config.get("warm_start"):
+                # A warm start replaces the reference geometry by the imported
+                # ring; it is only steered to this window's center.
+                pass
+            elif isinstance(cv.cvs[0], RPMDrateCoordinate) and not dynamics.fixed_atoms:
                 coordinate = cv.cvs[0]
                 permutations = coordinate.permutations
                 permutation = permutations[replica % len(permutations)]
@@ -554,7 +583,9 @@ def _sample_window(task):
                     geometry = separate_reactants_to_xi(
                         geometry, coordinate, center[0], system.masses
                     )
-            q = np.repeat(geometry[None], config["beads"], axis=0)
+            q = (np.array(initialization["q"], dtype=float, copy=True) if "q" in initialization
+                 else initial_ring(config, system) if config.get("warm_start")
+                 else np.repeat(geometry[None], config["beads"], axis=0))
             q = steer_to_center(q, cv, center, system.masses, fixed_atoms=dynamics.fixed_atoms)
             state = State(q, dynamics.sample_momenta())
         del saved
@@ -572,7 +603,8 @@ def _sample_window(task):
 
         runtime = SamplingRuntime(state, elapsed, values=values, energies=energies,
                                   collision_clock=collision_clock,
-                                  operator_checkpoint=store_operators)
+                                  operator_checkpoint=store_operators,
+                                  centroid_accumulator=accumulator)
 
         def save(current):
             nonlocal saved_elapsed, descriptor
@@ -580,6 +612,8 @@ def _sample_window(task):
             if saved_elapsed == elapsed:
                 return
             payload = dict(
+                **({"initialization": json.dumps(task["initialization"], allow_nan=False)}
+                   if "initialization" in task else {}),
                 q=state.q,
                 p=state.p,
                 step=state.step,
@@ -594,6 +628,8 @@ def _sample_window(task):
             )
             if "window_id" in task:
                 payload.update(window_id=task["window_id"], center=center, stiffness=stiffness)
+            if accumulator is not None:
+                payload.update(accumulator.to_arrays())
             arrays = {"values": np.asarray(values).reshape(-1, cv.dimension),
                       "energies": np.asarray(energies)}
             if writer is not None:
@@ -621,6 +657,21 @@ def _sample_window(task):
             runtime, dynamics, cv, bias, neq=neq, nprod=nprod, interval=interval,
             checkpoint_steps=checkpoint_steps, sampling=sampling, sampler=sampler,
             save=save, initial_save=False,
+            failure=failure_writer(
+                checkpoint.parent.parent / "failures" / (checkpoint.stem + ".json"),
+                dynamics, cv,
+                identity={"method": "umbrella", "window": int(window), "replica": int(replica),
+                          "center": np.asarray(center, float).tolist(),
+                          "stiffness_hartree": np.asarray(stiffness, float).tolist(),
+                          **({"window_id": task["window_id"]} if "window_id" in task else {})},
+                neq=neq, nprod=nprod, checkpoint=checkpoint,
+                bias_state=lambda: {"kind": "fixed_umbrella",
+                                    "center": np.asarray(center, float).tolist(),
+                                    "stiffness_hartree": np.asarray(stiffness, float).tolist()}),
+        )
+        supersede_failure(
+            checkpoint.parent.parent / "failures" / (checkpoint.stem + ".json"),
+            checkpoint=checkpoint, elapsed_steps=runtime.elapsed,
         )
         state, elapsed = runtime.state, runtime.elapsed
         if descriptor is not None:
@@ -645,7 +696,23 @@ def _sample_window(task):
             "checkpoint": str(checkpoint),
             "native": dynamics.native,
             "propagation": dict(dynamics.propagation_stats),
+            # Windows resumed from checkpoints that predate accumulation have
+            # fewer moments than samples; the path writer marks them incomplete.
+            "centroid_moments": accumulator.to_arrays() if accumulator is not None else None,
         }
+
+
+def _centroid_accumulator(config, system, cv):
+    """Accumulator for ``output.centroid_path`` on a scalar RPMDrate coordinate."""
+    if not config.get("output", {}).get("centroid_path"):
+        return None
+    if cv.dimension != 1 or not isinstance(cv.cvs[0], RPMDrateCoordinate):
+        return None
+    if getattr(system, "fixed_atoms", ()) or any(getattr(system, "pbc", ())):
+        return None
+    from ..analysis.centroid_path import CentroidAccumulator
+
+    return CentroidAccumulator(system.masses, system.geometry, cv.cvs[0].permutations)
 
 
 def _write_fes(output, data, streams, cv, config, _postprocess=None):
@@ -726,6 +793,14 @@ def _write_fes(output, data, streams, cv, config, _postprocess=None):
         "estimator": "mbar",
         "windows": len(set(s["window"] for s in streams)),
         "streams": len(streams),
+        # Keep per-window counters in the public summary.  The checkpoints
+        # already carry this data, but hiding it there made a large FES look
+        # indistinguishable from a Python fallback.
+        "propagation": {
+            **combine_propagation_stats(
+                [dict(s.get("propagation", {})) for s in streams]),
+            "streams": [dict(s.get("propagation", {})) for s in streams],
+        },
         "samples": sum(len(s["samples"]) for s in streams),
         "overlap_connected": data["connected"],
         "overlap_components": data["components"],
@@ -801,6 +876,7 @@ def _analyze_streams(streams, config, system, output, return_data, _postprocess=
         min_count=checked_integer(options.get("min_count", 1), "analysis.min_count"),
         overlap_threshold=float(options.get("overlap_threshold", 1e-6)),
         return_reweighting=return_data and config.get("task") == "surface_rate",
+        bootstrap_workers=options.get("bootstrap_workers", 1),
         bootstrap_groups=([s["exchange_group"] for s in streams]
                           if all("exchange_group" in s for s in streams) else None),
     )
@@ -810,7 +886,19 @@ def _analyze_streams(streams, config, system, output, return_data, _postprocess=
     return result if return_data else result["summary"]
 
 
-def _make_tasks(config, system, output, *, production_steps=None):
+def _read_continuation(config, system, output):
+    """Read persisted coordinate-only seeds shared by run, resume and analysis."""
+    path = Path(output) / "continuation.json"
+    if not path.exists():
+        return None
+    saved = json.loads(path.read_text())
+    if saved.get("schema_version") != 1 or not fingerprint_matches(
+            saved.get("fingerprint"), config, system, {"umbrella_continuation": 1}):
+        raise ValueError("umbrella continuation physics differs; choose a fresh output directory")
+    return saved["initializations"]
+
+
+def _make_tasks(config, system, output, *, production_steps=None, replicas=None):
     """Build independent windows without changing their original identity."""
     if config.get("analysis", {}).get("measure", "cv_density") not in (
         "cv_density", "rate_flux",
@@ -821,18 +909,25 @@ def _make_tasks(config, system, output, *, production_steps=None):
     from .umbrella_plan import window_sampling
 
     cv, specs, windows = resolve_window_plan(config, system)
+    initializations = _read_continuation(config, system, output)
+    if initializations is not None and set(initializations) != {str(i) for i in range(len(windows))}:
+        raise ValueError("umbrella continuation does not cover every window")
     tasks = []
     for index, window in enumerate(windows):
         sampling = window_sampling(config, window)
         local = {**config, "sampling": sampling} if window.sampling else config
         fes_sampler(local)
-        replicas = checked_integer(sampling.get("replicas", 1), "sampling.replicas")
+        original_replicas = checked_integer(sampling.get("replicas", 1), "sampling.replicas")
+        replica_count = (original_replicas if replicas is None else
+                         checked_integer(replicas, "replicas", original_replicas))
         if production_steps is not None:
             _production_budget(local, production_steps)
-        for replica in range(replicas):
+        for replica in range(replica_count):
             task = {"config": local, "system": system, "specs": specs, "window": index,
                     "replica": replica, "center": window.center, "stiffness": window.stiffness,
                     "output": str(output)}
+            if initializations is not None:
+                task["initialization"] = initializations[str(index)]
             if window.identifier is not None:
                 task["window_id"] = window.identifier
             if production_steps is not None:
@@ -885,45 +980,86 @@ def _write_window_plan(output, preview):
     write_json(path, preview)
 
 
-def run_fes(config, system, output, executor=None, return_data=False, *, _postprocess=None,
-            production_steps=None, checkpoint_output=None):
-    """Sample and reconstruct, optionally using an authorized extended budget.
-
-    ``production_steps`` is an internal total budget supplied by the extension
-    coordinator, not a replacement for the original scientific configuration.
-    ``checkpoint_output`` selects existing windows while aggregate products
-    are written under ``output``. Neither option applies to adaptive or
-    replica-exchange runs.
-    """
+def _validate_umbrella_sampling(config, system):
+    """Common sampler/operator checks for independent and exchange windows."""
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "fes")
     validate_andersen_schedule(config, "fes")
-    fes_sampler(config)
+    if config.get("sampling", {}).get("engine") != "torch":
+        fes_sampler(config)
+    else:
+        if config.get("task") != "rate":
+            raise ValueError("sampling.engine='torch' umbrella sampling is currently rate-only")
+        if config.get("sampling", {}).get("thermostat", "andersen") != "andersen":
+            raise ValueError("GPU rate umbrella sampling currently requires thermostat='andersen'")
     batch_size = trajectory_batch_size(config)
     if batch_size > 1 and (config.get("replica_exchange") or config.get("adaptive_umbrella")):
         raise ValueError("trajectory batching currently requires independent fixed umbrella windows")
+
+
+def sample_umbrellas(config, system, output, executor=None, *, production_steps=None,
+                     checkpoint_output=None, _postprocess=None, replicas=None):
+    """Sample independent umbrella streams without reconstructing a FES.
+
+    The returned bundle carries the effective (possibly adaptively frozen)
+    production configuration and a deferred provenance hook. ``streams`` may
+    be a one-shot iterator on root and absent on other MPI ranks: consume it
+    inside ``root_call``. No production estimator or bootstrap runs here.
+    Adaptive pilots still diagnose overlap to choose and freeze their windows.
+
+    ``production_steps`` is an authorized total extension budget, not a change
+    to checkpoint identity. ``checkpoint_output`` selects the original stream
+    directory while analysis products are destined for ``output``.
+    ``replicas`` similarly increases the total independent stream count while
+    retaining the original configuration and existing stream identities.
+    """
+    _validate_umbrella_sampling(config, system)
     if config.get("replica_exchange"):
+        from .replica_exchange import exchange_options
+        if exchange_options(config, system)["enabled"]:
+            raise ValueError("sample_umbrellas requires independent windows; use run_fes for REUS")
+    if config.get("adaptive_umbrella"):
+        from .adaptive_umbrella import adaptive_options, sample_adaptive_umbrellas
+        if adaptive_options(config)["enabled"]:
+            if production_steps is not None or checkpoint_output is not None or replicas is not None:
+                raise ValueError("production extension requires independent fixed windows")
+            return sample_adaptive_umbrellas(config, system, output, executor=executor)
+    config = copy.deepcopy(config)
+    _, tasks = _make_tasks(config, system, output if checkpoint_output is None else checkpoint_output,
+                          production_steps=production_steps, replicas=replicas)
+    if any("window_id" in task for task in tasks):
+        from .umbrella_plan import plan_preview
+        root_call(_write_window_plan, output, plan_preview(config, system))
+    streams = dispatch_tasks(_sample_window, tasks, config, executor, batch_trajectories=True)
+    # Leave one-shot executor iterators on the coordinator. The consuming
+    # analysis stage materializes them exactly once inside root_call; do not
+    # broadcast the complete trajectories merely to hand them to that stage.
+    return {"streams": streams, "sampling_config": config, "output": str(output),
+            "postprocess": _postprocess}
+
+
+def run_fes(config, system, output, executor=None, return_data=False, *, _postprocess=None,
+            production_steps=None, checkpoint_output=None):
+    """Compose umbrella sampling with the generic MBAR FES analysis.
+
+    Rate workflows use ``sample_umbrellas`` instead and own their UI/MBAR
+    estimates, diagnostics and uncertainty in the rate analysis stage.
+    """
+    if config.get("replica_exchange"):
+        _validate_umbrella_sampling(config, system)
         from .replica_exchange import exchange_options, run_replica_exchange_fes
         if exchange_options(config, system)["enabled"]:
             if production_steps is not None or checkpoint_output is not None:
                 raise ValueError("production extension requires independent fixed windows")
             return run_replica_exchange_fes(config, system, output, executor=executor,
                                             return_data=return_data)
-    if config.get("adaptive_umbrella"):
-        from .adaptive_umbrella import adaptive_options, run_adaptive_fes
-        if adaptive_options(config)["enabled"]:
-            if production_steps is not None or checkpoint_output is not None:
-                raise ValueError("production extension requires independent fixed windows")
-            return run_adaptive_fes(config, system, output, executor=executor, return_data=return_data)
-    config = copy.deepcopy(config)
-    _, tasks = _make_tasks(config, system, output if checkpoint_output is None else checkpoint_output,
-                          production_steps=production_steps)
-    if any("window_id" in task for task in tasks):
-        from .umbrella_plan import plan_preview
-        root_call(_write_window_plan, output, plan_preview(config, system))
-    streams = dispatch_tasks(_sample_window, tasks, config, executor, batch_trajectories=True)
+    sampled = sample_umbrellas(
+        config, system, output, executor=executor, production_steps=production_steps,
+        checkpoint_output=checkpoint_output, _postprocess=_postprocess,
+    )
     return root_call(
-        _analyze_streams, streams, config, system, str(output), return_data, _postprocess
+        _analyze_streams, sampled["streams"], sampled["sampling_config"], system,
+        sampled["output"], return_data, sampled["postprocess"],
     )
 
 
@@ -956,6 +1092,7 @@ def reanalyze_fes(config, system, output, return_data=False, *, _postprocess=Non
                 "samples": saved["values"], "energies": saved["energies"],
                 "last_q": saved["state"].q, "last_p": saved["state"].p,
                 "checkpoint": str(_window_checkpoint(task)),
+                "propagation": dict(saved["propagation"] or {}),
             })
         return _analyze_streams(streams, config, system, str(output), return_data, _postprocess)
 

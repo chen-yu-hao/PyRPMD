@@ -51,8 +51,7 @@ def stretch_statistics(wavenumber_cm1, molecular_ir, *, samples=2000, seed=0):
               "per_molecule_peak_grid_cm1": x[np.argmax(y, axis=1)].tolist(),
               "per_molecule_band_first_moment_cm1": ((y @ x) / y.sum(axis=1)).tolist(),
               "standard_error_cm1": {name: None for name in estimates},
-              "percentile_95_interval_cm1": {name: None for name in estimates},
-              "physical_converged": False}
+              "percentile_95_interval_cm1": {name: None for name in estimates}}
     if len(y) < 2:
         result["uncertainty_status"] = "unresolved: only one independent molecule"
         return result

@@ -35,7 +35,7 @@ also selects the same Python environment used by `python -m pip`.
 | `native.integrators` | Compiled integrators: `cayley-bcb`, `normal-mode-bab`, `velocity-verlet` |
 | `workflows` | Available `task` values reported by this installation; see [Input and CLI](input.md) for workflow schemas |
 | `enhanced_sampling`, `initial_ensembles` | Sampling methods and selected-state preparations (`thermal_parent`, `ne_rpmd`, `qct`) |
-| `input_schema_version` | Current input schema version (1) |
+| `input_schema_version`, `supported_input_schema_versions` | Schema assumed when an input omits `schema_version` (1), and the versions this installation reads (1 and 2; version 2 is the staged [rate input layout](../rate-input-v2.md)) |
 
 Optional features such as ASE, MPI, Torch and external potential libraries need their own
 dependencies; see [Optional dependencies](#optional-dependencies).
@@ -80,11 +80,13 @@ see [Execution and parallelism](execution.md).
 | Install option | Enables | Also needs |
 | --- | --- | --- |
 | `python -m pip install -e '.[ase]'` | ASE calculator potentials | The calculator's model or program |
+| `python -m pip install -e '.[openmm]'`, `'.[lammps]'` | OpenMM and LAMMPS force-engine adapters | Force-field / potential files |
 | `python -m pip install -e '.[mpi]'` | MPI trajectory groups and bead splitting | An MPI library and launcher matching mpi4py |
-| `python -m pip install -e '.[gpu]'` | Torch potentials | A PyTorch/CUDA build matching the node driver, and a model |
+| `python -m pip install -e '.[gpu]'`, `'.[jax]'` | Torch potentials (`torch`) and zero-copy JAX DLPack potentials (`jax-dlpack`) | A PyTorch/JAX build matching the node driver, and a model |
 | `python -m pip install -e '.[plots]'` | Matplotlib figures and HTML/JSON analysis reports | Saved PyRPMD results; no external PES is needed |
 | `python -m pip install -e '.[analysis]'` | PyMBAR cross-checks and the plotting dependencies | Routine FES uses the built-in MBAR |
 | `python -m pip install -e '.[mace]'`, `'.[nequip]'`, `'.[fairchem]'`, `'.[deepmd]'` | Ready-made ML potential providers | The model checkpoint |
+| `python -m pip install -e '.[mace-batched]'`, `'.[nequip-batched]'`, `'.[fairchem-batched]'`, `'.[deepmd-batched]'`, `'.[metatomic]'` | Native tensor-batched ML potential providers (`*-batched`, `metatomic`) | The model checkpoint; see [Batched ML potentials](../batched-ml-potentials.md) |
 | `python -m pip install -e '.[tblite]'` (alias `xtb`), `'.[pyscf]'` | On-the-fly xTB and HF/DFT providers | Nothing else |
 | `python -m pip install -e '.[pesgen]'` | PySCF reference generation for [PES generation](pes-generation.md) | Optional native Caracal tools; JaxPIP has its own pinned stack, see [JaxPIP](jaxpip-generation.md) |
 | `python -m pip install -e '.[test]'` | pytest suite | Tests for optional interfaces skip when those are missing |
@@ -108,9 +110,10 @@ pyrpmd analyze installation-check/run
 pyrpmd resume installation-check/run
 ```
 
-The saved summary should report `task="fes"`, 3 windows, 6 streams and 120 samples. A completed
-`resume` keeps the task finished. The [Quickstart](quickstart.md) explains the diagnostic fields and
-why a tiny pilot is not a convergence test. Choose another starter directory when repeating this check.
+The saved summary should report `task="fes"`, 5 windows, 10 streams and 20000 samples, after about
+4 s on one core. A completed `resume` keeps the task finished. The [Quickstart](quickstart.md)
+explains the diagnostic fields and compares the result with the exact harmonic free energy.
+Choose another starter directory when repeating this check.
 
 For development, install `.[test]` and run `python -m pytest -q` from the repository root.
 Tests for optional interfaces and external models may skip when their prerequisites are missing;

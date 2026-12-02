@@ -194,7 +194,7 @@ def test_hybrid_ibi_matches_independent_boltzmann_inversion_and_records_full_par
     assert diagnostics["updated_model_sha256"] == fitted.fingerprint
     assert diagnostics["partitions"] == model.partitions
     assert diagnostics["method"] == "h-cmd"
-    assert not diagnostics["converged"] and not diagnostics["physical_converged"]
+    assert not diagnostics["converged"]
 
 
 def test_invalid_update_leaves_model_unchanged():

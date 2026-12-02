@@ -20,6 +20,9 @@ from .sampling import AndersenSchedule
 
 
 def _parent_task(task):
+    if task["config"].get("sampling", {}).get("engine") == "torch":
+        from .gpu_rate import parent_task
+        return parent_task(task)
     config, system = task["config"], task["system"]
     collision_clock = AndersenSchedule(*_parent_thermostat(config))
     options = task["options"]
@@ -180,6 +183,9 @@ def _parent_task(task):
 
 
 def _child_task(task):
+    if task["config"].get("sampling", {}).get("engine") == "torch":
+        from .gpu_rate import child_task
+        return child_task(task)
     config, system = task["config"], task["system"]
     nsteps = task["child_steps"]
     surface = rate_coordinate(config, system).dividing_surface(task["xi_star"])
@@ -286,9 +292,19 @@ def _child_task(task):
             if child_dynamics == "rpmd" and dyn.can_fuse(observe=surface):
                 completed = 0
                 while completed < nsteps:
-                    count = min(dyn.block_steps, nsteps-completed)
-                    block = dyn.propagate(state, count, observe=surface,
-                                          sample_interval=1, record_centroids=False)
+                    count = min(dyn.block_steps, 4096, nsteps-completed)
+                    # Keep the complete observation and energy transaction in
+                    # the block engine.  ``propagate`` used to return here at
+                    # every block while evaluating two PES endpoints per
+                    # step; the block path reuses the previous endpoint force
+                    # and therefore needs only one initial plus one endpoint
+                    # PES batch per block.  ``check_energy`` preserves the
+                    # old per-step finite-energy failure visibility even
+                    # though energies themselves are not part of the result.
+                    block = dyn.propagate_block(
+                        state, count, cv=surface, check_energy=True,
+                        record_energy=False, reuse_forces=True,
+                    )
                     numerator[completed:completed+count] += weight*(block.values[:, 0] > 0)
                     completed += count
             else:
@@ -366,6 +382,9 @@ def _child_tasks(parents, config, system, output, options, pmf):
 
 
 def _dispatch_children(tasks, config, dispatch, *, child_task=None):
+    if config.get("sampling", {}).get("engine") == "torch":
+        from .gpu_rate import dispatch_children
+        return dispatch_children(tasks, config, dispatch)
     batch_pairs = checked_integer(_recrossing_spec(config).get("child_batch_pairs", 1),
                                   "recrossing.child_batch_pairs")
     if batch_pairs == 1:

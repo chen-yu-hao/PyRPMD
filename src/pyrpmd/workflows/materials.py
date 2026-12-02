@@ -15,31 +15,30 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
+from ..warm_start import initial_ring
 
+from ..block_propagation import PropagationError
+from ..momentum_refresh import plan_refresh
+from ..sampling_block import propagate_sampling_block, _eligibility as _sampling_eligibility
 from ..checkpoint import atomic_savez, load_checkpoint
 from ..constants import FS_TO_AU
 from ..dynamics import Dynamics, State
 from ..parallel import make_task_potential, root_call
-from ..potentials.base import validate_result
+from ..potentials.base import evaluate_checked
 from ..potentials.cache import StepEvaluationCache
-from ..propagation import loop_options
+from ..propagation import NativeUnavailableError, loop_options
 from ..trajectory import TrajectoryStream, _descriptor, _walk_reverse, materialize_stream
 from ..trajectory_batch import (
     make_trajectory_potential, map_trajectory_tasks, trajectory_batch_size,
 )
 from ..units import parse_quantity
 from .common import _fingerprint, checked_integer, write_json
+from .pimd import OBSERVABLE_NAMES, select_engine
+from .sampling import AndersenSchedule
 
 
 CHECKPOINT_KIND = "PyRPMD.materials.v1"
 STREAM_CHECKPOINT_KIND = "PyRPMD.materials-stream.v1"
-OBSERVABLE_NAMES = (
-    "potential_energy",
-    "kinetic_primitive",
-    "kinetic_centroid_virial",
-    "internal_energy_centroid_virial",
-    "ring_polymer_hamiltonian",
-)
 CONSTRAINED_OBSERVABLE_NAMES = ("potential_energy", "ring_polymer_hamiltonian")
 
 
@@ -65,31 +64,18 @@ def _indices(value, size, name, *, default=None):
 
 
 def resolve_materials(config, system):
-    """Validate the scientific choices also for direct resolved-workflow calls."""
-    batch_size = trajectory_batch_size(config)
-    if batch_size > 1 and "active_learning" in config:
-        raise ValueError("materials trajectory batching does not support active-learning uncertainty callbacks")
-    from ..potentials.lifecycle import active_learning_options
-    active_learning_options(config)
-    if system.bond_constraints:
-        from ..bond_constraints import BondConstraints
-        BondConstraints(system.masses, system.bond_constraints, cell=system.cell, pbc=system.pbc)
-        loop = loop_options(config)
-        if (config.get("sampling", {}).get("engine", "legacy") != "legacy"
-                or loop["integrator"] != "velocity-verlet" or loop["loop_backend"] == "native"):
-            raise ValueError("bond constraints require the legacy Python RATTLE loop and velocity-verlet")
-        if config.get("barostat") or config.get("electronic_friction"):
-            raise ValueError("bond constraints currently require a fixed cell without electronic friction")
-        if config.get("native", config.get("dynamics", {}).get("native", True)) == "required":
-            raise ValueError("native='required' is not supported by the Python bond-constraint solver")
-    if config.get("sampling", {}).get("engine", "legacy") == "native":
-        from .native_pimd import resolve_native_pimd
-        return resolve_native_pimd(config, system)
-    if config.get("sampling", {}).get("engine") == "torch":
-        from .torch_materials import resolve_torch_materials
-        return resolve_torch_materials(config, system)
-    if config.get("sampling", {}).get("engine", "legacy") != "legacy":
-        raise ValueError("sampling.engine must be legacy, native or torch")
+    """Validate through the single PIMD/diffusion engine dispatch point."""
+    return select_engine(config).resolve(config, system)
+
+
+def _resolve_legacy_materials(config, system, *, handoff_frame=True):
+    """Historical numerical controls, also reused by tensor schedule validation.
+
+    ``handoff_frame`` states whether the engine saves the equilibration
+    endpoint as the first production frame.  The legacy engine does; the
+    native diffusion route records only steps after the handoff, so its
+    planned frame count is one smaller and lag/fit checks must use that.
+    """
     from ..electronic_friction import validate_electronic_friction
     friction_spec = validate_electronic_friction(config, system)
     if not np.any(system.mobile_mask):
@@ -151,7 +137,7 @@ def resolve_materials(config, system):
         raise ValueError("materials sampling.thermostat must be pile-l or andersen")
     if thermostat == "pile-l" and loop["integrator"] == "velocity-verlet":
         raise ValueError("PILE-L needs Cayley BCOCB or normal-mode BAOAB; Verlet uses Andersen")
-    if thermostat == "pile-l" and loop["loop_backend"] == "native":
+    if thermostat == "pile-l" and loop["loop_backend"] == "native" and friction_spec is None:
         raise ValueError("PILE-L sampling needs loop_backend='auto' or 'python'")
     expected_sampler = ({"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}[loop["integrator"]]
                         if thermostat == "pile-l" else loop["integrator"] + "-andersen")
@@ -197,7 +183,7 @@ def resolve_materials(config, system):
         # These limits depend only on the declared recording schedule. Fail
         # before constructing a provider or allocating an output directory,
         # rather than discovering invalid analysis choices after production.
-        frames = options["nprod"] // options["interval"] + 1
+        frames = options["nprod"] // options["interval"] + (1 if handoff_frame else 0)
         max_lag = table.get("max_lag")
         if max_lag is None:
             max_lag = max(1, (frames - 1) // 4)
@@ -275,7 +261,7 @@ def quantum_observables(state, potential, masses, beta, mobile_mask=None):
     if (getattr(potential, "metadata", {}) or {}).get("action") == "suzuki_chin":
         raise ValueError("primitive quantum_observables do not apply to Suzuki-Chin; use action.estimators")
     q, p = state.q, state.p
-    result = validate_result(potential.evaluate(q), q.shape)
+    result = evaluate_checked(potential, q)
     beads, natoms, _ = q.shape
     mobile = np.ones(natoms, dtype=bool) if mobile_mask is None else np.asarray(mobile_mask)
     if mobile.shape != (natoms,) or mobile.dtype.kind != "b" or not mobile.any():
@@ -306,7 +292,7 @@ def constrained_observables(state, potential, masses, beta):
     terms. They must not be reported for a bead-constrained Hamiltonian.
     """
     q, p = state.q, state.p
-    result = validate_result(potential.evaluate(q), q.shape)
+    result = evaluate_checked(potential, q)
     mass = np.asarray(masses)[None, :, None]
     spring = 0.5 * (len(q) / beta)**2 * np.sum(mass * (q - np.roll(q, -1, axis=0))**2)
     hamiltonian = np.sum(result.energy) + spring + np.sum(p * p / (2 * mass))
@@ -535,26 +521,10 @@ def _sample_replica(task):
     if saved is not None and saved["complete"]:
         if saved["storage"] == options["storage"]:
             return _read_stream(config, system, output, replica, options, materialize=materialize) if materialize else saved
-        # A completed storage migration must work without the original PES,
-        # calculator process or electronic-structure driver being available.
-        payload = dict(fingerprint=_identity(config, system, replica), elapsed=saved["elapsed"],
-                       q=saved["state"].q, p=saved["state"].p,
-                       step=saved["state"].step, time=saved["state"].time,
-                       rng=json.dumps(saved["rng"]), propagation=json.dumps(saved["propagation"]))
-        if saved["barostat"] is not None:
-            payload["barostat"] = json.dumps(saved["barostat"])
-        if "active_learning" in saved:
-            payload["active_learning"] = json.dumps(saved["active_learning"])
-        if options["storage"] == "stream":
-            writer = TrajectoryStream(_stream_directory(output, replica), schema=schema,
-                                      chunk_frames=options["chunk_frames"])
-            writer.extend({name: saved[name] for name in schema})
-            payload["trajectory"] = json.dumps(writer.prepare_commit())
-            kind = STREAM_CHECKPOINT_KIND
-        else:
-            payload.update(materialize_stream(saved["trajectory_directory"], saved["trajectory"]))
-            kind = CHECKPOINT_KIND
-        atomic_savez(checkpoint, kind=kind, **payload)
+        # The same offline migration serves completed and interrupted runs.
+        from ..pimd_checkpoint import migrate_legacy_checkpoint
+
+        migrate_legacy_checkpoint(config, system, output, replica, storage=options["storage"])
         return _read_stream(config, system, output, replica, options, materialize=materialize)
     provider = StepEvaluationCache(make_trajectory_potential(task, factory=make_task_potential))
     friction_provider = None
@@ -623,7 +593,7 @@ def _sample_replica(task):
                 last_saved = (elapsed, saved["frames"])
             del saved
         else:
-            q = np.repeat(system.geometry[None], config["beads"], axis=0)
+            q = initial_ring(config, system)
             if system.bond_constraints:
                 state = State(q, np.zeros_like(q))
                 sampling.initialize_constraints(state)
@@ -692,9 +662,248 @@ def _sample_replica(task):
                 raise
         save()
         total = options["neq"] + options["nprod"]
+        fused_production = None
+
+        def production_block():
+            """Advance NVE or native centroid-friction production to its next event.
+
+            A block never crosses a saved sample, a checkpoint or the end of
+            the run, and never exceeds dynamics.block_steps (nor the 4096-step
+            propagate_block limit). Energy is checked at the block's initial
+            state and after every step, as the single-step path did. A failed
+            step leaves the valid prefix committed, which is the state the
+            single-step loop would have saved. A failed observation discards
+            only the final step, again matching the single-step loop.
+            """
+            nonlocal state, elapsed
+            neq, interval, every = options["neq"], options["interval"], options["checkpoint_steps"]
+            count = min(production.block_steps, 4096, total - elapsed,
+                        interval - (elapsed - neq) % interval, every - elapsed % every)
+            start, start_elapsed = state.copy(), elapsed
+            old_stats = copy.deepcopy(production.propagation_stats)
+            old_rng = copy.deepcopy(rng.bit_generator.state) if friction_provider is not None else None
+            try:
+                block = production.propagate_block(
+                    state, count, observe=np.zeros(count, dtype=bool), record_energy=False,
+                    check_energy=True, record_previous=True, raise_on_error=False)
+                if block.error is not None:
+                    # No observation lies inside a block: commit the prefix.
+                    elapsed += block.completed
+                    raise PropagationError(block)
+                prospective = elapsed + count
+                record = (prospective - neq) % interval == 0
+                try:
+                    with provider.step():
+                        observation = observe() if record else None
+                    if record:
+                        append_record(observation)
+                except BaseException:
+                    state.q[:], state.p[:] = block.previous_q, block.previous_p
+                    state.step, state.time = block.previous_step, block.previous_time
+                    if friction_provider is not None:
+                        rng.bit_generator.state = block.previous_rng_state
+                    production.propagation_stats = copy.deepcopy(old_stats)
+                    stats = production.propagation_stats
+                    stats[block.backend + "_steps"] += count - 1
+                    if block.fallback_reason:
+                        reasons = stats["fallback_reasons"]
+                        reasons[block.fallback_reason] = reasons.get(block.fallback_reason, 0) + count - 1
+                    elapsed += count - 1
+                    raise
+                elapsed = prospective
+            except BaseException:
+                # Nothing committed (including an asynchronous interrupt that
+                # lands between the native return and the commit above):
+                # restore one consistent block start.
+                if elapsed == start_elapsed:
+                    state = start
+                    production.propagation_stats = old_stats
+                    if old_rng is not None:
+                        rng.bit_generator.state = old_rng
+                raise
+
+        fused_sampling = None
+        fused_pile = None
+        andersen_schedule = AndersenSchedule(options["andersen_interval"], "fixed")
+
+        def _block_count():
+            neq, sample_interval = options["neq"], options["interval"]
+            checkpoint_steps = options["checkpoint_steps"]
+            total = options["neq"] + options["nprod"]
+            limits = [sampling.block_steps, 4096, total - elapsed,
+                      checkpoint_steps - (elapsed % checkpoint_steps)]
+            if options["thermostat"] == "andersen":
+                limits.append(andersen_schedule.steps_until_collision(elapsed))
+            if elapsed < neq:
+                distance = neq - elapsed
+                # The handoff endpoint is also the first saved production
+                # frame.  Keep the endpoint in this transaction, and observe
+                # it after the native block commits.  There are no earlier
+                # observation events inside an equilibration block.
+                limits.append(distance)
+            else:
+                distance = sample_interval - ((elapsed - neq) % sample_interval)
+                limits.append(distance)
+            return min(int(value) for value in limits if value > 0)
+
+        def _restore_refresh_prefix(plan, count):
+            rng.bit_generator.state = copy.deepcopy(plan.rng_state)
+            if plan.schedule_state is not None:
+                andersen_schedule.next_collision_step = int(plan.schedule_state)
+            for index in range(int(count)):
+                sampling.sample_momenta()
+                andersen_schedule.refreshed(plan.start_step + int(plan.offsets[index]), rng)
+
+        def sampling_block():
+            """Advance an Andersen block across all due refreshes."""
+            nonlocal state, elapsed
+            count = _block_count()
+            start, start_elapsed = state.copy(), elapsed
+            old_rng = copy.deepcopy(rng.bit_generator.state)
+            old_stats = copy.deepcopy(sampling.propagation_stats)
+            plan = plan_refresh(sampling, andersen_schedule, state.step, count)
+            try:
+                with provider.step():
+                    block = sampling.propagate_block(
+                        state, count, observe=np.zeros(count, dtype=bool),
+                        record_energy=False, check_energy=True,
+                        raise_on_error=False, refresh=plan,
+                    )
+                    if block.error is not None:
+                        elapsed += block.completed
+                        if not block.completed:
+                            state = start
+                            rng.bit_generator.state = old_rng
+                            sampling.propagation_stats = old_stats
+                        raise PropagationError(block)
+                    prospective = elapsed + block.completed
+                    record = (prospective >= options["neq"]
+                              and (prospective - options["neq"]) % options["interval"] == 0)
+                    try:
+                        observation = observe() if record else None
+                        if record:
+                            append_record(observation)
+                    except BaseException:
+                        if block.completed != 1:
+                            raise
+                        state = start
+                        elapsed = start_elapsed
+                        sampling.propagation_stats = copy.deepcopy(old_stats)
+                        _restore_refresh_prefix(plan, 0)
+                        raise
+                    elapsed = prospective
+            except BaseException:
+                # A failed refresh or first propagation step has no committed
+                # prefix and must restore the complete transaction, including
+                # the RNG state consumed by the refresh.
+                if elapsed == start_elapsed:
+                    state = start
+                    rng.bit_generator.state = old_rng
+                    sampling.propagation_stats = old_stats
+                raise
+
+        def pile_sampling_block():
+            """Advance a native PILE-L block to a record/checkpoint boundary."""
+            nonlocal state, elapsed
+            count = _block_count()
+            start, start_elapsed = state.copy(), elapsed
+            old_rng = copy.deepcopy(rng.bit_generator.state)
+            old_stats = copy.deepcopy(sampling.propagation_stats)
+            try:
+                with provider.step():
+                    block = propagate_sampling_block(
+                        sampling, state, count, thermostat="pile-l",
+                        method=options["sampling_method"],
+                        gamma_centroid=options["gamma_centroid"],
+                        observe=np.zeros(count, dtype=bool), record_energy=False,
+                        check_energy=True, raise_on_error=False,
+                    )
+                    if block.error is not None:
+                        elapsed += block.completed
+                        if not block.completed:
+                            state = start
+                            rng.bit_generator.state = old_rng
+                            sampling.propagation_stats = old_stats
+                        raise PropagationError(block)
+                    prospective = elapsed + block.completed
+                    record = (prospective >= options["neq"]
+                              and (prospective - options["neq"]) % options["interval"] == 0)
+                    if record:
+                        try:
+                            append_record(observe())
+                        except BaseException:
+                            state = start
+                            elapsed = start_elapsed
+                            rng.bit_generator.state = old_rng
+                            sampling.propagation_stats = old_stats
+                            raise
+                    elapsed = prospective
+            except BaseException:
+                if elapsed == start_elapsed:
+                    state = start
+                    rng.bit_generator.state = old_rng
+                    sampling.propagation_stats = old_stats
+                raise
+
         while elapsed < total:
             is_sampling = config["task"] == "pimd" or elapsed < options["neq"]
             dynamics = sampling if is_sampling else production
+            if is_sampling and options["thermostat"] == "andersen" and fused_sampling is None:
+                # NP1 supplies the historical NumPy refreshes as a pre-drawn
+                # plan for the deterministic native block.
+                try:
+                    fused_sampling = (
+                        piston is None and monitor is None
+                        and system.cell is None and not any(system.pbc)
+                        and type(sampling) is Dynamics and not sampling.plan.active
+                        and getattr(sampling.integrator._native, "BLOCK_ENERGY_CHECK_API", 0) >= 1
+                        and getattr(sampling.integrator._native, "MOMENTUM_REFRESH_API", 0) >= 1
+                        and sampling.can_fuse())
+                except NativeUnavailableError:
+                    fused_sampling = False
+            if is_sampling and options["thermostat"] == "pile-l" and fused_pile is None:
+                try:
+                    fused_pile = (
+                        piston is None and monitor is None
+                        and type(sampling) is Dynamics and not sampling.plan.active
+                        and _sampling_eligibility(sampling, None, None) is not None)
+                except (NativeUnavailableError, ValueError, TypeError):
+                    fused_pile = False
+            if is_sampling and ((options["thermostat"] == "andersen" and fused_sampling)
+                                or (options["thermostat"] == "pile-l" and fused_pile)):
+                try:
+                    (sampling_block if options["thermostat"] == "andersen" else pile_sampling_block)()
+                except BaseException:
+                    save()
+                    raise
+                if (config["task"] == "diffusion" and elapsed == options["neq"]
+                        and options["thermostat"] == "pile-l"):
+                    expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
+                    if options["sampling_method"] != expected:
+                        state.p[:] = sampling.sample_momenta()
+                if elapsed % options["checkpoint_steps"] == 0:
+                    save()
+                continue
+            if not is_sampling and fused_production is None:
+                # Native NVE or constant diagonal centroid-friction blocks.
+                # Strict native mode raises here instead of falling back.
+                try:
+                    fused_production = (
+                        piston is None and monitor is None
+                        and (type(production) is Dynamics or friction_provider is not None)
+                        and not production.plan.active and production.can_fuse())
+                except BaseException:
+                    save()
+                    raise
+            if not is_sampling and fused_production:
+                try:
+                    production_block()
+                except BaseException:
+                    save()
+                    raise
+                if elapsed % options["checkpoint_steps"] == 0:
+                    save()
+                continue
             old_state = state.copy()
             old_rng = copy.deepcopy(rng.bit_generator.state)
             old_stats = copy.deepcopy(dynamics.propagation_stats)
@@ -818,8 +1027,7 @@ def _analyze(streams, config, system, output, return_data=False, *, stream_data_
     streams = [s if stream_data_prepared and s["storage"] == "stream" else
                _analysis_stream(s, config, system, options, return_data=return_data) for s in streams]
     result = {
-        "task": config["task"], "status": "complete" if all(s["complete"] for s in streams) else "partial",
-        "physical_converged": False, "converged": False,
+        "task": config["task"], "status": "complete" if all(s["complete"] for s in streams) else "partial", "converged": False,
         "replicas": len(streams), "samples_per_replica": [len(s["times"]) for s in streams],
         "phase": ("centroid_ef_rpmd_production" if options["electronic_friction"] is not None else
                   "equilibrium_sampling" if config["task"] == "pimd" else "unthermostatted_rpmd_production"),
@@ -964,16 +1172,13 @@ def _completed_batch_replicas(tasks, options):
 
 
 def run_materials(config, system, output, executor=None, return_data=False):
-    """Execute independent replica streams via serial/process/MPI task groups."""
-    from .sampling import validate_andersen_schedule
-    validate_andersen_schedule(config, "materials")
-    if config.get("sampling", {}).get("engine", "legacy") == "native":
-        from .native_pimd import run_native_pimd
-        return run_native_pimd(config, system, output, executor, return_data)
-    if config.get("sampling", {}).get("engine") == "torch":
-        from .torch_materials import run_torch_materials
-        return run_torch_materials(config, system, output, executor, return_data)
-    options = resolve_materials(config, system)
+    """Execute the selected compatibility, native or tensor backend."""
+    return select_engine(config).run(config, system, output, executor, return_data)
+
+
+def _run_legacy_materials(config, system, output, executor=None, return_data=False):
+    """Historical replica lifecycle; numeric and RNG semantics stay unchanged."""
+    options = _resolve_legacy_materials(config, system)
     tasks = [{"config": copy.deepcopy(config), "system": system, "output": str(output), "replica": replica,
               "materialize": False}
              for replica in range(options["replicas"])]
@@ -989,15 +1194,12 @@ def run_materials(config, system, output, executor=None, return_data=False):
 
 def reanalyze_diffusion(config, system, output, return_data=False):
     """Analyze saved unwrapped production trajectories; never evaluate a PES."""
-    if config.get("task") != "diffusion":
-        raise ValueError("reanalyze_diffusion requires a diffusion run")
-    if config.get("sampling", {}).get("engine") == "torch":
-        from .torch_materials import analyze_torch_materials
-        return root_call(analyze_torch_materials, config, system, output, return_data)
-    def analyze():
-        options = resolve_materials(config, system)
-        streams = [_read_stream(config, system, output, replica, options,
-                                materialize=return_data, analysis=not return_data)
-                   for replica in range(options["replicas"])]
-        return _analyze(streams, config, system, output, return_data, stream_data_prepared=True)
-    return root_call(analyze)
+    return select_engine(config).reanalyze(config, system, output, return_data)
+
+
+def _reanalyze_legacy_diffusion(config, system, output, return_data=False):
+    options = _resolve_legacy_materials(config, system)
+    streams = [_read_stream(config, system, output, replica, options,
+                            materialize=return_data, analysis=not return_data)
+               for replica in range(options["replicas"])]
+    return _analyze(streams, config, system, output, return_data, stream_data_prepared=True)

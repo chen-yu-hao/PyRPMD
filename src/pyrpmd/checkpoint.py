@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 
 import numpy as np
 
@@ -22,6 +23,20 @@ from . import __version__
 SCHEMA = "pyrpmd.checkpoint"
 SCHEMA_VERSION = 2
 ENVELOPE = "_pyrpmd_checkpoint"
+
+
+def _replace_checkpoint(temporary, path):
+    """Publish a checkpoint after transient Windows sharing conflicts clear."""
+    delays = (0.005, 0.01, 0.02, 0.04, 0.08)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(temporary, path)
+            return
+        except OSError as error:
+            if (os.name != "nt" or getattr(error, "winerror", None) not in (5, 32, 33)
+                    or attempt == len(delays)):
+                raise
+            time.sleep(delays[attempt])
 
 
 class CheckpointError(ValueError):
@@ -41,6 +56,20 @@ def _array_description(array):
 
 def atomic_savez(path, *, kind="arrays", **arrays):
     """Commit a complete payload and its integrity envelope with one replace."""
+    _atomic_savez(path, kind, arrays, compress=True)
+
+
+def atomic_savez_uncompressed(path, *, kind="arrays", **arrays):
+    """Commit the same verified container without compressing its array data.
+
+    Large, high-entropy native states avoid compression's CPU cost and retain
+    uncompressed array storage. Both writers use exactly the same integrity
+    envelope, atomic publication and no-pickle contract.
+    """
+    _atomic_savez(path, kind, arrays, compress=False)
+
+
+def _atomic_savez(path, kind, arrays, *, compress):
     if ENVELOPE in arrays:
         raise CheckpointError(f"{ENVELOPE} is reserved for the container schema")
     if not isinstance(kind, str) or not kind:
@@ -62,10 +91,11 @@ def atomic_savez(path, *, kind="arrays", **arrays):
     )
     try:
         with os.fdopen(descriptor, "wb") as stream:
-            np.savez_compressed(stream, **payload)
+            writer = np.savez_compressed if compress else np.savez
+            writer(stream, **payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        _replace_checkpoint(temporary, path)
         if os.name == "posix":
             directory = os.open(path.parent, os.O_RDONLY)
             try:
@@ -116,10 +146,11 @@ def _payload_format(archive, names, *, legacy=False):
         return None
     if not isinstance(payload_format, str) or not payload_format:
         raise CheckpointError("Checkpoint payload format must be a nonempty string")
-    # PyRPMD's current workflow payloads are v1. User-defined kinds own their
-    # own version policy and can be checked with expected_kind instead.
+    # Only dRPMD parent checkpoints have a known v2 payload; all other
+    # future PyRPMD workflow versions must still fail closed.
     match = re.search(r"\.v(\d+)$", payload_format) if payload_format.startswith("PyRPMD.") else None
-    if match and int(match.group(1)) != 1:
+    if (match and int(match.group(1)) != 1
+            and payload_format != "PyRPMD.drpmd.parent-checkpoint.v2"):
         label = "legacy payload" if legacy else "checkpoint payload"
         raise CheckpointError(f"Unsupported {label} format: {payload_format}")
     return payload_format

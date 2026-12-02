@@ -6,13 +6,14 @@ import json
 from pathlib import Path
 
 import numpy as np
+from ..warm_start import initial_ring
 
 from ..checkpoint import atomic_savez, load_checkpoint
 from ..dynamics import Dynamics, State
 from ..pimd_methods import (SuzukiChinPotential, BosonicExchangePotential,
     GaussianTrialWavefunction, PIGSPotential)
 from ..potentials import make_potential
-from ..potentials.base import validate_result
+from ..potentials.base import evaluate_checked
 from ..propagation import loop_options
 from ..units import parse_quantity
 from ..validation import checked_integer, finite_real
@@ -188,7 +189,7 @@ def _action(config, system, provider):
     action = PIGSPotential(provider, system.masses, config["beads"],
         parse_quantity(table["projection_time"], "time"), GaussianTrialWavefunction(**trial))
     # Check that the trial broadcasts to the full molecular geometry.
-    action.evaluate(np.repeat(system.geometry[None], config["beads"], axis=0))
+    action.evaluate(initial_ring(config, system))
     return action
 
 
@@ -207,7 +208,7 @@ def run_path_integral(config, system, output):
                 native=config.get("native", config.get("dynamics", {}).get("native", True)),
                 threads=config.get("parallel", {}).get("threads_per_rank", 1),
                 **loop_options(config))
-            state = State(np.repeat(system.geometry[None], config["beads"], axis=0), dynamics.sample_momenta())
+            state = State(initial_ring(config, system), dynamics.sample_momenta())
             piston = _make_barostat(action, system, config["beads"], options["barostat"])
             positions, values, steps, cells, estimator_values = [], [], [], [], []
             elapsed = 0
@@ -352,7 +353,7 @@ def run_path_integral(config, system, output):
                             observed = state.q[::2]
                         else:
                             observed = state.q
-                        physical_result = validate_result(physical.evaluate(observed), observed.shape)
+                        physical_result = evaluate_checked(physical, observed)
                         potential = float(physical_result.energy.mean())
                         if method == "suzuki_chin":
                             estimators = observe_sc(state.q)
@@ -430,8 +431,7 @@ def run_path_integral(config, system, output):
         "temperature_K": None if method == "pigs" else config["temperature_K"],
         "projection_time_au": action.projection_time if method == "pigs" else None,
         "ensemble": "npt" if options["barostat"] is not None else "fixed_cell",
-        **({"physical_converged": False,
-            "sampling_statistics": "bosonic",
+        **({"sampling_statistics": "bosonic",
             "periodic_exchange": config["path_integral"].get("periodic_mode"),
             "barostat_coordinate_scaling": "all_beads" if options["barostat"] is not None else None,
             **({"winding_tolerance": action.winding_tolerance,

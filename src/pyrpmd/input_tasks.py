@@ -10,7 +10,7 @@ import numpy as np
 
 from .input_options import rate_pmf_options
 from .input_fes import fes_method
-from .input_runtime import _steps
+from .input_runtime import _steps, _timestep_source
 from .input_schema import InputError, _SECTIONS, _integer, _positive
 from .units import parse_quantity
 
@@ -39,6 +39,14 @@ def validate_input_preflight(d):
                 table["native"] = bool(value)
             elif value is not None and not (isinstance(value, str) and value == "required"):
                 raise InputError(f"{label} must be a boolean, None or 'required'")
+    sampling = d.get("sampling", {})
+    parameters = sampling.get("thermostat_params", {})
+    if "rng" in parameters:
+        rng = parameters["rng"]
+        if not isinstance(rng, str) or rng not in ("mt19937_64", "philox-v1"):
+            raise InputError("sampling.thermostat_params.rng must be mt19937_64 or philox-v1")
+        if sampling.get("engine") != "native":
+            raise InputError("sampling.thermostat_params.rng requires sampling.engine='native'")
 
 
 def validate_task_sections(d):
@@ -52,13 +60,22 @@ def validate_task_sections(d):
     engine = d.get("sampling", {}).get("engine", "legacy")
     if engine not in ("legacy", "native", "torch"):
         raise InputError("sampling.engine must be legacy, native or torch")
-    if engine == "torch" and not materials:
-        raise InputError("sampling.engine='torch' requires task='pimd' or 'diffusion'")
+    if engine == "torch" and not materials and task != "rate":
+        raise InputError("sampling.engine='torch' requires task='pimd', 'diffusion' or 'rate'")
+    if engine == "torch" and task == "rate":
+        from .potentials.torch_workflow import validate_workflow_torch_provider_spec
+
+        try:
+            validate_workflow_torch_provider_spec(
+                d.get("potential"), context="sampling.engine='torch' rate workflow"
+            )
+        except ValueError as error:
+            raise InputError(str(error)) from error
     if engine != "torch" and any(key in d.get("sampling", {}) for key in ("device", "normal_mode_layout")):
         raise InputError("sampling.device/normal_mode_layout require sampling.engine='torch'")
     native_pimd = engine == "native"
-    if native_pimd and task != "pimd":
-        raise InputError("sampling.engine='native' currently requires task='pimd'")
+    if native_pimd and task not in ("pimd", "diffusion"):
+        raise InputError("sampling.engine='native' requires task='pimd' or task='diffusion'")
     if "diffusion" in d and task != "diffusion":
         raise InputError("[diffusion] requires task='diffusion'")
     if "electronic_friction" in d and task != "diffusion":
@@ -88,10 +105,10 @@ def validate_task_sections(d):
         raise InputError("[metadynamics] requires fes.method='metadynamics' or rate.pmf.method='metadynamics'")
     if "opes" in d and method != "opes" and rate_pmf_method != "opes":
         raise InputError("[opes] requires fes.method='opes' or rate.pmf.method='opes'")
-    for name in ("abf", "eabf", "steered"):
+    for name in ("abf", "eabf", "steered", "ves"):
         if name in d and method != name:
             raise InputError(f"[{name}] requires fes.method='{name}'")
-    if method in ("abf", "eabf", "steered") and any(
+    if method in ("abf", "eabf", "steered", "ves") and any(
         name in d for name in ("reaction", "collision", "outcomes", "rate", "recrossing")
     ):
         raise InputError(f"{method} does not accept reaction, collision or rate settings")
@@ -111,6 +128,8 @@ def validate_task_sections(d):
         raise InputError("Adaptive umbrellas require task='fes' or task='rate'")
     if "replica_exchange" in d and (task != "fes" or method != "umbrella"):
         raise InputError("[replica_exchange] requires task='fes'")
+    if "tempering" in d and task not in ("pimd", "fes"):
+        raise InputError("[tempering] requires task='pimd' or task='fes'")
     if method in ("metadynamics", "opes"):
         analysis = d.setdefault("analysis", {})
         analysis.setdefault("method", "kde" if method == "opes" else "bias_estimate")
@@ -166,7 +185,22 @@ def validate_task_sections(d):
     return materials, native_pimd, source_pmf
 
 
-def resolve_reaction(d, system):
+def evaluate_reaction_electronic(reaction, temperature, system=None):
+    """Evaluate ``reaction.electronic`` at one temperature (kelvin).
+
+    Reactant entries are checked against ``reaction.fragments`` or, when the
+    reaction table defines none (as for dRPMD), the resolved system fragments.
+    """
+    from .electronic_partition import ElectronicModel
+
+    fragments = reaction.get("fragments", reaction.get("reactant_fragments"))
+    if not fragments and system is not None:
+        fragments = getattr(system, "fragments", None)
+    count = len(fragments) if isinstance(fragments, (list, tuple)) and fragments else None
+    return ElectronicModel.from_mapping(reaction["electronic"], reactant_count=count).evaluate(temperature)
+
+
+def resolve_reaction(d, system, temperature=None):
     reaction = deepcopy(d.get("reaction", {}))
     if d["task"] == "rate":
         from .workflows.prepare import preparation_options
@@ -175,6 +209,17 @@ def resolve_reaction(d, system):
             preparation_options(reaction)
         except (ValueError, TypeError) as error:
             raise InputError(str(error)) from error
+    if "electronic" in reaction:
+        if "electronic_weight" in reaction:
+            raise InputError("Give either reaction.electronic_weight or [reaction.electronic], not both")
+        if temperature is None:
+            raise InputError("[reaction.electronic] needs a thermal temperature; state-selected ensembles have none")
+        try:
+            evaluated = evaluate_reaction_electronic(reaction, temperature, system)
+        except (ValueError, TypeError, OverflowError) as error:
+            raise InputError(f"reaction.electronic: {error}") from error
+        reaction["electronic_weight"] = evaluated["electronic_weight"]
+        reaction["electronic_weight_model"] = evaluated
     ew = float(reaction.get("electronic_weight", 1.0))
     if not math.isfinite(ew) or ew < 0:
         raise InputError("electronic_weight must be finite and nonnegative")
@@ -254,7 +299,8 @@ def resolve_collision(d, system, sys_spec, runtime, *, selected):
             collision.get("trajectories", 4), "collision.trajectories"
         )
         collision["max_steps"] = _steps(
-            collision, "max_steps", "max_time", "100 fs", dt
+            collision, "max_steps", "max_time", "100 fs", dt,
+            section="collision", timestep=_timestep_source(d)
         )
         if collision["sampling"] == "fixed_energy":
             if "energy" not in collision:
@@ -267,7 +313,8 @@ def resolve_collision(d, system, sys_spec, runtime, *, selected):
             "outcomes.exit_distance",
         )
         outcomes["persistence_steps"] = _steps(
-            outcomes, "persistence_steps", "persistence", "1 fs", dt
+            outcomes, "persistence_steps", "persistence", "1 fs", dt,
+            section="outcomes", timestep=_timestep_source(d)
         )
         outcomes["check_interval"] = _integer(
             outcomes.get("check_interval", 1), "outcomes.check_interval"
@@ -345,6 +392,10 @@ def validate_workflow(resolved, system, *, materials, source_pmf):
             from .workflows.replica_exchange import exchange_options
 
             exchange_options(resolved, system)
+        if "tempering" in resolved:
+            from .workflows.tempering import validate_tempering
+
+            validate_tempering(resolved, system)
         if source_pmf:
             from .workflows.surface_source import source_context
             source_context(resolved, system, verify=True)

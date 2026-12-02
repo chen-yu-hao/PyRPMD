@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 import numpy as np
+from ..warm_start import initial_ring
 
 from ..analysis.metadynamics import bias_fes
 from ..bias import CompositeBias
@@ -20,9 +21,13 @@ from ..units import parse_quantity
 from .common import _fingerprint, fingerprint_matches, write_json
 from .metadynamics import resolve_metadynamics, resolve_walls
 from .sampling import legacy_metadynamics_sampling, validate_andersen_schedule
+from .biased_sampling import supersede_failure
+from ._walker_failures import record_walker_failure, walker_failure_path
 
 
 KIND = "PyRPMD.shared-metadynamics.v1"
+MPI_KIND = "PyRPMD.shared-metadynamics.mpi.v1"
+ASYNC_KIND = "PyRPMD.shared-metadynamics.async-walker.v1"
 
 
 def validate_shared(config, options):
@@ -154,6 +159,15 @@ def _analyze(config, system, output, cv, options, saved, return_data):
 
 
 def run_shared_metadynamics(config, system, output, *, return_data=False):
+    selected = config.get("metadynamics", {}).get("walkers_mode", "serial")
+    if selected == "mpi-sync":
+        from ._distributed_meta_mpi import _run_mpi
+        return _run_mpi(config, system, output, return_data=return_data)
+    if selected == "async-files":
+        from ._distributed_meta_async import _run_async
+        return _run_async(config, system, output, return_data=return_data)
+    if selected != "serial":
+        raise ValueError("metadynamics.walkers_mode must be serial, mpi-sync or async-files")
     cv, _, options = resolve_metadynamics(config, system)
     walkers = validate_shared(config, options)
     path = Path(output) / "checkpoints" / "shared_metadynamics.npz"
@@ -176,7 +190,7 @@ def run_shared_metadynamics(config, system, output, *, return_data=False):
                 dyn._check_fixed(state.q, state.p)
                 dyn.rng.bit_generator.state = rng
         else:
-            states = [State(np.repeat(system.geometry[None],config["beads"],axis=0),dyn.sample_momenta()) for dyn in dynamics]
+            states = [State(initial_ring(config, system),dyn.sample_momenta()) for dyn in dynamics]
             bias, elapsed = _bias(cv,config,options), 0
             saved = dict(samples=[],sample_steps=[],sample_bias=[],configurations=[])
         walls = resolve_walls(config,system)
@@ -214,12 +228,19 @@ def run_shared_metadynamics(config, system, output, *, return_data=False):
                 before = np.asarray(bias.physical_energy(values)) if record else None
                 if deposit:
                     bias.deposit_walkers(values,step=states[0].step,time=states[0].time)
-            except BaseException:
+            except BaseException as error:
                 states=previous
                 for dyn,state_rng in zip(dynamics,rng):
                     dyn.rng.bit_generator.state=state_rng
                 bias.truncate_history(count)
                 save()
+                for walker, (dyn, state) in enumerate(zip(dynamics, states)):
+                    record_walker_failure(
+                        output, "metadynamics", "serial", walker, dyn, cv, error,
+                        state=state, elapsed=elapsed,
+                        samples=[row[walker] for row in saved["samples"]],
+                        options=options, checkpoint=path,
+                        bias_state=lambda: {"hill_count": bias.hill_count})
                 raise
             elapsed+=1
             if record:
@@ -231,11 +252,25 @@ def run_shared_metadynamics(config, system, output, *, return_data=False):
             if elapsed % config.get("output",{}).get("checkpoint_steps",1000) == 0:
                 save()
         save()
+        for walker in range(walkers):
+            supersede_failure(
+                walker_failure_path(output, "metadynamics", "serial", walker),
+                checkpoint=path, elapsed_steps=elapsed)
     saved=_read(config,system,output,cv,options)
     return _analyze(config,system,output,cv,options,saved,return_data)
 
 
 def reanalyze_shared_metadynamics(config, system, output, *, return_data=False):
+    selected = config.get("metadynamics", {}).get("walkers_mode", "serial")
+    if selected != "serial":
+        cv, _, options = resolve_metadynamics(config, system)
+        if selected == "mpi-sync":
+            from ._distributed_meta_mpi import reanalyze_mpi
+            return reanalyze_mpi(config, system, output, cv, options, return_data=return_data)
+        if selected == "async-files":
+            from ._distributed_meta_async_io import _collect_async
+            return _collect_async(config, system, output, cv, options, return_data=return_data)
+        raise ValueError("metadynamics.walkers_mode must be serial, mpi-sync or async-files")
     cv,_,options=resolve_metadynamics(config,system)
     saved=_read(config,system,output,cv,options)
     return _analyze(config,system,output,cv,options,saved,return_data)

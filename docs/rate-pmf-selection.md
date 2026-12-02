@@ -17,19 +17,86 @@ recrossing trajectories remain part of the same rate calculation.
 reconstruction. UI and MBAR both use umbrella samples. A raw MetaD bias
 estimate or OPES KDE is not accepted as a rate PMF.
 
+## Umbrella sampling does not select the rate estimator
+
+For a UI rate, select the estimator only once:
+
+```toml
+[rate.pmf]
+method = "umbrella"
+estimator = "ui"
+
+[rate.pmf.analysis]
+bootstrap = 40
+```
+
+Do not add `analysis.method="mbar"` or `analysis.method="ui"` to select the
+rate PMF. New umbrella sampling stages do not inject an `analysis.method`.
+Historical explicit `"mbar"` settings remain accepted for compatibility and
+never override `rate.pmf.estimator`; existing saved stage inputs are read
+without rewriting them. The legacy `rate.pmf_method` selector remains supported.
+Generic `task="fes"` still uses its own `analysis.method="mbar"` contract.
+
+The umbrella sampler produces resumable streams. Rate analysis then performs
+the selected estimate and its paired-endpoint bootstrap. UI still uses one
+MBAR fit for the existing overlap and empirical-support diagnostics; that fit
+is not the UI PMF estimator and does not run a separate FES bootstrap. MBAR
+rates reuse their selected fit for those diagnostics instead of solving a
+preliminary production FES first. Adaptive pilots continue to evaluate overlap
+when choosing windows; only their frozen, independent production streams enter
+the final rate analysis.
+
+`umbrella/fes.h5`, the canonical `umbrella/fes.*` files and
+`umbrella/summary.json` remain available, now written by rate analysis. They
+contain samples and point-estimate MBAR diagnostics, **not a second uncertainty
+estimate**: their bootstrap count is zero and their errors are unavailable.
+The metadata records `analysis_owner="rate"` and the selected `rate_estimator`.
+Use `rate_pmf.*` for the selected UI/MBAR curve and barrier uncertainty. Resume
+and fixed-window production extension use the same split; sampling clocks,
+checkpoint identities, flux measure and overlap rejection are unchanged.
+
+### Gaussian UI model-bias check (issue #170)
+
+UI remains the compatibility default, not a recommended unqualified quantitative
+estimator. Its Gaussian approximation can overestimate the barrier when the
+biased distributions are broad or skewed; a small UI bootstrap error captures
+sampling uncertainty **but not** this model bias. Prefer
+`rate.pmf.estimator = "mbar"` for quantitative work, or demonstrate convergence
+by narrowing the windows while maintaining overlap.
+
+Every completed UI analysis reuses the **existing, zero-bootstrap histogram MBAR
+point estimate** from its overlap/support diagnostics. If both endpoints and
+the entire interval between them are supported and the histogram bins are
+narrower than half the smallest harmonic thermal width, it compares the two
+barriers at the **same fixed dividing surface**. A discrepancy larger than
+`max(UI barrier standard error, 0.1 k_B T)` produces a specific warning
+reporting both barriers and their difference. This is a conservative
+*diagnostic*, not a hypothesis test or a second error bar: finite-bin MBAR also
+has discretization and sampling error. To avoid silently changing existing
+rate semantics, the warning does **not** automatically replace or suppress
+the UI rate. If the comparison is unsupported or too coarsely binned, a separate
+warning identifies why it was unavailable; it never extrapolates missing bins.
+
+The structured `rate_pmf.json` field `ui_mbar_comparison` records the result,
+threshold, support reason and estimated UI/MBAR QTST ratio. `window_moments`
+records each stream's mean, standard deviation, skewness, excess kurtosis and
+thermal width to localize problematic Gaussian windows. There is no extra MBAR
+fit, bootstrap, or change to the sampling measure.
+
 ## Start with a complete example
 
-The three examples use the existing analytic teaching PES and TS:
+The four example variants use the existing analytic teaching PES and TS:
 
 ```bash
 pyrpmd validate examples/rate/pmf_umbrella.inp --check-pes
+pyrpmd validate examples/rate/pmf_umbrella_mbar.inp --check-pes
 pyrpmd validate examples/rate/pmf_metadynamics.inp --check-pes
 pyrpmd validate examples/rate/pmf_opes.inp --check-pes
 
 pyrpmd run examples/rate/pmf_umbrella.inp --output runs/rate-umbrella
 ```
 
-Select either of the other input files in the same `run` command to exercise
+Select any of the other input files in the same `run` command to exercise
 that method. These are short input/workflow pilots, not a physical H + H2
 benchmark or a convergence prescription. In particular, a short enhanced
 sampling run can leave the reactant reference or barrier unsupported; that
@@ -68,7 +135,7 @@ replicas = 2
 start = -0.05
 stop = 1.10
 count = 47
-kappa = "0.16 hartree"
+force_constant = 0.1
 
 [rate.pmf.analysis]
 bins = 80
@@ -207,6 +274,70 @@ uncertainty contract.
 `analysis.ranges` defines histogram support and does not apply a confining
 wall. RPMDrate xi can be singular outside its reaction corridor, so global
 exploration and the stationary sampling domain need system-specific checks.
+
+## Support, weight and stream gates
+
+A histogram PMF exists only at bin **centers**. With `analysis.ranges=[[-0.1,1.1]]`
+and `bins=240`, the last center is 1.0975, not 1.1. Input preflight therefore
+rejects a reference (ξ=0), `rate.dividing_surface` or `rate.pmf_search_range`
+endpoint outside `[first_center, last_center]`, reports both ranges and the
+required edge, and never clips 1.1 to 1.0975. A search endpoint exactly on a
+center or on an interior edge is accepted. When `analysis.ranges` is omitted
+(data-dependent binning), the same classification is reported at analysis time.
+
+`rate_pmf.json` persists the resolved binning and support in
+`support.histogram` (edges, centers, first/last center, width),
+`support.search_endpoints` (`on_center`, `between_centers`,
+`outside_histogram_centers` or `masked`, with brackets and masked intervals),
+`support.reference_endpoint` and `support.dividing_surface_endpoint`.
+
+MBAR rate histograms accumulate bin mass with log-sum-exp from normalized log
+weights, so tiny nonzero weights no longer underflow into masked/NaN bins.
+`weight_diagnostics` reports the global Kish ESS, per-stream ESS and weight
+fraction, endpoint-bin ESS, the maximum normalized weight and the log-weight
+span. Log-domain arithmetic only recovers a **diagnostic** curve; the rate stays
+gated:
+
+| Gate | Default | Option (`[rate]`) | Failure status |
+| --- | --- | --- | --- |
+| Global Kish weight ESS (collapse alarm) | ≥ 2 | `pmf_min_weight_ess` | `weight_ess_collapse` |
+| Reference/dividing-surface bin ESS | ≥ 2 | `pmf_min_endpoint_ess` | `endpoint_weight_ess_collapse` |
+| Stream mean within N bias widths `1/sqrt(beta K)` of its center | N = 20 | `pmf_max_window_displacement` | `umbrella_stream_anomaly` |
+| Final centroid on the regular branch `s0-s1>0` of RPMDrate ξ | always | — | `umbrella_stream_anomaly` |
+| Adaptive umbrella: frozen-production overlap, per-window ESS and coverage | adaptive targets | `[adaptive_umbrella]` | `adaptive_production_targets_not_met` |
+
+The global ESS of unbiased umbrella weights is small even for healthy data,
+because edge-window weights grow like `exp(beta K (xi-c)^2/2)`; its floor only
+rejects collapse onto one or two frames. The endpoint-bin ESS measures the
+support that enters the barrier. Set a gate to `"off"` only for a deliberate
+diagnostic. A failed gate gives
+`ready=false`, `status="unsupported_pmf"`, `curve_role="diagnostic_only"`,
+`k_qtst=null` and no recrossing; any would-be barrier appears only as
+`diagnostic_free_energy_barrier_hartree`. `rate_pmf.npz` carries
+`diagnostic_only=true` and `log_density`. `gates` lists every check.
+
+A displaced or wrong-branch stream also writes `umbrella_stream_anomalies.json`
+(center, stiffness, mean, width, displacement in σ, bias at the mean in
+kcal/mol, recomputed final-centroid ξ, s0, s1 and branch, plus checks). Past
+the singular surface `s0=s1`, RPMDrate ξ jumps to −∞ and then returns toward
+~1/3 along the product channel, so a window centered at ξ=1.1 can report
+ξ≈0.4–0.7 with an enormous bias energy and a weak restoring force. Continuing
+such a stream is not a convergence remedy.
+
+Adaptive pilots only select windows. Even when every pilot target was met, the
+rate requires the frozen production to meet `target_overlap`,
+`min_effective_samples` and any declared coverage.
+
+### Failed biased histories
+
+Umbrella windows, WT-MetaD and OPES histories write
+`failures/<history>.json` when propagation or the PES fails (for BKMP2, any
+pair distance below 0.2 bohr). The record holds the error, the last committed
+step/time/elapsed clock, timestep, minimum bead and centroid pair distances,
+centroid CV, last recorded CV, bias state (hills or kernels), native/Python
+propagation counters and the saved checkpoint. `rate_pmf.json` is then written
+with `status="sampling_incomplete"` and all failed histories, and the run
+raises. Completed histories are never selected to form a PMF.
 
 ## Reuse an external PMF
 

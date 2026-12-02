@@ -51,7 +51,7 @@ cell row is a lattice vector, with `r = s @ cell`; see [Periodic structures](per
 A potential returns the **physical potential energy and forces** of each bead. The propagator adds
 the ring springs, the bead scaling and any bias. Units, error handling and the optional virial are
 specified in the
-[potential interface specification](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/potentials.md) *(partly Chinese)*.
+[potential interface specification](potentials.md).
 
 ## The ring-polymer Hamiltonian
 
@@ -251,7 +251,8 @@ separately from confidence intervals.
 The [input defaults](input.md#defaults) are short starting budgets. In particular, P=32, a
 0.1 fs time step, 1 ps adaptive production, ESS 20 and 20 bootstrap draws do not specify an
 accuracy for an unknown reaction or material. `preset="production"` does not establish
-convergence. Adaptive placement holds the umbrella stiffness fixed, refines the supplied domain,
+convergence. Adaptive placement refines the supplied domain and optionally
+tunes each window's spring using `adapt_stiffness=true`,
 then discards the pilot data and starts separately equilibrated production with a new seed.
 It cannot discover unspecified basins or certify slow variables outside the selected CVs.
 
@@ -314,8 +315,9 @@ sets, not universal precision guarantees. See also the
 [OpenMM RPMD guide](https://docs.openmm.org/latest/userguide/library/09_rpmd_plugin.html) for bead
 convergence and the distinction between equilibrium path integrals and approximate real-time RPMD.
 
-Summaries carry `converged` or `physical_converged`, which stay `false` for a single run; PCET also
-reports `numerical_convergence` and `physical_applicability_unverified`. The
-[scientific conventions](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/science.md) *(Chinese)*,
-the [MBAR rate PMF](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/mbar-rate-pmf.md) *(Chinese)*
+Summaries carry task-specific convergence diagnostics; a single run does not
+certify the full scientific study. PCET also reports `numerical_convergence` and
+`physical_applicability_unverified`. The
+[scientific conventions](#free-energy-measures-and-rate-normalization),
+the [MBAR rate PMF](../rate-pmf-selection.md)
 and the task topics give the theory, implementation and method sources.

@@ -39,7 +39,7 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             "pyrpmd._native",
             ["native/cayley.cpp"],
             language="c++",
-            depends=["native/ring_fft.h", "native/fused.hpp", "native/propagation.h", "native/cv_core.hpp", "native/fixed_atoms.hpp", "native/builtin_pes.hpp", "native/include/pyrpmd/pes_api_v1.h"],
+            depends=["native/ring_fft.h", "native/fused.hpp", "native/propagation.h", "native/centroid_friction.h", "native/cv_core.hpp", "native/fixed_atoms.hpp", "native/builtin_pes.hpp", "native/include/pyrpmd/pes_api_v1.h"],
             extra_compile_args=compile_args,
             extra_link_args=link_args,
         )
@@ -49,7 +49,7 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             "pyrpmd._thermal",
             ["native/thermal.cpp"],
             language="c++",
-            depends=["native/thermal.hpp", "native/ring_fft.h", "native/include/pyrpmd/pes_api_v1.h", "native/include/pyrpmd/thermal_pes.h"],
+            depends=["native/thermal.hpp", "native/philox.h", "native/ring_fft.h", "native/include/pyrpmd/pes_api_v1.h", "native/include/pyrpmd/thermal_pes.h"],
             extra_compile_args=compile_args,
             extra_link_args=link_args,
         )
@@ -63,12 +63,24 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             extra_link_args=link_args,
         )
     )
+    extensions.append(
+        Extension(
+            "pyrpmd._subspace",
+            ["native/subspace.cpp"],
+            language="c++",
+            depends=["native/ring_fft.h"],
+            extra_compile_args=compile_args,
+            extra_link_args=link_args,
+        )
+    )
+    extensions.append(Extension("pyrpmd._mbar", ["native/mbar.cpp"], language="c++",
+                                extra_compile_args=compile_args, extra_link_args=link_args))
 setup(
     ext_modules=extensions,
     license_files=["LICENSE", "THIRD_PARTY_NOTICES.md", "native/thermal-NOTICE.md",
                    "src/pyrpmd/potentials/_licenses/chempotpy-APACHE-2.0.txt"],
     data_files=[
-        ("include/pyrpmd", ["native/include/pyrpmd/pes_api_v1.h", "native/include/pyrpmd/pes_api_v2.h", "native/include/pyrpmd/thermal_pes.h"]),
+        ("include/pyrpmd", ["native/include/pyrpmd/pes_api_v1.h", "native/include/pyrpmd/pes_api_v2.h", "native/include/pyrpmd/pes_api_cuda_v1.h", "native/include/pyrpmd/thermal_pes.h"]),
         ("share/pyrpmd/examples", ["native/examples/harmonic_pes.c", "native/examples/periodic_cosine_pes.c"]),
     ],
 )

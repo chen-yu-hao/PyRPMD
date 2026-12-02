@@ -23,7 +23,11 @@ listed in [trajectory batching](batched-dynamics.md). For example, eight
 replicas, two trajectory workers and batch size four schedule two groups of
 four replicas. This keeps eight independent trajectories; adding workers or batch
 slots does not increase that count. Cross-trajectory batching requires
-`bead_workers=1` and a provider with an independent-frame contract.
+`bead_workers=1` and a provider with an independent-frame contract. The native
+ONNX provider used by JaxPIP satisfies that contract; in GPU mode its requests
+are submitted as `[K*P,N,3]`, where `P` is the bead count and `K` is the number
+of live trajectories in the worker group. Use `loop_backend="auto"` or
+`"python"` for this path.
 
 `threads_per_rank` controls compiled OpenMP dynamics kernels and requires an actual
 OpenMP-enabled build. Local task batches use `threadpoolctl` to limit loaded BLAS
@@ -199,10 +203,20 @@ a collision trajectory. Requested N is the total for the whole job: the first
 production thermostat is disabled.
 
 Parent RNG streams derive from the global seed and parent ID; collision sampling
-streams derive from the global trajectory ID. Checkpoints atomically save parent
-q/p, RNG, thermalization progress, pending child, child q/p, classification persistence
-and completion records. Completed trajectories are counted once after interruption;
-resuming a terminal checkpoint does not advance an extra step.
+streams derive from the global trajectory ID. Each `checkpoints/parent-*.npz`
+contains the parent q/p, RNG, thermalization progress, pending child, a compact
+trajectory allocation, and a committed record count plus digest. Completed
+trajectory records are appended to `checkpoints/parent-*.records.jsonl`; the
+checkpoint authenticates the committed prefix and discards any uncommitted tail
+after a crash. Existing v1 parent checkpoints with embedded records migrate on
+resume. Per-trajectory launches, classification persistence and propagation
+checkpoints remain separate. Completed trajectories are counted once after
+interruption; resuming a terminal checkpoint does not advance an extra step.
+
+The on-disk `results/summary.json` contains aggregate counts, rates and
+uncertainty intervals, not the full trajectory list. Complete metadata is in
+`results/trajectories.csv` (nested fields are JSON-encoded cells). The
+`run_drpmd` Python return value still includes `records` for compatibility.
 
 With explicit `sampling.parents`, CPU workers or MPI G/B layouts can change while
 preserving parent ownership and physical settings. If omitted, `parents` defaults to
