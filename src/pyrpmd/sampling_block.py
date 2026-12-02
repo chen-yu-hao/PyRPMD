@@ -17,9 +17,12 @@ from .block_propagation import (
     PropagationError,
     bias_descriptors,
     cv_descriptors,
+    _endpoint_force,
+    _pure_bias,
     _stateless_provider,
 )
-from .propagation import NativeUnavailableError
+from .dynamics import Dynamics as _Dynamics
+from .propagation import NativeUnavailableError, _original_methods
 from .potentials.native import descriptor_binding
 from .potentials._builtin_native import resolve_native_binding
 # Shared pre-drawn noise budget (R6), defined once by the momentum-refresh planner.
@@ -27,6 +30,10 @@ from .momentum_refresh import MAX_PREDRAWN_BYTES
 
 
 MAX_SAMPLING_STEPS = 4096
+_SAMPLING_STEP_METHODS = {
+    "sample_step": _Dynamics.sample_step,
+    "trpmd_step": _Dynamics.trpmd_step,
+}
 
 
 def _mask(observe, steps):
@@ -76,8 +83,8 @@ def _sampling_parameters(dynamics, thermostat, gamma_centroid, friction_scale, m
 
 def _eligibility(dynamics, bias, cv):
     """Return native objects without consuming RNG or changing state."""
-    from .dynamics import (CayleyIntegrator, Dynamics, _PILE_DYNAMICS_METHODS,
-                           _PILE_INTEGRATOR_METHODS)
+    from .dynamics import (CayleyIntegrator, Dynamics, _BLOCK_DYNAMICS_METHODS,
+                           _PILE_DYNAMICS_METHODS, _PILE_INTEGRATOR_METHODS)
 
     if dynamics.loop_backend == "python":
         raise NativeUnavailableError("explicit Python loop backend")
@@ -95,6 +102,9 @@ def _eligibility(dynamics, bias, cv):
     if not all(name not in dynamics.__dict__ and getattr(Dynamics, name, None) is original
                for name, original in _PILE_DYNAMICS_METHODS.items()):
         raise NativeUnavailableError("custom sampling methods require the Python path")
+    if ("energy" in dynamics.__dict__
+            or getattr(Dynamics, "energy", None) is not _BLOCK_DYNAMICS_METHODS["energy"]):
+        raise NativeUnavailableError("custom energy method requires the Python path")
     if not all(name not in kernel.__dict__ and getattr(CayleyIntegrator, name, None) is original
                for name, original in _PILE_INTEGRATOR_METHODS.items()):
         raise NativeUnavailableError("custom sampling integrator methods require the Python path")
@@ -155,10 +165,85 @@ def _redraw(dynamics, shape, scale, count):
         _draw_noise(dynamics, shape, scale)
 
 
+def _fast_python_sampling_supported(dynamics, bias):
+    """Whether the Python sampling block can reuse endpoint force/energy safely."""
+    from .dynamics import (
+        CayleyIntegrator,
+        Dynamics,
+        _BLOCK_DYNAMICS_METHODS,
+        _BLOCK_INTEGRATOR_METHODS,
+        _PILE_DYNAMICS_METHODS,
+        _PILE_INTEGRATOR_METHODS,
+    )
+
+    if (type(dynamics) is not Dynamics
+            or getattr(dynamics, "bond_constraints", ())
+            or (getattr(dynamics, "plan", None) is not None and dynamics.plan.active)
+            or getattr(dynamics.plan, "sampling_integrator", None) is not None
+            or getattr(dynamics, "force_splitting", None) is not None
+            or getattr(dynamics, "_sampling_compositions", None)):
+        return False
+    kernel = dynamics.integrator
+    if type(kernel) is not CayleyIntegrator:
+        return False
+    if (not _original_methods(dynamics, _BLOCK_DYNAMICS_METHODS)
+            or not _original_methods(dynamics, _PILE_DYNAMICS_METHODS)
+            or not _original_methods(dynamics, _SAMPLING_STEP_METHODS)
+            or not _original_methods(kernel, _BLOCK_INTEGRATOR_METHODS)
+            or not _original_methods(kernel, _PILE_INTEGRATOR_METHODS)):
+        return False
+    if bias is not None and not _pure_bias(bias):
+        return False
+    return _stateless_provider(dynamics)
+
+
+def _ring_energy_from_potential(dynamics, q, p, potential_energy, bias_energy=None):
+    """Match Dynamics.energy() reduction order without re-evaluating the PES."""
+    energy = float(potential_energy)
+    energy += float(np.sum(p * p / (2 * dynamics.masses[None, :, None])))
+    dq = q - np.roll(q, -1, axis=0)
+    energy += float(
+        0.5
+        * (dynamics.nbeads / dynamics.beta) ** 2
+        * np.sum(dynamics.masses[None, :, None] * dq * dq)
+    )
+    if bias_energy is not None:
+        energy += float(bias_energy)
+    return energy
+
+
+def _exact_ring_energies(dynamics, energy_states, energy_potentials, count, has_bias):
+    """Reconstruct total energies in exact Dynamics.energy() NumPy order without PES calls."""
+    nbeads = dynamics.nbeads
+    m3 = dynamics.masses[None, :, None]
+    two_m3 = 2.0 * m3
+    pref = 0.5 * (nbeads / dynamics.beta) ** 2
+    work = np.empty_like(energy_states[0, 0])
+    dq = np.empty_like(work)
+    out = np.empty(count, dtype=np.float64)
+    for k in range(count):
+        qk = energy_states[k, 0]
+        pk = energy_states[k, 1]
+        e = float(np.sum(energy_potentials[k, :nbeads]))
+        np.multiply(pk, pk, out=work)
+        np.divide(work, two_m3, out=work)
+        e += float(np.sum(work))
+        np.subtract(qk[:-1], qk[1:], out=dq[:-1])
+        np.subtract(qk[-1], qk[0], out=dq[-1])
+        np.multiply(m3, dq, out=work)
+        np.multiply(work, dq, out=work)
+        e += float(pref * np.sum(work))
+        if has_bias:
+            e += float(energy_potentials[k, nbeads])
+        out[k] = e
+    return out
+
+
 def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
                            gamma_centroid, friction_scale, bias, cv, mask,
                            record_energy, check_energy, record_step_energies,
-                           reason, raise_on_error):
+                           reuse_forces, reason, raise_on_error,
+                           endpoint_potential=None):
     start_step = state.step
     nd = 3 * len(dynamics.masses)
     ncv = 0 if cv is None else int(cv.dimension)
@@ -166,49 +251,176 @@ def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
     step_energies = np.full(steps, np.nan) if record_step_energies else None
     completed = 0
     error = None
-    if check_energy:
-        try:
-            initial = dynamics.energy(state, bias)
-            if not np.isfinite(initial):
-                raise FloatingPointError("nonfinite total ring energy")
-        except Exception as exc:
-            error = f"{type(exc).__name__}: {exc}"
-    for index in range(steps if error is None else 0):
-        q0, p0 = state.q.copy(), state.p.copy()
-        step0, time0 = state.step, state.time
-        rng0 = copy.deepcopy(dynamics.rng.bit_generator.state)
-        try:
-            if thermostat == "trpmd":
-                dynamics.trpmd_step(state, bias, friction_scale=friction_scale, method=method)
-            else:
-                dynamics.sample_step(state, bias, method=method,
-                                     gamma_centroid=gamma_centroid,
-                                     thermostat="pile-l")
-            need_energy = bool(check_energy or record_step_energies
-                               or (record_energy and mask[index]))
-            energy = np.nan
-            if need_energy:
-                energy = float(dynamics.energy(state, bias))
-                if not np.isfinite(energy):
-                    raise FloatingPointError("nonfinite total ring energy")
+
+    if _fast_python_sampling_supported(dynamics, bias):
+        kernel = dynamics.integrator
+        P = dynamics.nbeads
+        dt = dynamics.dt
+        h = 0.5 * dt
+        stochastic = not (thermostat == "trpmd" and (P == 1 or friction_scale == 0.0))
+        fused_sampler = (
+            stochastic and dynamics.loop_backend == "auto"
+            and hasattr(kernel._native, "sample_free")
+            and (P <= 8 or P & (P - 1) == 0)
+        )
+        if fused_sampler:
+            decay, amplitude, scale, fixed = dynamics._pile_coefficients(
+                kernel, gamma_centroid, friction_scale)
+        elif stochastic:
+            if dynamics._cached_normal_modes is None:
+                j = np.arange(P)
+                rows = [np.ones(P) / np.sqrt(P)]
+                freq = [0.0]
+                for k in range(1, (P + 1) // 2):
+                    rows.extend([
+                        np.sqrt(2 / P) * np.cos(2 * np.pi * k * j / P),
+                        np.sqrt(2 / P) * np.sin(2 * np.pi * k * j / P),
+                    ])
+                    freq.extend([2 * P / dynamics.beta * np.sin(np.pi * k / P)] * 2)
+                if P % 2 == 0:
+                    rows.append((-1.0) ** j / np.sqrt(P))
+                    freq.append(2 * P / dynamics.beta)
+                dynamics._cached_normal_modes = (np.asarray(rows), np.asarray(freq))
+            C, freq = dynamics._cached_normal_modes
+            gamma = (2 * friction_scale) * np.asarray(freq)
+            gamma[0] = gamma_centroid
+            c_decay = np.exp(-gamma * dt)
+            c_col = c_decay[:, None, None]
+            noise_amp = np.sqrt(1 - c_decay * c_decay)[:, None, None]
+            py_scale = np.sqrt(dynamics.masses[None, :, None] * P / dynamics.beta)
+
+        force = np.empty_like(state.q)
+        trial_q = np.empty_like(state.q)
+        trial_p = np.empty_like(state.p)
+        force_valid = False
+        pot_e = np.nan
+        bias_e = None
+        for index in range(steps):
+            rng0 = copy.deepcopy(dynamics.rng.bit_generator.state)
+            np.copyto(trial_q, state.q)
+            np.copyto(trial_p, state.p)
+            step0, time0 = state.step, state.time
+            try:
+                next_time = time0 + dt
+                if not np.isfinite(next_time):
+                    raise FloatingPointError("nonfinite integration clock")
+                if not force_valid:
+                    pot_e, bias_e = _endpoint_force(dynamics, trial_q, force, bias)
+                if check_energy and index == 0:
+                    initial = _ring_energy_from_potential(
+                        dynamics, trial_q, trial_p, pot_e, bias_e)
+                    if not np.isfinite(initial):
+                        raise FloatingPointError("nonfinite total ring energy")
+                kernel.kick(trial_p, force, h)
+                if not stochastic:
+                    dynamics._project_fixed(trial_q, trial_p)
+                    kernel.free_step(trial_q, trial_p)
+                    dynamics._project_fixed(trial_q, trial_p)
+                elif fused_sampler:
+                    noise = dynamics.rng.normal(size=trial_p.shape) * scale
+                    if len(dynamics._fixed_indices):
+                        noise[:, dynamics._fixed_indices, :] = 0.0
+                    with kernel._lock:
+                        kernel._native.sample_free(
+                            kernel._context, trial_q, trial_p, noise, decay, amplitude, fixed)
+                    dynamics._project_fixed(trial_q, trial_p)
+                else:
+                    kernel.half_step(trial_q, trial_p)
+                    dynamics._project_fixed(trial_q, trial_p)
+                    pk = np.einsum("kb,bac->kac", C, trial_p)
+                    noise = dynamics.rng.normal(size=trial_p.shape) * py_scale
+                    if len(dynamics._fixed_indices):
+                        noise[:, dynamics._fixed_indices, :] = 0.0
+                    pk = c_col * pk + noise_amp * noise
+                    trial_p[:] = np.einsum("kb,kac->bac", C, pk)
+                    dynamics._project_fixed(trial_q, trial_p)
+                    kernel.half_step(trial_q, trial_p)
+                    dynamics._project_fixed(trial_q, trial_p)
+                pot_e, bias_e = _endpoint_force(dynamics, trial_q, force, bias)
+                kernel.kick(trial_p, force, h)
+                dynamics._project_fixed(trial_q, trial_p)
+                if not np.isfinite(trial_q).all() or not np.isfinite(trial_p).all():
+                    raise FloatingPointError("nonfinite integration state")
+                need_energy = bool(check_energy or record_step_energies
+                                   or (record_energy and mask[index]))
+                energy = np.nan
+                if need_energy:
+                    energy = _ring_energy_from_potential(
+                        dynamics, trial_q, trial_p, pot_e, bias_e)
+                    if not np.isfinite(energy):
+                        raise FloatingPointError("nonfinite total ring energy")
+                if mask[index]:
+                    center = trial_q.mean(axis=0)
+                    momentum = trial_p.mean(axis=0)
+                    value = np.empty(ncv, dtype=float)
+                    if cv is not None:
+                        value[:] = np.asarray(cv.value(trial_q), dtype=float)
+                        if value.shape != (ncv,) or not np.isfinite(value).all():
+                            raise ValueError("CV returned invalid observation")
+                np.copyto(state.q, trial_q)
+                np.copyto(state.p, trial_p)
+                state.step, state.time = step0 + 1, next_time
                 if step_energies is not None:
                     step_energies[index] = energy
-            if mask[index]:
-                center = state.q.mean(axis=0)
-                momentum = state.p.mean(axis=0)
-                value = np.empty(ncv, dtype=float)
-                if cv is not None:
-                    value[:] = np.asarray(cv.value(state.q), dtype=float)
-                    if value.shape != (ncv,) or not np.isfinite(value).all():
-                        raise ValueError("CV returned invalid observation")
-                records.append(np.r_[state.time, energy, center.ravel(), momentum.ravel(), value])
-            completed += 1
-        except Exception as exc:
-            state.q[:], state.p[:] = q0, p0
-            state.step, state.time = step0, time0
-            dynamics.rng.bit_generator.state = rng0
-            error = f"{type(exc).__name__}: {exc}"
-            break
+                if mask[index]:
+                    records.append(np.r_[state.time, energy, center.ravel(), momentum.ravel(), value])
+                if endpoint_potential is not None:
+                    endpoint_potential["potential"] = float(pot_e)
+                    endpoint_potential["bias"] = 0.0 if bias_e is None else float(bias_e)
+                completed += 1
+                force_valid = bool(reuse_forces)
+            except Exception as exc:
+                dynamics.rng.bit_generator.state = rng0
+                if endpoint_potential is not None:
+                    endpoint_potential["exception"] = exc
+                error = f"{type(exc).__name__}: {exc}"
+                break
+    else:
+        if check_energy:
+            try:
+                initial = dynamics.energy(state, bias)
+                if not np.isfinite(initial):
+                    raise FloatingPointError("nonfinite total ring energy")
+            except Exception as exc:
+                error = f"{type(exc).__name__}: {exc}"
+        for index in range(steps if error is None else 0):
+            q0, p0 = state.q.copy(), state.p.copy()
+            step0, time0 = state.step, state.time
+            rng0 = copy.deepcopy(dynamics.rng.bit_generator.state)
+            try:
+                if thermostat == "trpmd":
+                    dynamics.trpmd_step(state, bias, friction_scale=friction_scale, method=method)
+                else:
+                    dynamics.sample_step(state, bias, method=method,
+                                         gamma_centroid=gamma_centroid,
+                                         thermostat="pile-l")
+                need_energy = bool(check_energy or record_step_energies
+                                   or (record_energy and mask[index]))
+                energy = np.nan
+                if need_energy:
+                    energy = float(dynamics.energy(state, bias))
+                    if not np.isfinite(energy):
+                        raise FloatingPointError("nonfinite total ring energy")
+                    if step_energies is not None:
+                        step_energies[index] = energy
+                if mask[index]:
+                    center = state.q.mean(axis=0)
+                    momentum = state.p.mean(axis=0)
+                    value = np.empty(ncv, dtype=float)
+                    if cv is not None:
+                        value[:] = np.asarray(cv.value(state.q), dtype=float)
+                        if value.shape != (ncv,) or not np.isfinite(value).all():
+                            raise ValueError("CV returned invalid observation")
+                    records.append(np.r_[state.time, energy, center.ravel(), momentum.ravel(), value])
+                completed += 1
+            except Exception as exc:
+                state.q[:], state.p[:] = q0, p0
+                state.step, state.time = step0, time0
+                dynamics.rng.bit_generator.state = rng0
+                if endpoint_potential is not None:
+                    endpoint_potential["exception"] = exc
+                error = f"{type(exc).__name__}: {exc}"
+                break
     dynamics.last_step_backend = "python"
     dynamics.propagation_stats["python_steps"] += completed
     reasons = dynamics.propagation_stats["fallback_reasons"]
@@ -226,7 +438,7 @@ def propagate_sampling_block(
     dynamics, state, steps, *, thermostat="pile-l", method=None,
     gamma_centroid=None, friction_scale=1.0, bias=None, cv=None, observe=None,
     record_energy=True, check_energy=False, record_step_energies=False,
-    reuse_forces=None, raise_on_error=True,
+    reuse_forces=None, raise_on_error=True, _endpoint_potential=None,
 ):
     """Advance PILE-L or TRPMD in a transactional native sampling block."""
     if (isinstance(steps, (bool, np.bool_))
@@ -280,7 +492,9 @@ def propagate_sampling_block(
             bias=bias, cv=cv, mask=mask, record_energy=bool(record_energy),
             check_energy=bool(check_energy),
             record_step_energies=bool(record_step_energies),
+            reuse_forces=bool(reuse_forces) if reuse_forces is not None else False,
             reason=reason or "Python sampling fallback", raise_on_error=bool(raise_on_error),
+            endpoint_potential=_endpoint_potential,
         )
 
     kernel, bias_specs, cv_specs, binding = native_plan
@@ -290,13 +504,15 @@ def propagate_sampling_block(
     if bytes_per_step <= 0:
         raise ValueError("invalid sampling state size")
     width = 2 + 2 * nd + ncv
-    # Native energy checking remains in the GIL-free loop.  When an energy is
-    # returned, retain the accepted q/p snapshots so the wrapper can apply the
-    # exact Dynamics.energy NumPy reduction order before exposing the result.
-    need_python_energy = bool(record_step_energies or (record_energy and np.any(mask)))
+    # Reconstruct requested total energies in Python from C++-captured endpoint
+    # (q, p, pes.energies, bias_energy) using NumPy's exact host-ISA reduction
+    # order, guaranteeing bitwise parity with Dynamics.energy() across CPUs
+    # (AVX2/AVX-512/NEON) while performing zero extra PES or bias evaluations.
+    need_exact_energy = bool(record_step_energies or (record_energy and mask.any()))
+    energy_bytes_per_step = (2 * bytes_per_step + (dynamics.nbeads + 1) * 8) if need_exact_energy else 0
     total_bytes_per_step = (bytes_per_step + width * 8
                             + (8 if record_step_energies else 0)
-                            + (2 * bytes_per_step if need_python_energy else 0))
+                            + energy_bytes_per_step)
     if total_bytes_per_step > 256 * 1024**2:
         raise ValueError("sampling block buffers exceed 256 MiB; shorten the block or observations")
     chunk_limit = max(1, min(steps, MAX_PREDRAWN_BYTES // bytes_per_step,
@@ -317,15 +533,22 @@ def propagate_sampling_block(
             noise_block[j] = _draw_noise(dynamics, state.p.shape, scale)
         block_records = np.full((rows, width), np.nan, dtype=np.float64)
         block_step_energies = np.full(chunk, np.nan, dtype=np.float64) if record_step_energies else None
-        energy_states = (np.full((chunk, 2, *state.q.shape), np.nan, dtype=np.float64)
-                         if need_python_energy else None)
+        energy_rows = chunk if record_step_energies else (rows if record_energy else 0)
+        energy_states = (np.empty((energy_rows, 2, *state.q.shape), dtype=np.float64)
+                         if energy_rows > 0 else None)
+        energy_potentials = (np.empty((energy_rows, dynamics.nbeads + 1), dtype=np.float64)
+                             if energy_rows > 0 else None)
+        final_pot = (np.full(2, np.nan, dtype=np.float64)
+                     if _endpoint_potential is not None else None)
         spec = {
             "beta": float(dynamics.beta), "time": float(state.time),
             "cvs": cv_specs, "biases": bias_specs,
             "record_energy": bool(record_energy), "check_energy": bool(check_energy),
             "reuse_forces": bool(reuse_forces) if reuse_forces is not None else False,
             "step_energies": block_step_energies if block_step_energies is not None else None,
-            "energy_states": energy_states if energy_states is not None else None,
+            "energy_states": energy_states,
+            "energy_potentials": energy_potentials,
+            "final_potential_energies": final_pot,
         }
         try:
             with binding.acquire() as descriptor, kernel._lock:
@@ -337,27 +560,18 @@ def propagate_sampling_block(
             completed, written = int(completed), int(written)
             if completed < 0 or completed > chunk or written < 0 or written > rows:
                 raise RuntimeError("native sampling block returned an invalid prefix")
-            if energy_states is not None and completed:
-                from .dynamics import State
-                observed_row = 0
-                for index in range(completed):
-                    if not (record_step_energies or chunk_mask[index]):
-                        continue
-                    snapshot = State(
-                        energy_states[index, 0], energy_states[index, 1],
-                        state.step + index + 1,
-                        time0 + (index + 1) * dynamics.dt,
-                    )
-                    exact_energy = float(dynamics.energy(snapshot, bias))
-                    if not np.isfinite(exact_energy):
-                        raise FloatingPointError("nonfinite total ring energy")
-                    if block_step_energies is not None:
-                        block_step_energies[index] = exact_energy
-                    if chunk_mask[index] and record_energy:
-                        block_records[observed_row, 1] = exact_energy
-                        observed_row += 1
-            if block_step_energies is not None and all_step_energies is not None:
-                all_step_energies[completed_total:completed_total + completed] = block_step_energies[:completed]
+            if final_pot is not None and completed and np.isfinite(final_pot[0]):
+                _endpoint_potential["potential"] = float(final_pot[0])
+                _endpoint_potential["bias"] = float(final_pot[1])
+            if record_step_energies and completed and energy_states is not None:
+                exact = _exact_ring_energies(
+                    dynamics, energy_states, energy_potentials, completed, bias is not None)
+                all_step_energies[completed_total:completed_total + completed] = exact
+                if record_energy and written:
+                    block_records[:written, 1] = exact[chunk_mask[:completed].astype(bool)]
+            elif record_energy and written and energy_states is not None:
+                block_records[:written, 1] = _exact_ring_energies(
+                    dynamics, energy_states, energy_potentials, written, bias is not None)
             if written:
                 records.append(block_records[:written].copy())
             state.step += completed

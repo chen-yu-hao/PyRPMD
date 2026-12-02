@@ -173,7 +173,7 @@ private:
         std::fill(centroid_q.begin(),centroid_q.end(),0.);
         std::fill(centroid_p.begin(),centroid_p.end(),0.);
         std::fill(centroid_f.begin(),centroid_f.end(),0.);
-        if(fft.radix2&&l>=32768){
+        if(l>=32768){
             // Each freedom still sums beads in order, including subnormals
             // in builds which enable fused multiply-add instructions.
             parallel_for((d+255)/256,[&](size_t block){
@@ -189,7 +189,7 @@ private:
         std::fill(centroid_q.begin(),centroid_q.end(),0.);
         // Preserve the divide-then-add order used by means(), not NumPy's
         // sum-then-divide. No unused momentum or force moments are evaluated.
-        if(fft.radix2&&l>=32768){
+        if(l>=32768){
             parallel_for((d+255)/256,[&](size_t block){
                 const size_t begin=block*256,end=std::min(begin+256,d);
                 for(size_t k=0;k<c.beads;++k)for(size_t j=begin;j<end;++j)
@@ -619,11 +619,27 @@ private:
         if(nm&&!modes_ready)from_modes(pn,s.p);
         if(!modes_ready)for(size_t i=0;i<l;++i)if(!active(i%d))s.p[i]=0.;
     }
-    Mat stress_volume(){
-        means();Mat v{};
+    Mat stress_volume(bool means_ready=false){
+        if(!means_ready)means();
+        Mat v{};
         for(size_t k=0;k<c.beads;++k)for(int i=0;i<9;++i)v[i]+=s.virial[9*k+i];
-        for(size_t k=0;k<c.beads;++k)for(size_t atom=0;atom<c.atoms;++atom)for(int i=0;i<3;++i)for(int j=0;j<3;++j)
-            v[3*i+j]-=(s.q[k*d+3*atom+i]-centroid_q[3*atom+i])*s.force[k*d+3*atom+j];
+        if(l>=32768){
+            // Fixed per-bead reduction order is bitwise identical across thread counts.
+            partial_sums.resize(9*c.beads);
+            parallel_for(c.beads,[&](size_t k){
+                double local[9]{};
+                const size_t base=k*d;
+                for(size_t atom=0;atom<c.atoms;++atom)for(int i=0;i<3;++i){
+                    const double dq=s.q[base+3*atom+i]-centroid_q[3*atom+i];
+                    for(int j=0;j<3;++j)local[3*i+j]+=dq*s.force[base+3*atom+j];
+                }
+                for(int idx=0;idx<9;++idx)partial_sums[9*k+idx]=local[idx];
+            });
+            for(size_t k=0;k<c.beads;++k)for(int idx=0;idx<9;++idx)v[idx]-=partial_sums[9*k+idx];
+        }else{
+            for(size_t k=0;k<c.beads;++k)for(size_t atom=0;atom<c.atoms;++atom)for(int i=0;i<3;++i)for(int j=0;j<3;++j)
+                v[3*i+j]-=(s.q[k*d+3*atom+i]-centroid_q[3*atom+i])*s.force[k*d+3*atom+j];
+        }
         for(size_t atom=0;atom<c.atoms;++atom)for(int i=0;i<3;++i)
             v[3*i+i]+=c.beads*centroid_p[3*atom+i]*centroid_p[3*atom+i]/c.masses[atom];
         return v;
@@ -667,10 +683,10 @@ private:
         }else{
             Mat v=s.cell_p;for(double& x:v)x*=h/baro_mass;matrix_functions(v,ep,em,sh);for(double& x:sh)x*=h;
         }
-        for(size_t atom=0;atom<c.atoms;++atom){double dq[3]{},dp[3]{};
+        parallel_for(c.atoms,[&](size_t atom){double dq[3]{},dp[3]{};
             for(int i=0;i<3;++i){for(int j=0;j<3;++j){dq[i]+=ep[3*i+j]*centroid_q[3*atom+j]+sh[3*i+j]*centroid_p[3*atom+j]/c.masses[atom];dp[i]+=em[3*i+j]*centroid_p[3*atom+j];}dq[i]-=centroid_q[3*atom+i];dp[i]-=centroid_p[3*atom+i];}
             for(size_t k=0;k<c.beads;++k)for(int i=0;i<3;++i){s.q[k*d+3*atom+i]+=dq[i];s.p[k*d+3*atom+i]+=dp[i];}
-        }
+        });
         s.cell=product(s.cell,transpose(ep));require(det(s.cell)>0&&std::isfinite(det(s.cell)),"invalid propagated cell");
     }
     void scr_drift(){
@@ -696,14 +712,19 @@ private:
         Mat v=stress_volume();
         s.cell_p[0]+=h*(v[0]+v[4]+v[8]-3*c.beads*c.pressure*det(s.cell)+3*theta);
     }
-    void centroid_dilate(double h){
-        means();double x=h*s.cell_p[0]/baro_mass;
+    void centroid_dilate(double h,bool means_ready=false){
+        double x=h*s.cell_p[0]/baro_mass;
         require(std::isfinite(x)&&std::abs(x)<50,"unstable BZP dilation; reduce timestep");
+        if(x==0.)return; // Zero piston velocity leaves (q, p, cell) and forces unchanged.
+        if(!means_ready)means();
         double a=std::exp(x),b=std::exp(-x);
-        for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j){
-            s.q[k*d+j]+=(a-1)*centroid_q[j];
-            s.p[k*d+j]+=(b-1)*centroid_p[j];
-        }
+        parallel_for(c.beads,[&](size_t k){
+            const size_t base=k*d;
+            for(size_t j=0;j<d;++j){
+                s.q[base+j]+=(a-1)*centroid_q[j];
+                s.p[base+j]+=(b-1)*centroid_p[j];
+            }
+        });
         for(double& v:s.cell)v*=a;
         require(det(s.cell)>0&&std::isfinite(det(s.cell)),"invalid propagated cell");
         s.force_valid=false;
@@ -711,12 +732,20 @@ private:
     void one_step(){
         if(!s.force_valid)refresh();
         if(c.middle_npt){
-            baro_bath(.5*c.dt);piston_kick(.5*c.dt);centroid_dilate(.5*c.dt);
-            refresh();kick(.5*c.dt);
+            // Explicit BZP-BCOCB/BAOAB palindrome (docs/mixed-sampling.md):
+            // O_V(dt/2) B_V(dt/2) A_V(dt/2) [B_q C O_q C B_q] A_V(dt/2) B_V(dt/2) O_V(dt/2).
+            // Each nonzero A_V (centroid_dilate) changes (q, cell) between B_V and B_q,
+            // so nonzero piston velocity physically requires 3 distinct (q, cell) PES
+            // evaluations per step (reusing end-of-step FSAL in the next step's first
+            // piston_kick). Guarding post-dilation refreshes with !s.force_valid skips
+            // redundant evaluations whenever x == 0; the default coupled-kick BZP map
+            // merges B_V+B_q into coupled_kick for 1 PES/step.
+            baro_bath(.5*c.dt);piston_kick(.5*c.dt);centroid_dilate(.5*c.dt,true);
+            if(!s.force_valid)refresh();kick(.5*c.dt);
             if(c.fuse_modes)free_bath_free();
             else {free_ring(true);bath(c.dt);free_ring(true);}
             refresh();kick(.5*c.dt);centroid_dilate(.5*c.dt);
-            refresh();piston_kick(.5*c.dt);baro_bath(.5*c.dt);
+            if(!s.force_valid)refresh();piston_kick(.5*c.dt);baro_bath(.5*c.dt);
         }else if(c.barostat==Barostat::None&&c.thermostat==Thermostat::NHC){
             // Preserve the established symmetric O-B-C-B-O chain splitting.
             bath(.5*c.dt);kick(.5*c.dt);free_ring(false);
@@ -768,7 +797,7 @@ private:
         row[3]=1.5*mobile*c.beads/c.beta-spring/c.beads;row[4]=cv;row[5]=kinetic+spring+U;
         row[6]=c.has_cell?det(s.cell):std::numeric_limits<double>::quiet_NaN();
         row[7]=std::numeric_limits<double>::quiet_NaN();
-        if(c.has_cell){Mat stress=stress_volume();row[7]=(stress[0]+stress[4]+stress[8])/(3*c.beads*row[6]);}
+        if(c.has_cell){Mat stress=stress_volume(true);row[7]=(stress[0]+stress[4]+stress[8])/(3*c.beads*row[6]);}
         std::copy(s.cell.begin(),s.cell.end(),row+8);row[17]=kinetic;
         // Finite coordinates/momenta do not guarantee finite reductions (for
         // example p*p can overflow). Reject the observation inside run's
