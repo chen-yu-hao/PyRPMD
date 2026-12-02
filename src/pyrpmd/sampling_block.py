@@ -212,6 +212,33 @@ def _ring_energy_from_potential(dynamics, q, p, potential_energy, bias_energy=No
     return energy
 
 
+def _exact_ring_energies(dynamics, energy_states, energy_potentials, count, has_bias):
+    """Reconstruct total energies in exact Dynamics.energy() NumPy order without PES calls."""
+    nbeads = dynamics.nbeads
+    m3 = dynamics.masses[None, :, None]
+    two_m3 = 2.0 * m3
+    pref = 0.5 * (nbeads / dynamics.beta) ** 2
+    work = np.empty_like(energy_states[0, 0])
+    dq = np.empty_like(work)
+    out = np.empty(count, dtype=np.float64)
+    for k in range(count):
+        qk = energy_states[k, 0]
+        pk = energy_states[k, 1]
+        e = float(np.sum(energy_potentials[k, :nbeads]))
+        np.multiply(pk, pk, out=work)
+        np.divide(work, two_m3, out=work)
+        e += float(np.sum(work))
+        np.subtract(qk[:-1], qk[1:], out=dq[:-1])
+        np.subtract(qk[-1], qk[0], out=dq[-1])
+        np.multiply(m3, dq, out=work)
+        np.multiply(work, dq, out=work)
+        e += float(pref * np.sum(work))
+        if has_bias:
+            e += float(energy_potentials[k, nbeads])
+        out[k] = e
+    return out
+
+
 def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
                            gamma_centroid, friction_scale, bias, cv, mask,
                            record_energy, check_energy, record_step_energies,
@@ -477,11 +504,15 @@ def propagate_sampling_block(
     if bytes_per_step <= 0:
         raise ValueError("invalid sampling state size")
     width = 2 + 2 * nd + ncv
-    # Native advance_sampling computes step and observed total ring energies
-    # directly from the already-evaluated endpoint PES and bias energies using
-    # pairwise reduction, avoiding any redundant Python dynamics.energy() calls.
+    # Reconstruct requested total energies in Python from C++-captured endpoint
+    # (q, p, pes.energies, bias_energy) using NumPy's exact host-ISA reduction
+    # order, guaranteeing bitwise parity with Dynamics.energy() across CPUs
+    # (AVX2/AVX-512/NEON) while performing zero extra PES or bias evaluations.
+    need_exact_energy = bool(record_step_energies or (record_energy and mask.any()))
+    energy_bytes_per_step = (2 * bytes_per_step + (dynamics.nbeads + 1) * 8) if need_exact_energy else 0
     total_bytes_per_step = (bytes_per_step + width * 8
-                            + (8 if record_step_energies else 0))
+                            + (8 if record_step_energies else 0)
+                            + energy_bytes_per_step)
     if total_bytes_per_step > 256 * 1024**2:
         raise ValueError("sampling block buffers exceed 256 MiB; shorten the block or observations")
     chunk_limit = max(1, min(steps, MAX_PREDRAWN_BYTES // bytes_per_step,
@@ -502,6 +533,11 @@ def propagate_sampling_block(
             noise_block[j] = _draw_noise(dynamics, state.p.shape, scale)
         block_records = np.full((rows, width), np.nan, dtype=np.float64)
         block_step_energies = np.full(chunk, np.nan, dtype=np.float64) if record_step_energies else None
+        energy_rows = chunk if record_step_energies else (rows if record_energy else 0)
+        energy_states = (np.empty((energy_rows, 2, *state.q.shape), dtype=np.float64)
+                         if energy_rows > 0 else None)
+        energy_potentials = (np.empty((energy_rows, dynamics.nbeads + 1), dtype=np.float64)
+                             if energy_rows > 0 else None)
         final_pot = (np.full(2, np.nan, dtype=np.float64)
                      if _endpoint_potential is not None else None)
         spec = {
@@ -510,6 +546,8 @@ def propagate_sampling_block(
             "record_energy": bool(record_energy), "check_energy": bool(check_energy),
             "reuse_forces": bool(reuse_forces) if reuse_forces is not None else False,
             "step_energies": block_step_energies if block_step_energies is not None else None,
+            "energy_states": energy_states,
+            "energy_potentials": energy_potentials,
             "final_potential_energies": final_pot,
         }
         try:
@@ -525,8 +563,15 @@ def propagate_sampling_block(
             if final_pot is not None and completed and np.isfinite(final_pot[0]):
                 _endpoint_potential["potential"] = float(final_pot[0])
                 _endpoint_potential["bias"] = float(final_pot[1])
-            if block_step_energies is not None and all_step_energies is not None:
-                all_step_energies[completed_total:completed_total + completed] = block_step_energies[:completed]
+            if record_step_energies and completed and energy_states is not None:
+                exact = _exact_ring_energies(
+                    dynamics, energy_states, energy_potentials, completed, bias is not None)
+                all_step_energies[completed_total:completed_total + completed] = exact
+                if record_energy and written:
+                    block_records[:written, 1] = exact[chunk_mask[:completed].astype(bool)]
+            elif record_energy and written and energy_states is not None:
+                block_records[:written, 1] = _exact_ring_energies(
+                    dynamics, energy_states, energy_potentials, written, bias is not None)
             if written:
                 records.append(block_records[:written].copy())
             state.step += completed

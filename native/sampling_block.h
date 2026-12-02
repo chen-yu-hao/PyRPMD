@@ -99,17 +99,25 @@ static PyObject* advance_sampling(PyObject*,PyObject* args) {
         auto* step_obj=PyDict_GetItemString(spec,"step_energies");
         if(step_obj && step_obj!=Py_None)
             step_energies=std::make_unique<Buffer>(step_obj,product(steps,sizeof(double)),"d",true);
+        const Py_ssize_t energy_rows=step_energies ? steps : rows;
+        std::unique_ptr<Buffer> energy_potentials;
+        auto* pot_obj=PyDict_GetItemString(spec,"energy_potentials");
+        if(pot_obj && pot_obj!=Py_None)
+            energy_potentials=std::make_unique<Buffer>(pot_obj,product(energy_rows,product(P+1,sizeof(double))),"d",true);
         std::unique_ptr<Buffer> energy_states;
         auto* states_obj=PyDict_GetItemString(spec,"energy_states");
-        if(states_obj && states_obj!=Py_None)
-            energy_states=std::make_unique<Buffer>(states_obj,product(product(steps,2*S),sizeof(double)),"d",true);
+        if(states_obj && states_obj!=Py_None){
+            const Py_ssize_t state_rows=energy_potentials ? energy_rows : steps;
+            energy_states=std::make_unique<Buffer>(states_obj,product(state_rows,product(2*S,sizeof(double))),"d",true);
+        }
         std::unique_ptr<Buffer> final_potential;
         auto* final_pot_obj=PyDict_GetItemString(spec,"final_potential_energies");
         if(final_pot_obj && final_pot_obj!=Py_None)
             final_potential=std::make_unique<Buffer>(final_pot_obj,product(2,sizeof(double)),"d",true);
         const Buffer* buffers[]={&q,&p,&noise,&decay,&amplitude,&mask,&records,
-                                 step_energies.get(),energy_states.get(),final_potential.get()};
-        for(int i=0;i<10;++i)for(int j=i+1;j<10;++j)
+                                 step_energies.get(),energy_states.get(),
+                                 energy_potentials.get(),final_potential.get()};
+        for(int i=0;i<11;++i)for(int j=i+1;j<11;++j)
             if(buffers[i]&&buffers[j]&&overlap(*buffers[i],*buffers[j]))
                 throw std::invalid_argument("native sampling buffers must not overlap");
 
@@ -232,7 +240,19 @@ static PyObject* advance_sampling(PyObject*,PyObject* args) {
                         std::copy(centroid_p.begin(),centroid_p.end(),row+2+nd);
                         std::copy(observed_values.begin(),observed_values.end(),row+2+2*nd);
                     }
-                    if(energy_states){
+                    if(energy_potentials){
+                        if(step_energies || observed[step]){
+                            const Py_ssize_t slot=step_energies ? step : written;
+                            auto* pot_row=energy_potentials->doubles()+slot*(P+1);
+                            std::copy(pes.energies.begin(),pes.energies.end(),pot_row);
+                            pot_row[P]=bias_energy;
+                            if(energy_states){
+                                auto* snapshot=energy_states->doubles()+slot*2*S;
+                                std::copy(tq,tq+S,snapshot);
+                                std::copy(tp,tp+S,snapshot+S);
+                            }
+                        }
+                    }else if(energy_states){
                         auto* snapshot=energy_states->doubles()+step*2*S;
                         std::copy(tq,tq+S,snapshot);
                         std::copy(tp,tp+S,snapshot+S);

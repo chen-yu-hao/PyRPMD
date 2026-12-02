@@ -196,6 +196,24 @@ def test_sampling_block_native_builtin_zero_python_energy_calls(monkeypatch):
     np.testing.assert_allclose(result.energies, ref_energies, rtol=1e-13, atol=1e-13)
     np.testing.assert_allclose(result.step_energies, ref_energies, rtol=1e-13, atol=1e-13)
 
+    # Also verify sparse observe with record_energy=True, record_step_energies=False
+    # (uses compact energy_rows == rows buffer with zero Python PES calls).
+    sparse_mask = np.zeros(steps, dtype=np.uint8)
+    sparse_mask[::8] = 1
+    actual2 = _initial_state(beads=8, atoms=4, seed=77)
+    dyn2 = Dynamics(HarmonicPotential(0.4), [1.0, 1.5, 2.0, 2.5], 3.0, 8, 0.01, native=True, seed=303)
+    python_eval_calls = 0
+    with monkeypatch.context() as patch:
+        patch.setattr(dynamics_mod, "evaluate_checked", spy_eval_checked)
+        res2 = propagate_sampling_block(
+            dyn2, actual2, steps, bias=bias, cv=Cartesian(0, 0),
+            observe=sparse_mask, record_energy=True, record_step_energies=False,
+        )
+    assert res2.backend == "native"
+    assert res2.completed == steps
+    assert python_eval_calls == 0
+    np.testing.assert_array_equal(res2.energies, result.energies[sparse_mask.astype(bool)])
+
 
 @requires_native
 def test_sampling_block_native_cabi_exact_call_count(tmp_path):
