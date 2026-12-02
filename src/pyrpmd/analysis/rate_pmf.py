@@ -8,12 +8,16 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import copy
+import hashlib
 from itertools import islice
 import os
 from pathlib import Path
 import warnings as _warnings
 
 import numpy as np
+from scipy.linalg import cho_factor, cho_solve
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import minimum_spanning_tree
 from threadpoolctl import threadpool_limits
 
 from .fes_statistics import (
@@ -22,7 +26,7 @@ from .fes_statistics import (
     _bootstrap_block_plan,
     cv_statistical_inefficiency,
 )
-from .mbar import _identical_rows, solve_mbar
+from .mbar import _finite_logsumexp, _identical_rows, solve_mbar
 from .mbar_problem import umbrella_problem
 from .rate_support import (
     DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA,
@@ -83,6 +87,485 @@ def _ordered_thread_map(function, tasks, max_workers):
     return results
 
 
+_SPARSE_PROB_EPS = 1e-25
+_TREE_PAIR_EPS = 1e-30
+_MAX_DF_SPAN = 12.0
+_MAX_CHORD_ITERS = 25
+_MAX_CACHE_BYTES_HARD = 256 * 1024 * 1024
+_WORKER_ACCELERATOR_CACHE = (None, None)
+
+
+def _advance_block_rng(counts, blocks, rng):
+    """Advance ``rng`` identically to ``_block_resample`` without allocating indices."""
+    for n, block in zip(counts, blocks):
+        n_int = int(n)
+        b = max(1, min(int(block), n_int))
+        rng.integers(0, n_int, size=int(np.ceil(n_int / b)))
+
+
+def _block_resample_indices(counts, blocks, offsets, rng):
+    """Build circular-block resampled indices identically to ``_block_resample``."""
+    parts = []
+    for n, block, start in zip(counts, blocks, offsets[:-1]):
+        n_int = int(n)
+        b = max(1, min(int(block), n_int))
+        starts = rng.integers(0, n_int, size=int(np.ceil(n_int / b)))
+        ix = ((starts[:, None] + np.arange(b)) % n_int).reshape(-1)[:n_int]
+        parts.append(ix + int(start))
+    return np.concatenate(parts)
+
+
+def _resample_indices_from_state(state, counts, blocks, offsets, resample):
+    rng = np.random.Generator(getattr(np.random, state["bit_generator"])())
+    rng.bit_generator.state = state
+    if resample is _block_resample:
+        return _block_resample_indices(counts, blocks, offsets, rng)
+    return np.concatenate([
+        resample(np.arange(n), block, rng) + start
+        for n, block, start in zip(counts, blocks, offsets[:-1])
+    ])
+
+
+def _precompute_histogram_bins(x, edges):
+    nbins = len(edges) - 1
+    bin_idx = (np.searchsorted(edges, x, side="right") - 1).astype(np.int32)
+    bin_idx[x == edges[-1]] = nbins - 1
+    inside_mask = (bin_idx >= 0) & (bin_idx < nbins)
+    all_inside = bool(inside_mask.all())
+    log_widths = np.log(np.diff(edges))
+    return bin_idx, inside_mask, all_inside, log_widths, nbins
+
+
+def _weighted_log_free_energy(
+    bin_idx, inside_mask, all_inside, log_widths, nbins,
+    nz_idx, m_nz, lw_nz, beta, min_count,
+):
+    """Exact log-domain histogram free energy from sample multiplicities."""
+    finite = np.isfinite(lw_nz)
+    if all_inside:
+        b = bin_idx[nz_idx]
+        count = np.bincount(b, weights=m_nz, minlength=nbins).astype(float)
+        if finite.all():
+            bf, mf, lwf = b, m_nz, lw_nz
+        else:
+            bf, mf, lwf = b[finite], m_nz[finite], lw_nz[finite]
+        if len(bf):
+            peak = np.full(nbins, -np.inf)
+            np.maximum.at(peak, bf, lwf)
+            total = np.bincount(bf, weights=mf * np.exp(lwf - peak[bf]), minlength=nbins)
+            has_mass = total > 0.0
+            log_mass_unnorm = np.full(nbins, -np.inf)
+            log_mass_unnorm[has_mass] = peak[has_mass] + np.log(total[has_mass])
+            log_z = float(_finite_logsumexp(log_mass_unnorm[has_mass])) if has_mass.any() else 0.0
+            log_mass = np.where(has_mass, log_mass_unnorm - log_z, -np.inf)
+        else:
+            log_mass = np.full(nbins, -np.inf)
+    else:
+        in_nz = inside_mask[nz_idx]
+        b_in = bin_idx[nz_idx[in_nz]]
+        m_in = m_nz[in_nz]
+        lw_in = lw_nz[in_nz]
+        count = np.bincount(b_in, weights=m_in, minlength=nbins).astype(float)
+        in_fin = np.isfinite(lw_in)
+        bf, mf, lwf = b_in[in_fin], m_in[in_fin], lw_in[in_fin]
+        has_mass = np.zeros(nbins, dtype=bool)
+        log_mass_unnorm = np.full(nbins, -np.inf)
+        log_z_in = -np.inf
+        if len(bf):
+            peak = np.full(nbins, -np.inf)
+            np.maximum.at(peak, bf, lwf)
+            total = np.bincount(bf, weights=mf * np.exp(lwf - peak[bf]), minlength=nbins)
+            has_mass = total > 0.0
+            log_mass_unnorm[has_mass] = peak[has_mass] + np.log(total[has_mass])
+            if has_mass.any():
+                log_z_in = float(_finite_logsumexp(log_mass_unnorm[has_mass]))
+        out_sel = (~in_nz) & finite
+        log_z_out = -np.inf
+        if np.any(out_sel):
+            lw_out = lw_nz[out_sel]
+            m_out = m_nz[out_sel]
+            out_max = float(lw_out.max())
+            log_z_out = out_max + float(np.log(np.dot(m_out, np.exp(lw_out - out_max))))
+        if np.isfinite(log_z_in) or np.isfinite(log_z_out):
+            log_z = float(np.logaddexp(log_z_in, log_z_out))
+        else:
+            log_z = 0.0
+        log_mass = np.where(has_mass, log_mass_unnorm - log_z, -np.inf)
+    log_density = log_mass - log_widths
+    mask = (count < min_count) | ~np.isfinite(log_mass)
+    absolute = np.full(nbins, np.nan)
+    absolute[~mask] = -log_density[~mask] / beta
+    return absolute, mask
+
+
+def _indexed_log_free_energy(indices, fit, bin_idx, inside_mask, all_inside, log_widths, nbins, beta, min_count):
+    """Fast exact log-domain histogram using precomputed original-sample bin indices."""
+    lw = getattr(fit, "log_weights", None)
+    if lw is None:
+        lw = fit_log_weights(fit)
+    else:
+        lw = np.asarray(lw, float)
+        finite_all = np.isfinite(lw)
+        if np.any(finite_all):
+            lw = lw - _finite_logsumexp(lw[finite_all])
+    b = bin_idx[indices]
+    if not all_inside:
+        inside = inside_mask[indices]
+        b = b[inside]
+        lw = lw[inside]
+    count = np.bincount(b, minlength=nbins).astype(float)
+    finite = np.isfinite(lw)
+    bf = b if finite.all() else b[finite]
+    lwf = lw if finite.all() else lw[finite]
+    if len(bf):
+        peak = np.full(nbins, -np.inf)
+        np.maximum.at(peak, bf, lwf)
+        total = np.bincount(bf, weights=np.exp(lwf - peak[bf]), minlength=nbins)
+        has_mass = total > 0.0
+        log_mass = np.full(nbins, -np.inf)
+        log_mass[has_mass] = peak[has_mass] + np.log(total[has_mass])
+    else:
+        log_mass = np.full(nbins, -np.inf)
+    log_density = log_mass - log_widths
+    mask = (count < min_count) | ~np.isfinite(log_mass)
+    absolute = np.full(nbins, np.nan)
+    absolute[~mask] = -log_density[~mask] / beta
+    return absolute, mask
+
+
+def _accelerator_cache_key(u, fit_counts, f_star, logw_star, edges, overlap_threshold, tolerance, max_iterations):
+    digest = hashlib.sha256()
+    digest.update(str(u.shape).encode("ascii"))
+    for arr in (u.values, u.centers, u.stiffness, u.periods, u.rows, fit_counts, f_star, logw_star, edges):
+        c = np.ascontiguousarray(arr)
+        digest.update(str(c.shape).encode("ascii"))
+        digest.update(memoryview(c).cast("B"))
+    digest.update(f"{float(u.beta).hex()}|{float(overlap_threshold).hex()}|{float(tolerance).hex()}|{int(max_iterations)}".encode("ascii"))
+    return digest.hexdigest()
+
+
+def _rebuild_accelerator_cached(
+    cache_key, u, fit_counts, f_star, logw_star, overlap_star, edges,
+    overlap_threshold, tolerance, max_iterations, max_cache_bytes,
+):
+    global _WORKER_ACCELERATOR_CACHE
+    cached_key, cached_obj = _WORKER_ACCELERATOR_CACHE
+    if cached_key == cache_key and cached_obj is not None:
+        return cached_obj
+    accel = _BootstrapAccelerator.build(
+        u, fit_counts, f_star, logw_star, overlap_star, edges,
+        overlap_threshold, tolerance, max_iterations, max_cache_bytes,
+        cache_key=cache_key,
+    )
+    _WORKER_ACCELERATOR_CACHE = (cache_key, accel)
+    return accel
+
+
+class _BootstrapAccelerator:
+    """Exact base-probability Chord-Newton solver for MBAR bootstrap draws.
+
+    Uses the exact MBAR perturbation identity around the converged full-sample
+    solution ``f*``:
+
+        p_{k,n}(f* + df) = p*_{k,n} exp(df_k) / sum_l p*_{l,n} exp(df_l)
+
+    with the exact pre-factored full-sample Hessian ``H* = diag(N) - N * O*``
+    and a maximum-weight spanning-tree connectedness certificate. Any draw
+    whose perturbation approaches the truncation guard, fails to converge
+    strictly below ``tolerance``, or loses any spanning-tree overlap margin
+    falls back seamlessly to the full ``solve_mbar`` path.
+    """
+
+    def __init__(
+        self, *, cache_key, u, fit_counts, f_star, logw_star, overlap_star,
+        edges, overlap_threshold, tolerance, max_iterations, max_cache_bytes,
+        bin_idx, inside_mask, all_inside, log_widths, nbins,
+        p_csr=None, h_chol=None, tree_pairs=None, trunc_coeff=0.0,
+    ):
+        self._cache_key = cache_key
+        self._u = u
+        self._fit_counts = fit_counts
+        self._counts_f = np.asarray(fit_counts, dtype=np.float64)
+        self._f_star = f_star
+        self._logw_star = logw_star
+        self._overlap_star = overlap_star
+        self._edges = edges
+        self._overlap_threshold = float(overlap_threshold)
+        self._tolerance = float(tolerance)
+        self._max_iterations = int(max_iterations)
+        self._max_cache_bytes = int(max_cache_bytes)
+        self._k, self._n = u.shape
+        self._bin_idx = bin_idx
+        self._inside_mask = inside_mask
+        self._all_inside = all_inside
+        self._log_widths = log_widths
+        self._nbins = nbins
+        self._p_csr = p_csr
+        self._h_chol = h_chol
+        self._tree_pairs = tree_pairs
+        self._trunc_coeff = float(trunc_coeff)
+        self._trunc_limit = min(1e-14, 1e-3 * self._tolerance)
+
+    def __reduce__(self):
+        return (
+            _rebuild_accelerator_cached,
+            (
+                self._cache_key,
+                self._u,
+                self._fit_counts,
+                self._f_star,
+                self._logw_star,
+                self._overlap_star,
+                self._edges,
+                self._overlap_threshold,
+                self._tolerance,
+                self._max_iterations,
+                self._max_cache_bytes,
+            ),
+        )
+
+    @classmethod
+    def build(
+        cls, u, fit_counts, f_star, logw_star, overlap_star, edges,
+        overlap_threshold, tolerance, max_iterations, max_cache_bytes,
+        cache_key=None,
+    ):
+        k, n = u.shape
+        if (
+            n < 1
+            or k < 1
+            or max_cache_bytes <= 0
+            or len(u.indices)
+            or not len(u.centers)
+            or u.values.shape[1] != 1
+        ):
+            return None
+        base_bytes = 13 * n
+        if base_bytes > max_cache_bytes:
+            return None
+        if k > 1:
+            counts_min = float(np.min(fit_counts))
+            if counts_min <= 0.0:
+                return None
+            trunc_coeff_check = (float(n) / counts_min) * float(k) * _SPARSE_PROB_EPS
+            if trunc_coeff_check > min(1e-14, 1e-3 * float(tolerance)):
+                return None
+        x_1d = u.values[:, 0]
+        bin_idx, inside_mask, all_inside, log_widths, nbins = _precompute_histogram_bins(x_1d, edges)
+        if cache_key is None:
+            cache_key = _accelerator_cache_key(
+                u, fit_counts, f_star, logw_star, edges,
+                overlap_threshold, tolerance, max_iterations,
+            )
+        if k == 1:
+            return cls(
+                cache_key=cache_key, u=u, fit_counts=fit_counts, f_star=f_star,
+                logw_star=logw_star, overlap_star=overlap_star, edges=edges,
+                overlap_threshold=overlap_threshold, tolerance=tolerance,
+                max_iterations=max_iterations, max_cache_bytes=max_cache_bytes,
+                bin_idx=bin_idx, inside_mask=inside_mask, all_inside=all_inside,
+                log_widths=log_widths, nbins=nbins,
+            )
+
+        counts_f = np.asarray(fit_counts, dtype=np.float64)
+        h_star = np.diag(counts_f) - counts_f[:, None] * overlap_star
+        try:
+            h_chol = cho_factor(h_star[1:, 1:], lower=True)
+        except np.linalg.LinAlgError:
+            return None
+
+        o_sym = np.maximum(overlap_star, overlap_star.T)
+        valid_edges = o_sym > overlap_threshold
+        mst = minimum_spanning_tree(-np.where(valid_edges, o_sym, 0.0))
+        tree_u, tree_v = mst.nonzero()
+        if len(tree_u) != k - 1:
+            return None
+
+        logn_plus_f = np.log(counts_f) + f_star
+        chunk = max(256, min(4096, 131072 // max(1, k)))
+        row_counts_parts = []
+        col_parts = []
+        val_parts = []
+        tree_idx_parts = [[] for _ in range(len(tree_u))]
+        tree_val_parts = [[] for _ in range(len(tree_u))]
+        total_nnz = 0
+        tree_nnz = 0
+
+        for start in range(0, n, chunk):
+            stop = min(n, start + chunk)
+            ub = u.block(start, stop)
+            if not np.isfinite(ub).all():
+                return None
+            ub -= ub.min(axis=0)
+            arg = logn_plus_f[:, None] - ub
+            mx = arg.max(axis=0)
+            ea = np.exp(arg - mx)
+            p_c = (ea / ea.sum(axis=0)).T  # shape (c, k)
+            mask = p_c > _SPARSE_PROB_EPS
+            rows_c, cols_c = np.nonzero(mask)
+            vals_c = p_c[rows_c, cols_c]
+            row_counts_parts.append(mask.sum(axis=1, dtype=np.int64))
+            col_parts.append(cols_c.astype(np.int32, copy=False))
+            val_parts.append(vals_c)
+            total_nnz += len(vals_c)
+
+            for e_idx, (eu, ev) in enumerate(zip(tree_u, tree_v)):
+                prod = p_c[:, eu] * p_c[:, ev]
+                nz_e = np.flatnonzero(prod > _TREE_PAIR_EPS)
+                if len(nz_e):
+                    tree_idx_parts[e_idx].append((nz_e + start).astype(np.int32, copy=False))
+                    tree_val_parts[e_idx].append(prod[nz_e])
+                    tree_nnz += len(nz_e)
+
+            est_bytes = base_bytes + 4 * (n + 1) + 12 * total_nnz + 12 * tree_nnz
+            if est_bytes > max_cache_bytes:
+                return None
+
+        idx_dtype = np.int32 if (total_nnz < 2**31 - 1 and k < 2**31 - 1) else np.int64
+        indptr = np.empty(n + 1, dtype=idx_dtype)
+        indptr[0] = 0
+        np.cumsum(np.concatenate(row_counts_parts), out=indptr[1:])
+        data = np.concatenate(val_parts) if val_parts else np.empty(0, dtype=np.float64)
+        indices = (
+            np.concatenate(col_parts).astype(idx_dtype, copy=False)
+            if col_parts else np.empty(0, dtype=idx_dtype)
+        )
+        p_csr = csr_matrix((data, indices, indptr), shape=(n, k), copy=False)
+        p_csr.has_canonical_format = True
+
+        tree_pairs = []
+        for e_idx, (eu, ev) in enumerate(zip(tree_u, tree_v)):
+            if tree_idx_parts[e_idx]:
+                e_indices = np.concatenate(tree_idx_parts[e_idx])
+                e_vals = np.concatenate(tree_val_parts[e_idx])
+            else:
+                e_indices = np.empty(0, dtype=np.int32)
+                e_vals = np.empty(0, dtype=np.float64)
+            tree_pairs.append((int(eu), int(ev), e_indices, e_vals))
+
+        trunc_coeff = (float(n) / float(counts_f.min())) * float(k) * _SPARSE_PROB_EPS
+        return cls(
+            cache_key=cache_key, u=u, fit_counts=fit_counts, f_star=f_star,
+            logw_star=logw_star, overlap_star=overlap_star, edges=edges,
+            overlap_threshold=overlap_threshold, tolerance=tolerance,
+            max_iterations=max_iterations, max_cache_bytes=max_cache_bytes,
+            bin_idx=bin_idx, inside_mask=inside_mask, all_inside=all_inside,
+            log_widths=log_widths, nbins=nbins, p_csr=p_csr, h_chol=h_chol,
+            tree_pairs=tree_pairs, trunc_coeff=trunc_coeff,
+        )
+
+    def solve_draw(self, indices, beta, min_count):
+        """Return ``(residual, execution_dict, absolute, mask)`` or ``None`` to fall back."""
+        m = np.bincount(indices, minlength=self._n).astype(np.float64)
+        nz_idx = np.flatnonzero(m > 0.0)
+        m_nz = m[nz_idx]
+        if self._k == 1:
+            lw_nz = self._logw_star[nz_idx]
+            absolute, maskb = _weighted_log_free_energy(
+                self._bin_idx, self._inside_mask, self._all_inside,
+                self._log_widths, self._nbins, nz_idx, m_nz, lw_nz, beta, min_count,
+            )
+            execution = {
+                "backend": "sparse_chord_newton",
+                "native_calls": 0,
+                "threads_used": 1,
+                "newton_iterations": 0,
+                "polish_iterations": 0,
+            }
+            return 0.0, execution, absolute, maskb
+
+        df = np.zeros(self._k, dtype=np.float64)
+        tol = self._tolerance
+        max_it = min(_MAX_CHORD_ITERS, self._max_iterations)
+        best_res = np.inf
+        converged = False
+        r = None
+        s_nz = None
+        w = None
+        iters = 0
+
+        # Iteration 1: df == 0 => r == 1, s == 1 identically, w == m.
+        totals = m @ self._p_csr
+        if not np.isfinite(totals).all() or np.any(totals <= 1e-290):
+            return None
+        g = totals - self._counts_f
+        delta_new = -np.log1p(g / self._counts_f)
+        residual = float(np.max(np.abs(delta_new - delta_new[0])))
+        iters = 1
+        if residual < tol:
+            converged = True
+            r = np.ones(self._k, dtype=np.float64)
+            w = m
+        else:
+            best_res = residual
+            step = cho_solve(self._h_chol, g[1:])
+            if not np.isfinite(step).all():
+                return None
+            df[1:] -= step
+
+        if not converged:
+            w_buf = np.zeros(self._n, dtype=np.float64)
+            for iters in range(2, max_it + 1):
+                span = float(df.max() - df.min())
+                if (not np.isfinite(span) or span > _MAX_DF_SPAN
+                        or self._trunc_coeff * np.exp(span) > self._trunc_limit):
+                    return None
+                mu = float(df.max())
+                r = np.exp(df - mu)
+                s = self._p_csr @ r
+                s_nz = s[nz_idx]
+                if not np.isfinite(s_nz).all() or np.any(s_nz <= 1e-200):
+                    return None
+                w_buf[nz_idx] = m_nz / s_nz
+                w = w_buf
+                totals = r * (w @ self._p_csr)
+                if not np.isfinite(totals).all() or np.any(totals <= 1e-290):
+                    return None
+                g = totals - self._counts_f
+                delta_new = -np.log1p(g / self._counts_f)
+                residual = float(np.max(np.abs(delta_new - delta_new[0])))
+                if residual < tol:
+                    converged = True
+                    break
+                if iters > 3 and residual > 10.0 * best_res:
+                    return None
+                if residual < best_res:
+                    best_res = residual
+                step = cho_solve(self._h_chol, g[1:])
+                if not np.isfinite(step).all():
+                    return None
+                df[1:] -= step
+
+        if not converged:
+            return None
+
+        # Exact spanning-tree connectedness certificate with relative margin.
+        if s_nz is None:
+            a = m
+        else:
+            a = np.zeros(self._n, dtype=np.float64)
+            a[nz_idx] = w[nz_idx] / s_nz
+        safe_thresh = self._overlap_threshold * (1.0 + 1e-9)
+        for eu, ev, nz_e, prod_nz in self._tree_pairs:
+            val = float(np.dot(a[nz_e], prod_nz)) * float(r[eu]) * float(r[ev])
+            if max(val / self._counts_f[eu], val / self._counts_f[ev]) <= safe_thresh:
+                return None
+
+        lw_nz = self._logw_star[nz_idx] if s_nz is None else self._logw_star[nz_idx] - np.log(s_nz)
+        absolute, maskb = _weighted_log_free_energy(
+            self._bin_idx, self._inside_mask, self._all_inside,
+            self._log_widths, self._nbins, nz_idx, m_nz, lw_nz, beta, min_count,
+        )
+        execution = {
+            "backend": "sparse_chord_newton",
+            "native_calls": 0,
+            "threads_used": 1,
+            "newton_iterations": iters,
+            "polish_iterations": 0,
+        }
+        return residual, execution, absolute, maskb
+
+
 def _mbar_bootstrap_draw(task):
     """Evaluate one rate-PMF bootstrap draw.
 
@@ -92,12 +575,9 @@ def _mbar_bootstrap_draw(task):
     """
     draw, indices, context = task
     if isinstance(indices, dict):
-        rng = np.random.Generator(getattr(np.random, indices["bit_generator"])())
-        rng.bit_generator.state = indices
-        indices = np.concatenate([
-            context["resample"](np.arange(n), block, rng) + start
-            for n, block, start in zip(context["counts"], context["blocks"], context["offsets"][:-1])
-        ])
+        indices = _resample_indices_from_state(
+            indices, context["counts"], context["blocks"], context["offsets"], context["resample"]
+        )
     u = context["u"]
     x = context["x"]
     counts = context["fit_counts"]
@@ -105,32 +585,54 @@ def _mbar_bootstrap_draw(task):
     endpoints = barrier = curve = ui_barrier = None
     ui_failure = None
     try:
-        mb = context["solve_mbar"](
-            u[:, indices],
-            counts,
-            overlap_threshold=context["overlap_threshold"],
-            initial_free_energies=context["initial_free_energies"],
-            return_state_weights=False,
-            **context["solver_options"],
-        )
-        record["solver_residual"] = float(mb.residual)
-        execution = getattr(mb, "diagnostics", None) or {}
-        record["solver_execution"] = {key: execution[key] for key in (
-            "backend", "native_calls", "threads_used", "newton_iterations", "polish_iterations"
-        ) if key in execution}
-        if not mb.converged:
-            record["reason"] = "mbar_not_converged"
-        elif len(np.unique(mb.components)) != 1:
-            record["reason"] = "disconnected_overlap"
+        fast = None
+        accelerator = context.get("accelerator")
+        if accelerator is not None and context["solve_mbar"] is solve_mbar:
+            fast = accelerator.solve_draw(indices, context["beta"], context["min_count"])
+
+        if fast is not None:
+            residual, execution, absolute, maskb = fast
+            record["solver_residual"] = float(residual)
+            record["solver_execution"] = execution
+            solved = True
         else:
-            xb = x[indices]
-            absolute, _, _, _, maskb = _log_free_energy(
-                xb,
-                mb,
-                context["edges"],
-                context["beta"],
-                context["min_count"],
+            mb = context["solve_mbar"](
+                u[:, indices],
+                counts,
+                overlap_threshold=context["overlap_threshold"],
+                initial_free_energies=context["initial_free_energies"],
+                return_state_weights=False,
+                **context["solver_options"],
             )
+            record["solver_residual"] = float(mb.residual)
+            execution = getattr(mb, "diagnostics", None) or {}
+            record["solver_execution"] = {key: execution[key] for key in (
+                "backend", "native_calls", "threads_used", "newton_iterations", "polish_iterations"
+            ) if key in execution}
+            if not mb.converged:
+                record["reason"] = "mbar_not_converged"
+                solved = False
+            elif len(np.unique(mb.components)) != 1:
+                record["reason"] = "disconnected_overlap"
+                solved = False
+            else:
+                if "bin_idx" in context:
+                    absolute, maskb = _indexed_log_free_energy(
+                        indices, mb, context["bin_idx"], context["inside_mask"],
+                        context["all_inside"], context["log_widths"], context["nbins"],
+                        context["beta"], context["min_count"],
+                    )
+                else:
+                    absolute, _, _, _, maskb = _log_free_energy(
+                        x[indices],
+                        mb,
+                        context["edges"],
+                        context["beta"],
+                        context["min_count"],
+                    )
+                solved = True
+
+        if solved:
             rb, sb, record["reason"] = _rate_support(
                 context["grid"], maskb, context["reference"], context["xi_star"]
             )
@@ -147,6 +649,7 @@ def _mbar_bootstrap_draw(task):
                 )
                 if context["ui_ready"]:
                     try:
+                        xb = x[indices]
                         ui_curve, _ = context["integrate_ui"](
                             [
                                 xb[start:stop]
@@ -429,17 +932,20 @@ def mbar_rate_pmf(
     errors are retained only under explicit supported_draw labels.
 
     Hard rate gates are separate from support: a Kish weight ESS below
-    ``min_weight_ess`` (global) or ``min_endpoint_ess`` (reference and
-    dividing-surface bins), or a stream whose mean lies more than
-    ``max_center_displacement_sigma`` bias widths from its umbrella center,
-    returns ready=False. The supported curve and its would-be barrier remain
-    available as explicitly diagnostic values. Pass None to disable a gate.
+    ``min_weight_ess`` (evaluated PMF domain; global when no domain is
+    bracketed) or ``min_endpoint_ess`` (reference and dividing-surface bins),
+    or a stream whose mean lies more than ``max_center_displacement_sigma``
+    bias widths from its umbrella center, returns ready=False. The supported
+    curve and its would-be barrier remain available as explicitly diagnostic
+    values. Pass None to disable a gate.
 
     compare_ui adds a cheap Gaussian-UI calculation on the *same* bootstrap
     draws, exposing paired estimator differences without a second MBAR solve.
-    ``require_block_support`` defers draws on short correlated streams. The
-    point estimate is unchanged, but uncertainty remains unavailable; auto
-    uses this to allocate more dynamics before attempting a reliable error.
+    ``require_block_support`` (bool or integer minimum uncapped block count
+    >= 2; ``True`` uses the legacy 20-block floor) defers draws on short
+    correlated streams. The point estimate is unchanged, but uncertainty
+    remains unavailable; auto uses this to allocate more dynamics before
+    attempting a reliable error.
     ``bootstrap_workers`` bounds a thread pool used for the independent MBAR
     draws. The analysis API treats ``None`` (the default) and ``1`` as serial;
     the workflow resolves an omitted input setting from
@@ -538,6 +1044,16 @@ def mbar_rate_pmf(
         if value is not None and (isinstance(value, (bool, np.bool_))
                                   or not np.isfinite(value) or value <= 0):
             raise ValueError(name + " must be positive and finite, or None")
+    if isinstance(require_block_support, (bool, np.bool_)):
+        defer_on_limited_blocks = bool(require_block_support)
+        block_min_blocks = 20
+        group_replicas_for_block_support = False
+    elif isinstance(require_block_support, (int, np.integer)) and int(require_block_support) >= 2:
+        defer_on_limited_blocks = True
+        block_min_blocks = int(require_block_support)
+        group_replicas_for_block_support = True
+    else:
+        raise ValueError("require_block_support must be a boolean or an integer >= 2")
     options = dict(solver_options or {})
     if set(options) - {"tolerance", "max_iterations", "method", "backend", "threads"}:
         raise ValueError(
@@ -630,6 +1146,7 @@ def mbar_rate_pmf(
         reason = "disconnected_overlap"
     selection = "fixed" if xi_star is not None else "maximum_supported_bin_center"
     auto_range = None
+    search_boundary_hit = False
     if xi_star is None:
         auto_range = np.asarray(
             [reference, centers.max()] if search_range is None else search_range, float
@@ -660,6 +1177,7 @@ def mbar_rate_pmf(
             selected = int(eligible[np.argmax(absolute[eligible])])
             xi_star = float(grid[selected])
             if selected in (eligible[0], eligible[-1]):
+                search_boundary_hit = True
                 warnings.append(
                     "The unsmoothed maximum is at an edge of the search centers; inspect or extend the search range."
                 )
@@ -671,15 +1189,49 @@ def mbar_rate_pmf(
         reason = reason or endpoint_reason
     supported = reason is None and xi_star is not None
     log_weights = fit_log_weights(fit)
+    unmasked = np.zeros(len(grid), dtype=bool)
+    domain_points = [
+        float(pt)
+        for pt in (
+            reference,
+            xi_star,
+            None if auto_range is None else float(auto_range[0]),
+            None if auto_range is None else float(auto_range[1]),
+        )
+        if pt is not None
+    ]
+    domain_bins = None
+    if domain_points:
+        dom_lo, dom_hi = min(domain_points), max(domain_points)
+        if dom_lo <= float(edges[-1]) and dom_hi >= float(edges[0]):
+            lo_pt = max(dom_lo, float(grid[0]))
+            hi_pt = min(dom_hi, float(grid[-1]))
+            if lo_pt <= hi_pt:
+                br_lo, _ = _rate_bracket(grid, unmasked, lo_pt, "domain")
+                br_hi, _ = _rate_bracket(grid, unmasked, hi_pt, "domain")
+                if br_lo is not None and br_hi is not None:
+                    domain_bins = (int(br_lo[0]), int(br_hi[1]))
     weights_report = weight_diagnostics(
         log_weights, x, offsets, edges,
         {"reference": None if reference_bracket is None else reference_bracket[:2],
          "dividing_surface": None if surface_bracket is None else surface_bracket[:2]},
+        domain_bins=domain_bins,
+        center_range=(float(centers.min()), float(centers.max())),
     )
     anomalies = window_anomalies(arrays, centers, stiffness, beta,
                                  max_center_displacement_sigma)
     endpoint_ess = [item["minimum_kish_ess"]
                     for item in weights_report["endpoints"].values() if item is not None]
+    effective_weight_ess = (
+        weights_report["evaluated_domain_kish_ess"]
+        if weights_report["evaluated_domain_kish_ess"] is not None
+        else weights_report["global_kish_ess"]
+    )
+    weight_ess_scope = (
+        "evaluated_domain"
+        if weights_report["evaluated_domain_bins"] is not None
+        else "global"
+    )
     gates = [
         {"name": "umbrella_stream_consistency",
          "passed": not anomalies,
@@ -687,8 +1239,11 @@ def mbar_rate_pmf(
          "anomalous_streams": [a["stream"] for a in anomalies]},
         {"name": "global_weight_ess",
          "passed": bool(min_weight_ess is None
-                        or weights_report["global_kish_ess"] >= min_weight_ess),
-         "value": weights_report["global_kish_ess"], "minimum": min_weight_ess},
+                        or effective_weight_ess >= min_weight_ess),
+         "value": effective_weight_ess,
+         "global_value": weights_report["global_kish_ess"],
+         "scope": weight_ess_scope,
+         "minimum": min_weight_ess},
         {"name": "endpoint_weight_ess",
          "passed": bool(min_endpoint_ess is None or not supported
                         or min(endpoint_ess, default=0.0) >= min_endpoint_ess),
@@ -721,9 +1276,14 @@ def mbar_rate_pmf(
         free[:] = np.nan
         mask[:] = True
     gs = np.asarray([cv_statistical_inefficiency(a) for a in arrays])
-    block_plan = _bootstrap_block_plan(counts, gs)
+    block_plan = _bootstrap_block_plan(
+        counts,
+        gs,
+        min_blocks=block_min_blocks,
+        stream_groups=state_map if group_replicas_for_block_support else None,
+    )
     block_plan["observables"] = CV_CORRELATION_OBSERVABLES
-    defer_bootstrap = require_block_support and block_plan["status"] != "finite_block_estimate"
+    defer_bootstrap = defer_on_limited_blocks and block_plan["status"] != "finite_block_estimate"
     blocks = block_plan["block_lengths"]
     warnings.extend(block_plan["warnings"])
     moments = []
@@ -797,7 +1357,42 @@ def mbar_rate_pmf(
     ui_draws, paired_mbar, differences, ui_failures = [], [], [], []
     rng = np.random.default_rng(seed)
     if ready and not defer_bootstrap:
-        base_indices = [np.arange(n) for n in counts]
+        cache_mem = (
+            available_memory if available_memory is not None
+            else _available_memory_bytes()
+        )
+        # Multi-process executors keep a CSR copy in the parent plus one per
+        # worker process, so bound the per-process budget by total copies.
+        cache_copies = (
+            int(bootstrap_workers) + 1
+            if bootstrap_executor is not None and bootstrap_workers > 1
+            else 1
+        )
+        max_cache_bytes = (
+            min(_MAX_CACHE_BYTES_HARD, max(0, int(cache_mem) // (8 * cache_copies)))
+            if cache_mem is not None
+            else _MAX_CACHE_BYTES_HARD // (2 * cache_copies)
+        )
+        accelerator = None
+        if (
+            int(bootstrap) > 0
+            and _solve_mbar is solve_mbar
+            and options.get("method", "auto") == "auto"
+            and options.get("backend", "auto") != "native"
+        ):
+            accelerator = _BootstrapAccelerator.build(
+                u,
+                fit_counts,
+                fit.free_energies,
+                log_weights,
+                fit.overlap,
+                edges,
+                overlap_threshold,
+                options.get("tolerance", 1e-9),
+                options.get("max_iterations", 10000),
+                max_cache_bytes,
+            )
+        base_indices = None if _resample is _block_resample else [np.arange(n) for n in counts]
         context = {
             "u": u,
             "x": x,
@@ -822,37 +1417,92 @@ def mbar_rate_pmf(
             "resample": _resample,
             "counts": counts,
             "blocks": blocks,
+            "accelerator": accelerator,
         }
+        if accelerator is None and int(bootstrap) > 0 and 5 * len(x) <= max_cache_bytes:
+            b_idx, in_mask, all_in, l_widths, n_bins = _precompute_histogram_bins(x, edges)
+            context.update(
+                bin_idx=b_idx,
+                inside_mask=in_mask,
+                all_inside=all_in,
+                log_widths=l_widths,
+                nbins=n_bins,
+            )
 
         def tasks(compact=False):
             # Keep the existing single coordinator RNG stream and draw order.
             # Only the expensive solve/histogram/UI work leaves the coordinator;
             # at most one large index vector per worker is retained in memory.
             for draw in range(int(bootstrap)):
-                state = copy.deepcopy(rng.bit_generator.state) if compact else None
-                indices = np.concatenate(
-                    [
-                        _resample(base, block, rng) + start
-                        for base, block, start in zip(base_indices, blocks, offsets[:-1])
-                    ]
-                )
-                yield draw, state if compact else indices, context
+                if compact:
+                    state = copy.deepcopy(rng.bit_generator.state)
+                    if _resample is _block_resample:
+                        _advance_block_rng(counts, blocks, rng)
+                    else:
+                        for base, block in zip(base_indices, blocks):
+                            _resample(base, block, rng)
+                    yield draw, state, context
+                else:
+                    if _resample is _block_resample:
+                        indices = _block_resample_indices(counts, blocks, offsets, rng)
+                    else:
+                        indices = np.concatenate(
+                            [
+                                _resample(base, block, rng) + start
+                                for base, block, start in zip(base_indices, blocks, offsets[:-1])
+                            ]
+                        )
+                    yield draw, indices, context
 
         if bootstrap_executor is not None and bootstrap_workers > 1:
             # Reuse already allocated trajectory workers, including a managed
-            # pool whose coordinator is pinned to just one CPU. Submit bounded
-            # batches of RNG states; do not retain bootstrap*N sample indices.
-            iterator = tasks(compact=True)
-            results = []
-            while batch := list(islice(iterator, bootstrap_workers)):
-                results.extend(bootstrap_executor.map(_mbar_bootstrap_draw, batch))
+            # pool whose coordinator is pinned to just one CPU. Submit compact
+            # RNG states; do not retain bootstrap*N sample indices.
+            from ..parallel.execution import TaskExecutor, execution_plan
+
+            if type(bootstrap_executor) is TaskExecutor:
+                plan = execution_plan(bootstrap_executor.config)
+                if plan.backend == "process" and plan.trajectory_workers > bootstrap_workers:
+                    # Bootstrap analysis is CPU-only; scope oversized process
+                    # pools (including bead/gpu trajectory configs) to the
+                    # capped worker count rather than spawning extra workers.
+                    compact_tasks = list(tasks(compact=True))
+                    scoped = TaskExecutor(
+                        {
+                            "backend": "process",
+                            "mode": "serial",
+                            "trajectory_workers": int(bootstrap_workers),
+                            "threads_per_rank": int(plan.threads),
+                            "scheduling": plan.scheduling,
+                        }
+                    )
+                    results = scoped.map(_mbar_bootstrap_draw, compact_tasks)
+                elif plan.backend != "mpi" or plan.trajectory_workers <= bootstrap_workers:
+                    compact_tasks = list(tasks(compact=True))
+                    results = bootstrap_executor.map(_mbar_bootstrap_draw, compact_tasks)
+                else:
+                    iterator = tasks(compact=True)
+                    results = []
+                    while batch := list(islice(iterator, bootstrap_workers)):
+                        results.extend(bootstrap_executor.map(_mbar_bootstrap_draw, batch))
+            else:
+                iterator = tasks(compact=True)
+                results = []
+                while batch := list(islice(iterator, bootstrap_workers)):
+                    results.extend(bootstrap_executor.map(_mbar_bootstrap_draw, batch))
         elif bootstrap_workers == 1:
-            results = [_mbar_bootstrap_draw(task) for task in tasks()]
+            if accelerator is not None:
+                with threadpool_limits(limits=1, user_api="blas"):
+                    results = [_mbar_bootstrap_draw(task) for task in tasks()]
+            else:
+                results = [_mbar_bootstrap_draw(task) for task in tasks()]
         else:
             blas_threads = max(1, total_cores // bootstrap_workers)
             with threadpool_limits(limits=blas_threads, user_api="blas"):
                 results = _ordered_thread_map(
-                    _mbar_bootstrap_draw, tasks(), bootstrap_workers
+                    _mbar_bootstrap_draw,
+                    tasks(compact=_resample is _block_resample),
+                    bootstrap_workers,
                 )
         for result in results:
             record = result["record"]
@@ -917,9 +1567,18 @@ def mbar_rate_pmf(
         )
     if not gates[1]["passed"]:
         warnings.append(
-            f"Reweighting collapsed: global Kish weight ESS "
-            f"{weights_report['global_kish_ess']:.3g} < {min_weight_ess:g}; "
+            f"Reweighting collapsed: {weight_ess_scope} Kish weight ESS "
+            f"{effective_weight_ess:.3g} < {min_weight_ess:g}; "
             "the log-domain curve is diagnostic only."
+        )
+    elif (
+        min_weight_ess is not None
+        and weights_report["global_kish_ess"] < min_weight_ess
+    ):
+        warnings.append(
+            f"Global Kish weight ESS ({weights_report['global_kish_ess']:.3g}) is below "
+            f"{min_weight_ess:g} due to outer-tail frames outside the evaluated PMF domain; "
+            f"evaluated-domain Kish ESS is {effective_weight_ess:.3g}."
         )
     if bootstrap and len(draws) < 2:
         warnings.append(
@@ -1009,6 +1668,7 @@ def mbar_rate_pmf(
             ),
             "search_range": auto_range.tolist() if auto_range is not None else None,
             "search_endpoints": search_endpoints,
+            "search_boundary_hit": search_boundary_hit,
             "histogram": histogram_report(edges),
             "histogram_accumulation": "log_sum_exp",
             "continuous_interval": supported,

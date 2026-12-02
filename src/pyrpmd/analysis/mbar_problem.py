@@ -35,6 +35,9 @@ class ReducedPotentials:
             columns = self.indices[start:stop] if len(self.indices) else np.arange(start, stop)
             return self.values[np.ix_(self.rows, columns)]
         x = self.values[ix]
+        if self.values.shape[1] == 1 and self.periods[0] == 0.0:
+            delta = x[:, 0][None, :] - self.centers[self.rows, 0:1]
+            return (0.5 * self.beta * self.stiffness[self.rows, 0, 0])[:, None] * (delta * delta)
         delta = x[None] - self.centers[self.rows, None]
         for axis, period in enumerate(self.periods):
             if period:
