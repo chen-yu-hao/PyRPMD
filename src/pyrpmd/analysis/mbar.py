@@ -187,9 +187,12 @@ def solve_mbar(
         finite = all(np.isfinite(row).all() for row in u)
     if not finite:
         raise ValueError("MBAR energies must be finite")
-    target = np.zeros(u.shape[1]) if target_u is None else np.asarray(target_u, float)
-    if target.shape != (u.shape[1],) or not np.isfinite(target).all():
-        raise ValueError("target reduced potential must be finite [N]")
+    if target_u is None:
+        target = np.zeros(u.shape[1])
+    else:
+        target = np.asarray(target_u, float)
+        if target.shape != (u.shape[1],) or not np.isfinite(target).all():
+            raise ValueError("target reduced potential must be finite [N]")
     if (
         not np.isfinite(tolerance)
         or tolerance <= 0

@@ -135,8 +135,8 @@ FES、metadynamics 和 OPES 可通过 `sampling.thermostat_params` 选择正则�
 | `recrossing.child_pairs` / `bootstrap` | 2 / 100 | 每个母构型的子轨迹对数 / 重采样次数 |
 
 这些值不等同于 RPMDrate 手册的生产示例。初始窗距和刚度需要针对具体体系检查，尤其要验证默认 UI 的高斯近似。
-自适应选窗可以增加中心，`adaptive_umbrella.adapt_stiffness=true` 还可根据 pilot 矩自动调整各窗口刚度。
-[自动速率工作流（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/automatic-rate.md)同时启用两者，并默认采用 MBAR 估计器。
+自适应选窗可以增加中心；设置 `adaptive_umbrella.adapt_stiffness=true` 时还会根据 pilot 矩估计逐窗调节刚度。
+[自动 AUS 速率计算](../automatic-rate.md)同时启用这两项并默认使用 MBAR 估计器。
 
 启用 `[adaptive_umbrella]` 后，下列缺省值是 **pilot 选窗判据与资源上限**，不保证生产 PMF 或速率已收敛：
 
@@ -166,8 +166,8 @@ FES、metadynamics 和 OPES 可通过 `sampling.thermostat_params` 选择正则�
 | `[dynamics]`、`[sampling]`、`[parallel]` | 除 `pcet` 外全部 | 见上文与[执行与并行](execution.md)；`sampling.engine="native"` 配合 `thermostat_params` 选择 C++ PIMD 驱动（仅 `pimd`，见[材料与表面](periodic.md)） |
 | `[[cvs]]`、`[analysis]` | 各 FES 方法；`rate`、`network`、`site_rate`、`surface_rate` | CV 定义与重构设置，见下文 |
 | `[umbrella]` | 伞形 FES；`rate`、`network`、`site_rate`、`surface_rate` | 窗口中心与刚度；FES 中可写为 `[fes.umbrella]` |
-| `[reaction]` | `rate`（`drpmd` 可用 `electronic_weight`） | `fragments`、`forming_bonds`、`breaking_bonds`、`rinf`、`symmetry_factor`、`equivalent_paths`；`entry_side` 选择 TS 下降的一侧；`preparation` 调整 TS Hessian/下降（`gradient_tolerance`、`hessian_step`、`displacement`、`trace_step`、`trace_steps`、`bond_scale`） |
-| `[rate]` | `rate` | `pmf`、`auto`、`pmf_method`、`dividing_surface`、`pmf_search_range`、`compare_ui`、可选 `pmf_source`，见[PMF 来源](../enhanced-sampling.md#rate-选择-pmf-来源)与[自动速率（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/automatic-rate.md) |
+| `[reaction]` | `rate`（`drpmd` 可用 `electronic_weight`） | `fragments`、`forming_bonds`、`breaking_bonds`、`rinf`、`symmetry_factor`、`equivalent_paths`；`entry_side`（整数 `0` 或 `1`）选择 TS 下降的一侧；`preparation` 调整 TS Hessian/下降（`gradient_tolerance`、`hessian_step`、`displacement`、`trace_step`、`trace_steps`、`bond_scale`） |
+| `[rate]` | `rate` | `pmf`、`auto`（自动 AUS 控制器，见[自动 AUS 速率计算](../automatic-rate.md)）、`pmf_method`、`dividing_surface`、`pmf_search_range`、`compare_ui`、可选 `pmf_source`，见[PMF 来源](../enhanced-sampling.md#rate-选择-pmf-来源) |
 | `[rate.subspace_correction]` | `rate`（本地伞 PMF，或显式设置 `mode="factor_only"` + `path.source="mep"`） | 可选的 1D/2D 子空间精确量子速率修正 $C_S$：`enabled`、`mode`、`dimension`、`environment`、`model_2d`、`anchor`、`curvature`、`zero_point`、`path`、`quantum`、`rpmd`、`validity`、`execution`；见[子空间速率修正](../subspace-correction.md) |
 | `[recrossing]` | `rate`、`network`、`site_rate`、`surface_rate` | 母链数、母链间隔、child pairs、child 时间、bootstrap；`dynamics="trpmd"` 与 `friction_scale`，`child_batch_pairs` 批量传播 child；见 [TRPMD](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/trpmd-spectroscopy.md) 与[批量轨迹](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/batched-dynamics.md)（英文） |
 | `[collision]`、`[outcomes]` | `drpmd` | 发射分布、`energy`、`bmax`、总轨迹数、`max_time`；产物分类（`factory`、`channels`、`bond_cutoffs`、`exit_distance`、`persistence`、`check_interval`） |
@@ -295,7 +295,7 @@ stiffness = "0.002 hartree/bohr^2"      # 也可写 kappa
 | `pyrpmd prepare INPUT` | 显示准备信息 | `--pilot` 执行数值准备；`--output FILE` 写出 JSON |
 | `pyrpmd run INPUT` | 开始运行，或按输入继续 | `--output DIR`、`--resume`、`--stage subspace`（仅重跑 `[rate.subspace_correction]` 子空间后处理阶段）；`--init-from RUN_OR_CKPT`、`--init-index N`、`--init-bias`（[热启动](../warm-start.md)）；`--report` 在运行结束后出图 |
 | `pyrpmd status DIR` | 只读查询已提交步数进度、当前阶段与 ETA（不加载 PES） | `--watch`、`--interval SECONDS`、`--json`；见[进度监控与结构化日志](progress.md) |
-| `pyrpmd resume DIR` | 按保存的配置续跑 | `--workers N`、`--loop-backend auto`、`--block-steps N`；`--adaptive-max-rounds`、`--adaptive-max-windows`、`--adaptive-max-pilot-steps` 放宽已耗尽的自适应 pilot 预算 |
+| `pyrpmd resume DIR` | 按保存的配置续跑 | `--workers N`、`--loop-backend auto`、`--block-steps N`；`--adaptive-max-rounds`、`--adaptive-max-windows`、`--adaptive-max-pilot-steps` 放宽已耗尽的自适应 pilot 预算（`aus_budget_exhausted`）；`--auto-max-rounds` 放宽已耗尽的 `rate.auto` PMF/回穿轮次预算 |
 | `pyrpmd extend DIR` | 提高已有 dRPMD 时间预算或固定窗口气相速率的生产预算 | 必须且只能指定 `--max-time '20 ps'` 或 `--production-steps 200000`；二者均为新的总目标 |
 | `pyrpmd state-check INPUT` | 无碰撞赋速演化已准备核初态，检查谐振模式稳定性 | `--time '100 fs'`、`--samples 8`、`--stride 10`、`--output report.json` |
 | `pyrpmd analyze DIR` | 读取结果或离线重分析 | `--recompute`、`--bins`、`--bootstrap`；扩散选项见下文；`--report` |

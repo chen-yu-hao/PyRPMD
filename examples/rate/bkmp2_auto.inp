@@ -1,5 +1,8 @@
 # Build benchmarks/h3/build/libbkmp2.so with benchmarks/h3/build_pes.py first.
 # Sampling automation does not establish bead/timestep/Rinf convergence.
+# Monitor with `pyrpmd status runs/bkmp2-auto`, inspect with `pyrpmd report runs/bkmp2-auto`,
+# and recover exhausted budgets via `pyrpmd resume runs/bkmp2-auto --adaptive-max-rounds N`
+# or `--auto-max-rounds N`.
 schema_version = 2
 task = "rate"
 preset = "production"

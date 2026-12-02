@@ -293,23 +293,29 @@ center or on an interior edge is accepted. When `analysis.ranges` is omitted
 
 MBAR rate histograms accumulate bin mass with log-sum-exp from normalized log
 weights, so tiny nonzero weights no longer underflow into masked/NaN bins.
-`weight_diagnostics` reports the global Kish ESS, per-stream ESS and weight
-fraction, endpoint-bin ESS, the maximum normalized weight and the log-weight
-span. Log-domain arithmetic only recovers a **diagnostic** curve; the rate stays
+`weight_diagnostics` reports the evaluated-domain Kish ESS
+(`evaluated_domain_kish_ess`), minimum in-path bin ESS
+(`path_minimum_bin_kish_ess`), global Kish ESS (`global_kish_ess`), dominant
+frame metadata (`dominant_frame`), per-stream ESS and weight fraction,
+endpoint-bin ESS, the maximum normalized weight and the log-weight span.
+Log-domain arithmetic only recovers a **diagnostic** curve; the rate stays
 gated:
 
 | Gate | Default | Option (`[rate]`) | Failure status |
 | --- | --- | --- | --- |
-| Global Kish weight ESS (collapse alarm) | ≥ 2 | `pmf_min_weight_ess` | `weight_ess_collapse` |
+| Evaluated-domain Kish weight ESS (collapse alarm) | ≥ 2 | `pmf_min_weight_ess` | `weight_ess_collapse` |
 | Reference/dividing-surface bin ESS | ≥ 2 | `pmf_min_endpoint_ess` | `endpoint_weight_ess_collapse` |
 | Stream mean within N bias widths `1/sqrt(beta K)` of its center | N = 20 | `pmf_max_window_displacement` | `umbrella_stream_anomaly` |
 | Final centroid on the regular branch `s0-s1>0` of RPMDrate ξ | always | — | `umbrella_stream_anomaly` |
 | Adaptive umbrella: frozen-production overlap, per-window ESS and coverage | adaptive targets | `[adaptive_umbrella]` | `adaptive_production_targets_not_met` |
 
-The global ESS of unbiased umbrella weights is small even for healthy data,
-because edge-window weights grow like `exp(beta K (xi-c)^2/2)`; its floor only
-rejects collapse onto one or two frames. The endpoint-bin ESS measures the
-support that enters the barrier. Set a gate to `"off"` only for a deliberate
+Because outer-edge umbrella weights grow like `exp(beta K (xi-c)^2/2)` beyond
+the outermost centers without entering `F(xi*) - F(xi_ref)`, `weight_ess_collapse`
+gates on the evaluated PMF/search domain (`evaluated_domain_kish_ess`, with
+`global_kish_ess` still reported and emitting a warning if outer-tail frames
+depress global ESS alone). Its floor rejects collapse onto one or two frames
+inside the evaluated domain, while the endpoint-bin ESS measures the support
+that enters the barrier. Set a gate to `"off"` only for a deliberate
 diagnostic. A failed gate gives
 `ready=false`, `status="unsupported_pmf"`, `curve_role="diagnostic_only"`,
 `k_qtst=null` and no recrossing; any would-be barrier appears only as

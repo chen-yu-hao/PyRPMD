@@ -14,12 +14,27 @@ def ui_umbrella_diagnostics(streams, config, options):
     """Check UI's empirical support and overlap; do not estimate uncertainty."""
     from ..analysis.fes import reconstruct_fes
 
+    bins = options["bins"]
+    if (config.get("rate", {}).get("auto")
+            and isinstance(bins, (int, np.integer)) and not isinstance(bins, bool)):
+        stiffnesses = np.asarray([np.asarray(s["stiffness"], float).reshape(-1)[0] for s in streams], float)
+        if len(stiffnesses) and np.all(stiffnesses > 0):
+            min_thermal = float(np.min(np.sqrt(1.0 / (config["beta"] * stiffnesses))))
+            if options["ranges"] is not None:
+                lo, hi = map(float, options["ranges"])
+            else:
+                all_x = np.concatenate([np.asarray(s["samples"], float).reshape(-1) for s in streams])
+                lo, hi = float(all_x.min()), float(all_x.max())
+            span = hi - lo
+            if np.isfinite(min_thermal) and min_thermal > 0 and span > 0:
+                needed = int(np.ceil(span / (0.45 * min_thermal)))
+                bins = max(int(bins), min(320, needed))
     data = reconstruct_fes(
         [s["samples"] for s in streams],
         [s["center"] for s in streams],
         [s["stiffness"] for s in streams],
         config["beta"],
-        bins=options["bins"],
+        bins=bins,
         ranges=None if options["ranges"] is None else [options["ranges"]],
         bootstrap=0,
         min_count=options["min_count"],

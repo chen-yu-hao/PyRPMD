@@ -127,6 +127,9 @@ def _next_options(result, children, options, target, kappa_target=.01):
     # block length, but contains no measured correlation to tune spacing from.
     if correlation > 1 and (result.get("kappa_standard_error") or 0.) > 0:
         updated["parent_interval_steps"] *= min(4, int(np.ceil(correlation)))
+        updated["equilibration_steps"] = max(
+            updated["equilibration_steps"], 4 * updated["parent_interval_steps"]
+        )
         actions.append("increase_parent_spacing")
     if (support.get("independent_parent_chains", 0) < 2
             or (correlation >= options["parent_samples"] and (result.get("kappa_standard_error") or 0.) > 0)):

@@ -32,7 +32,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[test,plots]'
-      - run: python -m pytest -q tests/test_report*.py --junitxml="$RUNNER_TEMP/analysis-reports-junit.xml"
+      - run: python -m pytest -q tests/test_report*.py tests/test_auto_rate_fixes.py tests/test_auto_rate_ci_smoke.py --junitxml="$RUNNER_TEMP/analysis-reports-junit.xml"
       - name: Validate actual workflow output and numerical plot data
         run: |
           python -m benchmarks.analysis_reports.validate --output "$RUNNER_TEMP/analysis-validation" --formats png pdf svg --style nature

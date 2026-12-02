@@ -31,8 +31,12 @@ check_channel = true
 
 所有原子索引使用全体系 TS 的同一个顺序，从 0 开始；片段不得重复或遗漏原子。
 TS 起步的 `rate` 不要求另给两份反应物 XYZ。schema 2 默认 `definition="explicit"`，
-需要推断时明确写 `definition="infer"`，见 [`minimal.inp`](../../examples/rate/minimal.inp)。
-推断要求通道检查；不唯一或不符合声明的候选不能成为已准备好的运行。
+需要推断时明确写 `definition="infer"`，见 [`minimal.inp`](../../examples/rate/minimal.inp) 与
+[`automatic.inp`](../../examples/rate/automatic.inp)。推断要求通道检查，在未显式提供
+`equivalent_paths` 且 `symmetry_factor = 1.0` 时会枚举对称等价反应物置换通道，并在数值
+准备阶段检验势能面置换不变性（不满足势能面置换对称性的候选将被剔除并记录警告）；
+不对称反应若两侧均有候选，需提供整数 `reaction.entry_side = 0` 或 `1` 或改为显式定义。
+自动 AUS 采样模式见[自动 AUS 速率计算](automatic-rate.md)。
 
 `ts_action="validate"` 不改坐标，检查驻点与一阶鞍点；`"refine"` 允许先做 P-RFO 细化；
 `"none"` 明确跳过 TS 检查，仅适用于给定 TS、完整显式反应且 `check_channel=false`。

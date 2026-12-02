@@ -115,6 +115,34 @@ jobs:
             ${{ runner.temp }}/nah2-original-fortran.json
             ${{ runner.temp }}/nah2-nrpmd/results/summary.json
             ${{ runner.temp }}/nah2-rpsh/results/summary.json
+  auto-rate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -e '.[test,plots]'
+      - name: Validate automatic rate example inputs
+        timeout-minutes: 3
+        run: |
+          pyrpmd validate examples/rate/automatic.inp --check-pes
+          pyrpmd validate examples/rate/bkmp2_auto.inp
+          pyrpmd validate examples/rate/hch4_auto.inp
+      - name: Run automatic rate regressions and end-to-end smoke
+        timeout-minutes: 5
+        run: >-
+          python -m pytest -q
+          tests/test_auto_rate_fixes.py
+          tests/test_auto_rate_ci_smoke.py
+          tests/test_auto_workflow_fixes.py
+          tests/test_pes_engine_fixes.py
+          tests/test_rate_support_fixes.py
   electronic-structure:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -144,7 +172,7 @@ jobs:
       - run: python -m pytest -q -m "not campaign"
   library-windows:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'

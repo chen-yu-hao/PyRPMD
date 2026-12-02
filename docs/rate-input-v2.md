@@ -39,9 +39,14 @@ partitions must cover the system without missing or repeated atoms.
 
 `definition="explicit"` is the schema-2 default. Choose `definition="infer"`
 explicitly to infer an entrance from the unstable mode and downhill traces;
-[`minimal.inp`](../examples/rate/minimal.inp) demonstrates this convenience mode.
-Inference requires a channel check, and ambiguous or inconsistent candidates do
-not become ready runs.
+[`minimal.inp`](../examples/rate/minimal.inp) and [`automatic.inp`](../examples/rate/automatic.inp)
+demonstrate this mode. Inference requires a channel check, enumerates
+symmetry-equivalent reactant permutations when `equivalent_paths` is omitted
+and `symmetry_factor = 1.0` (verifying PES permutation invariance during
+numerical preparation and dropping non-invariant permutations with a warning),
+and rejects ambiguous candidates unless an integer `reaction.entry_side` (`0`
+or `1`) or explicit chemistry is supplied. See
+[Automatic AUS rate calculations](automatic-rate.md) for `rate.auto`.
 
 `ts_action="validate"` checks the supplied coordinates for a stationary,
 first-order saddle without moving them. `"refine"` permits P-RFO refinement

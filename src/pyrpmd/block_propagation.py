@@ -9,6 +9,8 @@ from dataclasses import dataclass
 import copy
 import json
 import numbers
+import pickle
+from types import SimpleNamespace
 import numpy as np
 
 from . import cv as cv_module
@@ -60,10 +62,47 @@ class BlockResult:
         )
 
 
+def _picklable_result(result):
+    """Preserve BlockResult directly; fall back cleanly for unpicklable stubs."""
+    if result is None or isinstance(result, BlockResult):
+        return result
+    try:
+        pickle.dumps(result)
+    except Exception:
+        return SimpleNamespace(
+            backend=getattr(result, "backend", None),
+            completed=getattr(result, "completed", None),
+            requested=getattr(result, "requested", None),
+            error=getattr(result, "error", None),
+        )
+    return result
+
+
 class PropagationError(RuntimeError):
-    def __init__(self, result):
-        self.result = result
-        super().__init__(f"{result.backend} propagation failed after {result.completed}/{result.requested} steps: {result.error}")
+    def __init__(self, result, message=None):
+        if isinstance(result, str):
+            self.result = None
+            text = result if message is None else str(message)
+        else:
+            self.result = result
+            if message is None:
+                text = (
+                    f"{result.backend} propagation failed after "
+                    f"{result.completed}/{result.requested} steps: {result.error}"
+                )
+            else:
+                text = str(message)
+        super().__init__(text)
+
+    def __reduce__(self):
+        extra = {k: v for k, v in self.__dict__.items() if k != "result"}
+        if self.result is None:
+            args = (str(self),)
+        else:
+            args = (_picklable_result(self.result), str(self))
+        if extra:
+            return (type(self), args, extra)
+        return (type(self), args)
 
 
 def _pair(atoms, natoms):
@@ -694,7 +733,7 @@ def propagate_block(dynamics, state, steps, *, bias=None, cv=None, constraint=No
                     record_energy=True, record_states=False, backend=None, raise_on_error=True,
                     outcome=None, record_previous=False, reuse_forces=None,
                     check_energy=False, diagnostics=None, record_step_energies=False,
-                    refresh=None):
+                    refresh=None, _force_cache=None):
     """Advance at most 4096 selected-integrator steps, observing in step order.
 
     ``observe`` is a length-steps boolean mask (default: all steps). A failure
@@ -877,6 +916,8 @@ def propagate_block(dynamics, state, steps, *, bias=None, cv=None, constraint=No
     if composed and steps and backend == "native":
         raise RuntimeError("native composed prefix does not support these observation/constraint callbacks; use auto/python")
     if steps and selected == "native":
+        if _force_cache is not None:
+            _force_cache.clear()
         # The lease pins the owner and prevents concurrent context destruction.
         # The integrator lock protects all use of this Cayley context.
         options.update(outcome=outcome_spec, previous=previous_state, reuse_forces=bool(reuse_forces))
@@ -911,6 +952,16 @@ def propagate_block(dynamics, state, steps, *, bias=None, cv=None, constraint=No
         reuse = fast and bool(reuse_forces)
         force = np.empty_like(state.q) if fast else None
         force_valid = False
+        if _force_cache is not None:
+            if (reuse and _force_cache.get("valid")
+                    and _force_cache.get("q") is not None
+                    and _force_cache.get("force") is not None
+                    and _force_cache["q"].shape == state.q.shape
+                    and _force_cache["force"].shape == state.q.shape
+                    and np.array_equal(_force_cache["q"], state.q)):
+                np.copyto(force, _force_cache["force"])
+                force_valid = True
+            _force_cache["valid"] = False
         refresh_index = 0
         # Reused transaction buffers: a failed step restores exactly this state.
         backup_q = np.empty_like(state.q);backup_p = np.empty_like(state.p)
@@ -1000,6 +1051,19 @@ def propagate_block(dynamics, state, steps, *, bias=None, cv=None, constraint=No
             if refreshed_this_step:
                 refresh_index += 1
                 refreshes_completed += 1
+        if _force_cache is not None:
+            if reuse and force_valid and error is None:
+                if _force_cache.get("q") is None or _force_cache["q"].shape != state.q.shape:
+                    _force_cache["q"] = state.q.copy()
+                else:
+                    np.copyto(_force_cache["q"], state.q)
+                if _force_cache.get("force") is None or _force_cache["force"].shape != force.shape:
+                    _force_cache["force"] = force.copy()
+                else:
+                    np.copyto(_force_cache["force"], force)
+                _force_cache["valid"] = True
+            else:
+                _force_cache.clear()
         if refresh_plan is not None:
             refresh_plan.commit(refreshes_completed)
         if previous_state is not None and completed and error is None:

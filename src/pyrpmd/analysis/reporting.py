@@ -572,6 +572,27 @@ def collect_run(directory, *, label=None, prefix="run-001", energy_unit="kcal/mo
     if run["task"] in ("rate", "surface_rate", "site_rate"):
         _rate_artifacts(run, energy_unit, length_unit)
         folder = artifacts / ("pmf" if run["task"] == "site_rate" else "umbrella")
+        if run["task"] == "rate" and artifacts == path:
+            auto_state = path / "auto-rate" / "state.json"
+            if auto_state.is_file():
+                try:
+                    saved_state = _json(run, auto_state)
+                    candidate = saved_state.get("sampling_directory")
+                    if isinstance(candidate, str) and candidate:
+                        resolved_dir = (
+                            Path(candidate).resolve()
+                            if Path(candidate).is_absolute()
+                            else (path / candidate).resolve()
+                        )
+                        root_resolved = path.resolve()
+                        if (resolved_dir == root_resolved or root_resolved in resolved_dir.parents) and resolved_dir.is_dir():
+                            folder = resolved_dir
+                        else:
+                            local_candidate = path / Path(candidate).name
+                            if local_candidate.is_dir():
+                                folder = local_candidate
+                except (OSError, ValueError):
+                    pass
         collected = False
         if (folder / "fes.npz").exists():
             collected = _guard(run, "umbrella sampling", lambda: _fes_artifacts(run, folder, energy_unit, length_unit))

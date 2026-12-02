@@ -6,6 +6,8 @@ beads = 4
 
 [system]
 transition_state = "ts.xyz"
+charge = 0
+multiplicity = 2
 
 [potential]
 provider = "python"

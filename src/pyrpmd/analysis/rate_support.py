@@ -190,6 +190,74 @@ def kish_ess(log_weights):
     return float(np.exp(2 * logsumexp(lw) - logsumexp(2 * lw)))
 
 
+def log_binned_kish_ess(values, log_weights, edges, frame_inefficiency=None):
+    """Binned Kish ESS in the log domain, avoiding float64 ``weights**2`` underflow.
+
+    Accepts 1D or ND ``values`` (``[N]`` or ``[N, D]``) and either a single 1D
+    edge array or a sequence of ``D`` edge arrays matching ``np.histogramdd``
+    (half-open bins with the last edge inclusive on each axis). When
+    ``frame_inefficiency`` is provided, computes ``(sum w)^2 / sum(g * w^2)``
+    per bin by subtracting each bin's maximum log weight before exponentiating.
+    """
+    pts = np.asarray(values, float)
+    if pts.ndim == 1:
+        pts = pts[:, None]
+    if pts.ndim != 2:
+        raise ValueError("values must have shape [N] or [N, D]")
+    n_samples, ndim = pts.shape
+    lw = np.asarray(log_weights, float).reshape(-1)
+    if lw.shape != (n_samples,):
+        raise ValueError("one log weight per sample is required")
+    if frame_inefficiency is not None:
+        g = np.asarray(frame_inefficiency, float).reshape(-1)
+        if g.shape != (n_samples,) or not np.isfinite(g).all() or np.any(g <= 0):
+            raise ValueError("frame_inefficiency must be finite positive [N]")
+    else:
+        g = None
+
+    if isinstance(edges, np.ndarray) and edges.ndim == 1:
+        edge_list = [np.asarray(edges, float)]
+    elif isinstance(edges, (list, tuple)) and len(edges) > 0 and np.ndim(edges[0]) == 0:
+        edge_list = [np.asarray(edges, float)]
+    else:
+        edge_list = [np.asarray(e, float) for e in edges]
+    if len(edge_list) != ndim:
+        raise ValueError("edges dimension must match values")
+
+    shape = tuple(len(e) - 1 for e in edge_list)
+    if any(s < 1 for s in shape):
+        raise ValueError("each edge array must contain at least 2 edges")
+    total_bins = int(np.prod(shape))
+    inside = np.isfinite(lw)
+    flat = np.zeros(n_samples, dtype=np.int64)
+    stride = 1
+    for axis in range(ndim - 1, -1, -1):
+        e = edge_list[axis]
+        nb = shape[axis]
+        coord = pts[:, axis]
+        finite_coord = np.isfinite(coord)
+        idx = np.searchsorted(e, coord, side="right") - 1
+        idx[coord == e[-1]] = nb - 1
+        valid = finite_coord & (idx >= 0) & (idx < nb)
+        inside &= valid
+        flat += np.where(valid, idx, 0) * stride
+        stride *= nb
+
+    ess = np.zeros(total_bins, dtype=float)
+    if np.any(inside):
+        b = flat[inside]
+        lwi = lw[inside]
+        peak = np.full(total_bins, -np.inf)
+        np.maximum.at(peak, b, lwi)
+        shifted = lwi - peak[b]
+        w1 = np.exp(shifted)
+        w2 = w1 * w1 if g is None else (w1 * w1) * g[inside]
+        s1 = np.bincount(b, weights=w1, minlength=total_bins)
+        s2 = np.bincount(b, weights=w2, minlength=total_bins)
+        np.divide(s1 * s1, s2, out=ess, where=s2 > 0.0)
+    return ess.reshape(shape)
+
+
 def fit_log_weights(fit):
     """Normalized log weights of an MBAR fit, also for legacy result objects."""
     lw = getattr(fit, "log_weights", None)
@@ -203,10 +271,16 @@ def fit_log_weights(fit):
     return lw
 
 
-def weight_diagnostics(log_weights, x, offsets, edges, brackets=None):
-    """Global, per-stream and endpoint degeneracy of normalized weights."""
+def weight_diagnostics(
+    log_weights, x, offsets, edges, brackets=None, *, domain_bins=None, center_range=None
+):
+    """Global, evaluated-domain, per-stream and endpoint degeneracy of normalized weights."""
     lw = np.asarray(log_weights, float)
-    finite = lw[np.isfinite(lw)]
+    x_arr = np.asarray(x, float).reshape(-1)
+    edges_arr = np.asarray(edges, float)
+    nbins = len(edges_arr) - 1
+    finite_mask = np.isfinite(lw)
+    finite = lw[finite_mask]
     streams = []
     for stream, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:])):
         part = lw[start:stop]
@@ -227,16 +301,64 @@ def weight_diagnostics(log_weights, x, offsets, edges, brackets=None):
             continue
         bins = []
         for index in sorted(set(bracket)):
-            selected = (x >= edges[index]) & (
-                (x < edges[index + 1]) | ((index == len(edges) - 2) & (x == edges[-1])))
+            selected = (x_arr >= edges_arr[index]) & (
+                (x_arr < edges_arr[index + 1]) | ((index == nbins - 1) & (x_arr == edges_arr[-1])))
             bins.append({"bin": int(index), "raw_count": int(selected.sum()),
                          "kish_ess": kish_ess(lw[selected])})
         endpoints[name] = {"bins": bins,
                            "minimum_kish_ess": min((b["kish_ess"] for b in bins), default=0.0)}
+
+    bin_ess = log_binned_kish_ess(x_arr, lw, edges_arr)
+    evaluated_domain_bins = None
+    evaluated_domain_range = None
+    evaluated_domain_frames = None
+    evaluated_domain_kish_ess = None
+    path_minimum_bin_kish_ess = None
+    domain_mask = None
+    if domain_bins is not None:
+        lo_bin, hi_bin = int(domain_bins[0]), int(domain_bins[1])
+        if 0 <= lo_bin <= hi_bin < nbins:
+            evaluated_domain_bins = [lo_bin, hi_bin]
+            evaluated_domain_range = [float(edges_arr[lo_bin]), float(edges_arr[hi_bin + 1])]
+            domain_mask = (x_arr >= edges_arr[lo_bin]) & (
+                (x_arr < edges_arr[hi_bin + 1])
+                | ((hi_bin == nbins - 1) & (x_arr == edges_arr[-1]))
+            )
+            evaluated_domain_frames = int(domain_mask.sum())
+            evaluated_domain_kish_ess = kish_ess(lw[domain_mask])
+            path_minimum_bin_kish_ess = float(np.min(bin_ess[lo_bin : hi_bin + 1]))
+
+    dominant_frame = None
+    if len(finite):
+        finite_indices = np.flatnonzero(finite_mask)
+        dom_idx = int(finite_indices[int(np.argmax(finite))])
+        dom_stream = int(np.searchsorted(offsets[1:], dom_idx, side="right"))
+        dom_x = float(x_arr[dom_idx])
+        dominant_frame = {
+            "frame": dom_idx,
+            "stream": dom_stream,
+            "coordinate": dom_x,
+            "normalized_weight": float(np.exp(lw[dom_idx])),
+            "in_evaluated_domain": (
+                bool(domain_mask[dom_idx]) if domain_mask is not None else None
+            ),
+            "in_histogram_range": bool(edges_arr[0] <= dom_x <= edges_arr[-1]),
+            "outside_umbrella_centers": (
+                bool(dom_x < float(center_range[0]) or dom_x > float(center_range[1]))
+                if center_range is not None else None
+            ),
+        }
+
     return {
         "global_kish_ess": kish_ess(lw),
+        "evaluated_domain_kish_ess": evaluated_domain_kish_ess,
+        "evaluated_domain_bins": evaluated_domain_bins,
+        "evaluated_domain_range": evaluated_domain_range,
+        "evaluated_domain_frames": evaluated_domain_frames,
+        "path_minimum_bin_kish_ess": path_minimum_bin_kish_ess,
+        "dominant_frame": dominant_frame,
         "frames": int(len(lw)),
-        "zero_weight_frames": int((~np.isfinite(lw)).sum()),
+        "zero_weight_frames": int((~finite_mask).sum()),
         "max_normalized_weight": float(np.exp(finite.max())) if len(finite) else 0.0,
         "log_weight_span": float(finite.max() - finite.min()) if len(finite) else None,
         "per_stream": streams,

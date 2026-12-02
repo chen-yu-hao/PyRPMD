@@ -72,6 +72,11 @@ def normalize_reaction_input(data):
     for key in ("fragments", "product_fragments"):
         if key in reaction:
             reaction[key] = _fragments(reaction[key], f"reaction.{key}")
+    if "entry_side" in reaction:
+        side = reaction["entry_side"]
+        if isinstance(side, bool) or not isinstance(side, Integral) or int(side) not in (0, 1):
+            raise InputError("reaction.entry_side must be 0 or 1")
+        reaction["entry_side"] = int(side)
 
     definition = reaction.get("definition", "explicit")
     if not isinstance(definition, str) or definition not in ("explicit", "infer"):

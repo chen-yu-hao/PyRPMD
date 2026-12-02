@@ -1,15 +1,26 @@
 # RPMD rate inputs
 
-## Physical BKMP2 H + H₂ exchange
+## Physical BKMP2 H + H₂ exchange and automatic AUS rates
 
 For a **real BKMP2 H + H₂ rate calculation**, use
-[`bkmp2_pilot.inp`](bkmp2_pilot.inp) for a functional smoke test or
-[`bkmp2_production.inp`](bkmp2_production.inp) for a production-scale starting
-input. [`BKMP2_README.md`](BKMP2_README.md) gives the compiler, pinned PES
+[`bkmp2_pilot.inp`](bkmp2_pilot.inp) for a functional smoke test,
+[`bkmp2_production.inp`](bkmp2_production.inp) for a manual fixed-grid production
+input, or [`bkmp2_auto.inp`](bkmp2_auto.inp) for the automatic adaptive umbrella
+sampling (AUS) + recrossing controller (`rate.auto = true`).
+[`BKMP2_README.md`](BKMP2_README.md) gives the compiler, pinned PES
 source, pre-run numerical verification, command sequence, and **mandatory
-convergence** checks. Both inputs use the existing validated physical BKMP2
+convergence** checks. All three BKMP2 inputs use the validated physical BKMP2
 implementation in `benchmarks/h3/pes.py`, with two equivalent exchange
-channels and explicit H masses; neither automatically certifies a converged rate.
+channels and explicit H masses; none automatically certifies physical convergence.
+
+For a minimal analytic automatic-rate smoke test, see [`automatic.inp`](automatic.inp)
+(which uses reaction inference and automatically discovers the symmetric exchange
+permutation `[[0, 2, 1]]`). For a **polyatomic 6-atom automatic-rate example**
+(`H + CH₄ → H₂ + CH₃` on the published CBE/PES-2008 surface with 4 equivalent
+abstraction channels), see [`hch4_auto.inp`](hch4_auto.inp) after building the
+pinned library via `python -m benchmarks.hch4.build_pes --output benchmarks/hch4/build/libcbe2008.so`.
+See the full [Automatic AUS rate guide](../../docs/automatic-rate.md)
+([中文指南](../../docs/zh/automatic-rate.md)).
 
 ## Analytic teaching and workflow regression inputs
 

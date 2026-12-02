@@ -998,7 +998,8 @@ def _validate_umbrella_sampling(config, system):
 
 
 def sample_umbrellas(config, system, output, executor=None, *, production_steps=None,
-                     checkpoint_output=None, _postprocess=None, replicas=None):
+                     checkpoint_output=None, _postprocess=None, replicas=None,
+                     _floor_production_to_pilot=False):
     """Sample independent umbrella streams without reconstructing a FES.
 
     The returned bundle carries the effective (possibly adaptively frozen)
@@ -1023,7 +1024,10 @@ def sample_umbrellas(config, system, output, executor=None, *, production_steps=
         if adaptive_options(config)["enabled"]:
             if production_steps is not None or checkpoint_output is not None or replicas is not None:
                 raise ValueError("production extension requires independent fixed windows")
-            return sample_adaptive_umbrellas(config, system, output, executor=executor)
+            return sample_adaptive_umbrellas(
+                config, system, output, executor=executor,
+                floor_production_to_pilot=_floor_production_to_pilot,
+            )
     config = copy.deepcopy(config)
     _, tasks = _make_tasks(config, system, output if checkpoint_output is None else checkpoint_output,
                           production_steps=production_steps, replicas=replicas)

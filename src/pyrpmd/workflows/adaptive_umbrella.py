@@ -25,6 +25,7 @@ from functools import partial
 from pathlib import Path
 
 import numpy as np
+from scipy.special import logsumexp
 
 from ..analysis.fes import (
     CV_CORRELATION_OBSERVABLES,
@@ -270,24 +271,75 @@ def _overlap_diagnostic(overlap, target, metric):
     }, scores, pairs, strong
 
 
-def _coverage_diagnostic(samples, weights, frame_inefficiency, periods, options):
+def _coverage_diagnostic(samples, weights, frame_inefficiency, periods, options, *,
+                         log_weights=None):
     """Local Kish ESS with a conservative per-stream CV correlation factor.
 
     This is a pilot support diagnostic, not a free-energy error estimate: it
     does not account for uncertainty in fitted MBAR offsets or unseen basins.
     Every declared grid cell has equal importance, including zero-count cells.
+    Accumulation stays in the log domain per bin so tiny MBAR weights never
+    underflow ``weights**2`` to zero in populated cells.
     """
     edges = [np.linspace(lower, upper, n + 1)
              for n, (lower, upper) in zip(options["coverage_bins"], options["coverage_ranges"])]
-    values = np.array(samples, copy=True)
+    values = np.array(samples, dtype=float, copy=True)
+    if values.ndim == 1:
+        values = values[:, None]
     for axis, period in enumerate(periods):
         if period is not None:
             lower = edges[axis][0]
             values[:, axis] = lower + (values[:, axis] - lower) % period
-    counts, _ = np.histogramdd(values, edges)
-    mass, _ = np.histogramdd(values, edges, weights=weights)
-    variance, _ = np.histogramdd(values, edges, weights=weights**2 * frame_inefficiency)
-    ess = np.divide(mass**2, variance, out=np.zeros_like(mass), where=variance > 0)
+    shape = tuple(int(n) for n in options["coverage_bins"])
+    nbins = prod(shape)
+    n_samples = len(values)
+    if log_weights is None:
+        w = np.asarray(weights, float).reshape(-1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            lw = np.where(np.isfinite(w) & (w > 0), np.log(w), -np.inf)
+    else:
+        lw = np.asarray(log_weights, float).reshape(-1)
+    g = np.asarray(frame_inefficiency, float).reshape(-1)
+    if len(lw) != n_samples or len(g) != n_samples:
+        raise ValueError("coverage weights and correlation factors must match sample count")
+    inside = np.ones(n_samples, dtype=bool)
+    axis_indices = []
+    for axis, (edge, n_axis) in enumerate(zip(edges, shape)):
+        coord = values[:, axis]
+        idx = np.searchsorted(edge, coord, side="right") - 1
+        idx[coord == edge[-1]] = n_axis - 1
+        inside &= np.isfinite(coord) & (idx >= 0) & (idx < n_axis)
+        axis_indices.append(idx)
+    flat = (
+        np.ravel_multi_index(tuple(idx[inside] for idx in axis_indices), shape)
+        if np.any(inside) else np.empty(0, dtype=np.intp)
+    )
+    counts = np.bincount(flat, minlength=nbins).reshape(shape)
+    ess_flat = np.zeros(nbins, dtype=float)
+    if len(flat):
+        lw_in = lw[inside]
+        g_in = g[inside]
+        finite = np.isfinite(lw_in)
+        if np.any(finite):
+            f_idx = flat[finite]
+            f_lw = lw_in[finite]
+            peak = np.full(nbins, -np.inf)
+            np.maximum.at(peak, f_idx, f_lw)
+            num = np.zeros(nbins, dtype=float)
+            np.add.at(num, f_idx, np.exp(f_lw - peak[f_idx]))
+            finite_g = finite & np.isfinite(g_in) & (g_in > 0)
+            if np.any(finite_g):
+                g_idx = flat[finite_g]
+                term = 2.0 * (lw_in[finite_g] - peak[g_idx]) + np.log(g_in[finite_g])
+                peak2 = np.full(nbins, -np.inf)
+                np.maximum.at(peak2, g_idx, term)
+                sum2 = np.zeros(nbins, dtype=float)
+                np.add.at(sum2, g_idx, np.exp(term - peak2[g_idx]))
+                good = (num > 0) & (sum2 > 0)
+                ess_flat[good] = np.exp(
+                    2.0 * np.log(num[good]) - (peak2[good] + np.log(sum2[good]))
+                )
+    ess = ess_flat.reshape(shape)
     supported = ess >= options["min_bin_effective_samples"]
     fraction = float(supported.mean())
     return {
@@ -359,7 +411,9 @@ def diagnose_and_refine(streams, centers, stiffness, beta, periods, options, *,
                                   for group, factors in zip(groups, stream_g)
                                   for s, g in zip(group, factors)])
         coverage, edges, bin_ess, supported = _coverage_diagnostic(
-            joined, mbar.weights, frame_g, periods, options)
+            joined, mbar.weights, frame_g, periods, options,
+            log_weights=getattr(mbar, "log_weights", None),
+        )
         if not coverage["target_met"]:
             # Put at most one candidate at each deficient cell's center. If a
             # center already exists, subsequent pilots get longer instead of
@@ -447,6 +501,8 @@ def extend_adaptive_budget(output, limits):
         plan["stiffness"] = update["next_stiffness"]
         if plan.get("schema_version", 1) >= 4:
             plan["initial_stiffness"] = update["next_initial_stiffness"]
+            if "next_stiffness_floor_scales" in update:
+                plan["stiffness_floor_scales"] = update["next_stiffness_floor_scales"]
         for key in ("stiffness_scale", "stiffness_floor_scale"):
             if key in update:
                 plan[key] = update[key]
@@ -481,6 +537,7 @@ def _open_plan(config, system, output, centers, stiffness, options, create=True)
         plan.update(schema_version=4, stiffness_policy="per_window_moments",
                     stiffness=_window_matrices(stiffness, len(centers), centers.shape[1]).tolist())
         plan["initial_stiffness"] = copy.deepcopy(plan["stiffness"])
+        plan["stiffness_floor_scales"] = [1.0 / 64.0] * len(centers)
     _save_plan(output, plan)
     return plan
 
@@ -543,21 +600,49 @@ def _stiffness_decision(streams, centers, stiffness, beta, periods, report, plan
             "stiffness_scale": next_scale, "stiffness_floor_scale": floor}
 
 
+def _propagate_floor_scales(centers, floors, targets, periods, default_floor=1.0 / 64.0):
+    """Carry each existing window's centering stiffness floor to matching targets."""
+    centers = np.asarray(centers, float)
+    targets = np.asarray(targets, float)
+    floors = np.asarray(floors, float)
+    result = []
+    for target in targets:
+        delta = displacement(centers, target, periods)
+        dist2 = np.einsum("ni,ni->n", delta, delta)
+        nearest = int(np.argmin(dist2))
+        if dist2[nearest] < 1e-24:
+            result.append(float(floors[nearest]))
+        else:
+            result.append(float(default_floor))
+    return result
+
+
 def _window_stiffness_decision(streams, centers, stiffness, beta, periods, report, plan):
     """Infer local curvature from biased moments, and tune each spring alone.
 
     In one dimension, F''(mean) = 1/(beta*variance) - K. Targeting a width
     comparable to the neighboring spacing compensates a negative barrier
     curvature while allowing softer springs in flat regions. The mean shift
-    supplies a separate lower bound on K in steep regions. Updates require
-    effective pilot samples, are damped/bounded, and never change production.
+    supplies a separate lower bound on K in steep regions. Once a window fails
+    centering and is stiffened, its new spring scale becomes a permanent
+    per-window floor so subsequent rounds cannot oscillate downward again.
+    Updates require effective pilot samples, are damped/bounded, and never
+    change production.
     """
     centers = np.asarray(centers, float)
     count, dimension = centers.shape
     matrices = _window_matrices(stiffness, count, dimension)
     initial = _window_matrices(plan["initial_stiffness"], count, dimension)
+    raw_floors = plan.get("stiffness_floor_scales")
+    if raw_floors is not None and len(raw_floors) == count:
+        floors = np.asarray(raw_floors, float).copy()
+    else:
+        floors = np.full(count, 1.0 / 64.0, dtype=float)
     updated = matrices.copy()
     records = []
+    # Scale the statistical centering tolerance gently with window count so
+    # random fluctuations across dozens of flat windows do not stall freezing.
+    z_score = max(2.0, float(np.sqrt(2.0 * np.log(max(count, 2) / 0.05))))
     for i, (center, matrix) in enumerate(zip(centers, matrices)):
         neighbors = displacement(np.delete(centers, i, axis=0), center, periods)
         spacing = (float(np.sqrt(np.min(np.einsum("ni,ij,nj->n", neighbors, matrix, neighbors))))
@@ -570,8 +655,10 @@ def _window_stiffness_decision(streams, centers, stiffness, beta, periods, repor
         width = float(np.sqrt(np.trace(matrix @ covariance)) / spacing)
         ess = report["effective_samples_per_window"][i]
         enough = ess >= plan["options"]["min_effective_samples"]
-        centered = shift <= max(.5, 2 * width / np.sqrt(max(1., ess)))
+        centered = shift <= max(.5, z_score * width / np.sqrt(max(1., ess)))
         factor, curvature, reason = 1., None, "width_and_center_acceptable"
+        scale = float(np.trace(matrix) / np.trace(initial[i]))
+        floor = max(1.0 / 64.0, float(floors[i]))
         if dimension == 1 and covariance[0, 0] > 0:
             curvature = float(1 / (beta * covariance[0, 0]) - matrix[0, 0])
         if not plan["options"].get("adapt_stiffness"):
@@ -579,7 +666,8 @@ def _window_stiffness_decision(streams, centers, stiffness, beta, periods, repor
         elif not enough:
             reason = "insufficient_pilot_effective_samples"
         elif not centered:
-            factor, reason = min(2., max(1.25, shift / .35)), "increase_for_center_displacement"
+            cap = 4.0 if shift > 1.0 else 2.0
+            factor, reason = min(cap, max(1.25, shift / .35)), "increase_for_center_displacement"
         elif width > 1.5:
             factor, reason = min(2., (width / .8)**2), "stabilize_broad_window"
         elif width < .35:
@@ -591,27 +679,292 @@ def _window_stiffness_decision(streams, centers, stiffness, beta, periods, repor
                 factor = float(np.clip(desired / matrix[0, 0], .5, 1.))
             else:
                 factor = .5
-            reason = "soften_local_curvature" if factor < .8 else "slope_limits_softening"
-            if factor >= .8:
-                factor = 1.
-        scale = float(np.trace(matrix) / np.trace(initial[i]))
-        factor = float(np.clip(scale * factor, 1 / 64, 256) / scale)
+            if scale <= floor * (1.0 + 1e-12):
+                factor = 1.0
+                reason = "centering_floor"
+            else:
+                proposed_scale = max(floor, scale * factor)
+                factor = float(proposed_scale / scale)
+                if factor >= .8:
+                    reason = (
+                        "centering_floor"
+                        if proposed_scale <= floor * (1.0 + 1e-12)
+                        else "slope_limits_softening"
+                    )
+                    factor = 1.0
+                else:
+                    reason = "soften_local_curvature"
+        proposed = factor
+        if factor < 1.0:
+            factor = float(np.clip(scale * factor, floor, 1024.0) / scale)
+        elif factor > 1.0:
+            factor = float(np.clip(scale * factor, 1.0 / 64.0, 1024.0) / scale)
+        if not centered and proposed > 1.0:
+            floors[i] = max(floor, scale * factor)
+            if np.isclose(factor, 1.0, rtol=1e-12, atol=1e-12):
+                factor = 1.0
+                reason = "stiffness_limit"
         updated[i] = matrix * factor
         records.append({"window": i, "factor": factor, "reason": reason,
                         "centering_target_met": centered,
                         "displacement_per_spacing": shift, "width_per_spacing": width,
                         "effective_samples": float(ess), "local_curvature": curvature,
+                        "stiffness_floor_scale": float(floors[i]),
                         "stiffness_before": matrix.tolist(), "stiffness_after": updated[i].tolist()})
+    # Optional softening of already well-overlapping flat windows must not
+    # prevent an otherwise converged pilot from freezing.
+    all_centered = all(r["centering_target_met"] for r in records)
+    if (report.get("target_met") and all_centered
+            and all(r["reason"] != "stabilize_broad_window" for r in records)):
+        for i, record in enumerate(records):
+            if record["reason"] == "soften_local_curvature":
+                record["factor"] = 1.0
+                record["reason"] = "targets_met_keep_stiffness"
+                updated[i] = matrices[i]
+                record["stiffness_after"] = matrices[i].tolist()
+    changed = any(not np.isclose(r["factor"], 1.0, rtol=1e-12, atol=1e-12) for r in records)
+    at_limit = (not changed and any(r["reason"] == "stiffness_limit" for r in records))
     targets = report["next_centers"]
-    return {"policy": "per_window_moments", "windows": records,
-            "changed": any(r["factor"] != 1 for r in records),
-            "centering_target_met": all(r["centering_target_met"] for r in records),
-            "next_stiffness": interpolate_stiffness(centers, updated, targets, periods).tolist(),
-            "next_initial_stiffness": interpolate_stiffness(centers, initial, targets, periods).tolist()}
+    decision = {"policy": "per_window_moments", "windows": records,
+                "changed": changed,
+                "centering_target_met": all_centered,
+                "next_stiffness": interpolate_stiffness(centers, updated, targets, periods).tolist(),
+                "next_initial_stiffness": interpolate_stiffness(centers, initial, targets, periods).tolist(),
+                "next_stiffness_floor_scales": _propagate_floor_scales(centers, floors, targets, periods)}
+    if at_limit:
+        decision["reason"] = "stiffness_limit"
+    return decision
 
 
-def _record_round(plan, streams, config, system, output, cv, options, pilot):
+def _find_reusable_pilots(plan, config, system, output, cv, specs, matrices, pilot, options, replicas):
+    """Return ``{window: source_round}`` for unchanged, converged schema-4 pilot windows."""
+    if (plan.get("schema_version", 1) < 4
+            or options.get("continuation", False)
+            or not plan.get("rounds")):
+        return {}
+    from .fes import _read_window_checkpoint
+
+    prev = plan["rounds"][-1]
+    prev_update = prev.get("stiffness_update")
+    if not isinstance(prev_update, dict) or "windows" not in prev_update or "stiffness" not in prev:
+        return {}
+    prev_windows = {int(w["window"]): w for w in prev_update["windows"]}
+    prev_ess = prev.get("effective_samples_per_window", [])
+    prev_coverage_met = prev.get("coverage", {}).get("target_met", True)
+    prev_centers = prev.get("centers", [])
+    prev_matrices = _window_matrices(prev["stiffness"], len(prev_centers), cv.dimension)
+    prev_sources = prev.get("pilot_source_rounds")
+    if not isinstance(prev_sources, list) or len(prev_sources) != len(prev_centers):
+        prev_sources = [int(prev["round"])] * len(prev_centers)
+
+    cur_prod = int(pilot["production_steps"])
+    cur_eq = int(pilot["equilibration_steps"])
+    rounds_by_index = {int(r["round"]): r for r in plan["rounds"]}
+    stage_cache = {}
+    reusable = {}
+    for i, center in enumerate(plan["centers"]):
+        if i >= len(prev_centers) or i >= len(prev_ess) or i not in prev_windows:
+            continue
+        wrec = prev_windows[i]
+        if (not wrec.get("centering_target_met")
+                or wrec.get("reason") == "stabilize_broad_window"
+                or not np.isclose(wrec.get("factor", 1.0), 1.0, rtol=1e-12, atol=1e-12)):
+            continue
+        if float(prev_ess[i]) < options["min_effective_samples"]:
+            continue
+        if (not np.array_equal(np.asarray(center, float), np.asarray(prev_centers[i], float))
+                or not np.array_equal(matrices[i], prev_matrices[i])):
+            continue
+        src_round = int(prev_sources[i])
+        src = rounds_by_index.get(src_round)
+        if src is None or i >= len(src.get("centers", [])) or "stiffness" not in src:
+            continue
+        src_pilot = src.get("pilot", {})
+        src_prod = int(src_pilot.get("production_steps", -1))
+        src_eq = int(src_pilot.get("equilibration_steps", -1))
+        if src_eq != cur_eq:
+            continue
+        if not (src_prod == cur_prod or (src_prod < cur_prod and prev_coverage_met)):
+            continue
+        src_matrices = _window_matrices(src["stiffness"], len(src["centers"]), cv.dimension)
+        if (not np.array_equal(np.asarray(center, float), np.asarray(src["centers"][i], float))
+                or not np.array_equal(matrices[i], src_matrices[i])):
+            continue
+        if src_round not in stage_cache:
+            stage_cache[src_round] = (
+                _stage_config(config, src["centers"], src["stiffness"], src["seed"], pilot=src_pilot),
+                src_matrices,
+                Path(output) / "adaptation" / f"round_{src_round:03d}",
+            )
+        src_stage, _, src_dir = stage_cache[src_round]
+        ok = True
+        for r in range(replicas):
+            prev_task = {
+                "config": src_stage, "system": system, "specs": specs,
+                "window": i, "replica": r, "center": src["centers"][i],
+                "stiffness": src_matrices[i], "output": str(src_dir),
+            }
+            try:
+                saved = _read_window_checkpoint(
+                    prev_task, cv, production_steps=src_prod, materialize=False,
+                )
+                if saved["elapsed"] != src_eq + src_prod or saved["samples"] < 2:
+                    ok = False
+                    break
+            except (OSError, ValueError, KeyError, TypeError):
+                ok = False
+                break
+        if ok:
+            reusable[i] = src_round
+    return reusable
+
+
+def _load_reused_pilot_streams(plan, config, system, output, cv, specs, reused_sources, replicas):
+    """Materialize authenticated checkpoints for reused pilot windows."""
+    if not reused_sources:
+        return []
+    from .fes import _read_window_checkpoint
+
+    rounds_by_index = {int(r["round"]): r for r in plan["rounds"]}
+    stage_cache = {}
+    loaded = []
+    for window, src_round in sorted(reused_sources.items()):
+        src = rounds_by_index[int(src_round)]
+        if src_round not in stage_cache:
+            src_matrices = _window_matrices(src["stiffness"], len(src["centers"]), cv.dimension)
+            stage_cache[src_round] = (
+                _stage_config(config, src["centers"], src["stiffness"], src["seed"], pilot=src["pilot"]),
+                src_matrices,
+                Path(output) / "adaptation" / f"round_{src_round:03d}",
+            )
+        src_stage, src_matrices, src_dir = stage_cache[src_round]
+        src_prod = int(src["pilot"]["production_steps"])
+        for r in range(replicas):
+            prev_task = {
+                "config": src_stage, "system": system, "specs": specs,
+                "window": int(window), "replica": r, "center": src["centers"][int(window)],
+                "stiffness": src_matrices[int(window)], "output": str(src_dir),
+            }
+            saved = _read_window_checkpoint(
+                prev_task, cv, production_steps=src_prod, materialize=True,
+            )
+            loaded.append({
+                "window": int(window),
+                "replica": r,
+                "samples": saved["values"],
+                "center": np.asarray(src["centers"][int(window)], float),
+                "stiffness": src_matrices[int(window)],
+                "reused_from_round": int(src_round),
+            })
+    return loaded
+
+
+def _stiff_timestep_advisory(plan, config, system, cv=None, *, threshold=0.35):
+    """Return a non-fatal advisory when frozen stiffness looks aggressive for dt.
+
+    Evaluates dimensionless phase advance ``omega * dt`` in atomic units:
+    - For ``RPMDrateCoordinate`` (dimensionless ``xi``), uses ``sqrt(k_max / m_min)``
+      with the lightest mobile atom mass ``m_min`` (a.u.): ``k=20-35 Eh`` on H-transfer
+      stays below ``0.35`` at ``dt=0.05 fs`` (``0.22-0.29``) and warns at ``dt=0.10 fs``
+      (``0.43-0.57``).
+    - For general CVs (bohr/radian), uses the exact unit-invariant CV-space harmonic
+      frequency ``sqrt(lambda_max(G @ K_i))`` where ``G = J M^-1 J^T``.
+    Strictly advisory: never raises or blocks freezing/production.
+    """
+    try:
+        dt_au = float(config.get("sampling", {}).get("dt_au", config.get("dt_au", 0.0)))
+        centers = np.asarray(plan.get("centers", []), float)
+        if not np.isfinite(dt_au) or dt_au <= 0 or not len(centers):
+            return None
+        dimension = centers.shape[1] if centers.ndim == 2 else 1
+        matrices = _window_matrices(plan["stiffness"], len(centers), dimension)
+        masses = np.asarray(getattr(system, "masses", ()), float).reshape(-1)
+        fixed = set(int(i) for i in getattr(system, "fixed_atoms", ()))
+        mobile_mask = np.array(
+            [idx not in fixed and np.isfinite(m) and m > 0 for idx, m in enumerate(masses)],
+            dtype=bool,
+        )
+        if not np.any(mobile_mask):
+            return None
+        m_min = float(np.min(masses[mobile_mask]))
+        k_max = max(float(np.max(np.linalg.eigvalsh(0.5 * (m + m.T)))) for m in matrices)
+        if not np.isfinite(k_max) or k_max <= 0:
+            return None
+
+        from ..cv import RPMDrateCoordinate
+
+        cv_list = getattr(cv, "cvs", ()) if cv is not None else ()
+        has_rpmdrate_xi = any(isinstance(c, RPMDrateCoordinate) for c in cv_list) or (
+            cv is None and config.get("task") == "rate"
+        )
+        omega = 0.0
+        m_eff = m_min
+        if has_rpmdrate_xi or cv is None:
+            omega = float(np.sqrt(k_max / m_min))
+            m_eff = m_min
+        if cv is not None and not (has_rpmdrate_xi and len(cv_list) == 1):
+            try:
+                q0 = np.asarray(system.geometry, float)[None]
+                jac = np.asarray(cv.value_and_jacobian(q0).jacobian, float)
+                invm = np.where(mobile_mask, 1.0 / masses, 0.0)
+                g_mat = np.einsum("ipac,jpac,a->ij", jac, jac, invm)
+                g_sym = 0.5 * (g_mat + g_mat.T)
+                g_vals, g_vecs = np.linalg.eigh(g_sym)
+                g_half = g_vecs @ np.diag(np.sqrt(np.maximum(0.0, g_vals))) @ g_vecs.T
+                omega2_max = max(
+                    float(np.max(np.linalg.eigvalsh(g_half @ (0.5 * (m + m.T)) @ g_half)))
+                    for m in matrices
+                )
+                if np.isfinite(omega2_max) and omega2_max > 0:
+                    omega_cv = float(np.sqrt(omega2_max))
+                    if omega_cv > omega:
+                        omega = omega_cv
+                        m_eff = float(k_max / omega2_max)
+            except (ValueError, FloatingPointError, AttributeError):
+                pass
+
+        phase = float(omega * dt_au)
+        if not np.isfinite(phase) or phase < float(threshold):
+            return None
+        au_per_fs = float(parse_quantity("1 fs", "time"))
+        dt_fs = dt_au / au_per_fs
+        recommended_fs = min(0.5 * dt_fs, (0.30 / omega) / au_per_fs)
+        beads = int(config.get("beads", 1))
+        message = (
+            f"AUS froze a stiff umbrella window (max stiffness {k_max:.3g} Eh; "
+            f"omega*dt = {phase:.3g} >= {threshold:g} at dt={dt_fs:.3g} fs, "
+            f"beads={beads}, m_eff={m_eff:.4g} a.u.). "
+            f"This timestep may be aggressive for stiff-window propagation; "
+            f"consider reducing dynamics.timestep (e.g. <= {recommended_fs:.2g} fs) if instability occurs."
+        )
+        return {
+            "advisory": True,
+            "k_max_au": float(k_max),
+            "m_eff_au": float(m_eff),
+            "omega_au": float(omega),
+            "dt_au": float(dt_au),
+            "dt_fs": float(dt_fs),
+            "omega_dt": float(phase),
+            "threshold": float(threshold),
+            "recommended_max_dt_fs": float(recommended_fs),
+            "beads": beads,
+            "message": message,
+        }
+    except Exception:
+        return None
+
+
+def _record_round(plan, streams, config, system, output, cv, options, pilot, *,
+                  reused_sources=None, specs=None, replicas=None):
     streams = list(streams)
+    if reused_sources:
+        reused = _load_reused_pilot_streams(
+            plan, config, system, output, cv, specs, reused_sources, replicas,
+        )
+        streams = sorted(
+            streams + reused,
+            key=lambda s: (int(s["window"]), int(s.get("replica", 0))),
+        )
     report = diagnose_and_refine(streams, np.asarray(plan["centers"]), np.asarray(plan["stiffness"]),
                                 config["beta"], cv.periods, options,
                                 overlap_metric=_plan_overlap_metric(plan))
@@ -628,6 +981,13 @@ def _record_round(plan, streams, config, system, output, cv, options, pilot):
     round_index = plan["next_round"]
     decision = {"round": round_index, "seed": _seed(config, 1, round_index),
                 "centers": plan["centers"], "pilot": pilot, **report}
+    if plan.get("schema_version", 1) >= 4:
+        sources = reused_sources or {}
+        decision["pilot_source_rounds"] = [
+            int(sources.get(i, round_index)) for i in range(len(plan["centers"]))
+        ]
+        if sources:
+            decision["reused_windows"] = {str(i): int(src) for i, src in sorted(sources.items())}
     plan["rounds"].append(decision)
     plan["next_round"] += 1
     if plan.get("schema_version", 1) >= 2:
@@ -635,6 +995,9 @@ def _record_round(plan, streams, config, system, output, cv, options, pilot):
     if report["target_met"]:
         plan["status"] = "frozen"
         plan["target_met"] = True
+        advisory = _stiff_timestep_advisory(plan, config, system, cv)
+        if advisory is not None:
+            plan["timestep_advisory"] = advisory
     elif plan["next_round"] >= options["max_rounds"]:
         plan["status"] = "incomplete"
         targets = "overlap/effective-sample" + ("/coverage" if "coverage" in report else "")
@@ -660,6 +1023,8 @@ def _record_round(plan, streams, config, system, output, cv, options, pilot):
             plan["stiffness"] = update["next_stiffness"]
             if plan.get("schema_version", 1) >= 4:
                 plan["initial_stiffness"] = update["next_initial_stiffness"]
+                if "next_stiffness_floor_scales" in update:
+                    plan["stiffness_floor_scales"] = update["next_stiffness_floor_scales"]
             for key in ("stiffness_scale", "stiffness_floor_scale"):
                 if key in update:
                     plan[key] = update[key]
@@ -668,7 +1033,40 @@ def _record_round(plan, streams, config, system, output, cv, options, pilot):
     return plan
 
 
-def _production_diagnostic(result, plan, periods):
+def _reconstruct_log_weights(streams, data, beta, periods):
+    """Recover normalized MBAR log-weights from saved window free energies."""
+    free = np.asarray(data["window_free_energies"], float).reshape(-1)
+    if len(free) != len(streams) or not np.isfinite(free).all():
+        return None
+    if not np.isfinite(beta) or beta <= 0:
+        return None
+    samples = np.concatenate([np.asarray(s["samples"], float) for s in streams])
+    if samples.ndim == 1:
+        samples = samples[:, None]
+    centers = np.asarray([np.atleast_1d(s["center"]) for s in streams], float)
+    stiffness = np.asarray([np.atleast_2d(s["stiffness"]) for s in streams], float)
+    counts = np.asarray([len(s["samples"]) for s in streams], float)
+    if np.any(counts <= 0):
+        return None
+    problem = umbrella_problem(samples, centers, stiffness, beta, periods)
+    logn = np.log(counts)
+    k, n = problem.shape
+    block_size = max(256, min(4096, 131072 // max(1, k)))
+    logw = np.empty(n, dtype=float)
+    for start in range(0, n, block_size):
+        stop = min(n, start + block_size)
+        u = problem.block(start, stop)
+        common = u.min(axis=0)
+        u -= common
+        logd = logsumexp(logn[:, None] + free[:, None] - u, axis=0)
+        logw[start:stop] = common - logd
+    finite = np.isfinite(logw)
+    if np.any(finite):
+        logw = logw - logsumexp(logw[finite])
+    return logw
+
+
+def _production_diagnostic(result, plan, periods, *, beta=None):
     """Check the frozen trajectories using the already computed MBAR fit.
 
     FES fits one state per stream; pilots pool replicas at the same window.
@@ -701,8 +1099,15 @@ def _production_diagnostic(result, plan, periods):
         samples = np.concatenate([stream["samples"] for stream in streams])
         frame_g = np.repeat(data["statistical_inefficiency"],
                             [len(stream["samples"]) for stream in streams])
+        log_weights = data.get("log_weights")
+        if (log_weights is None and beta is not None
+                and "window_free_energies" in data
+                and np.any(np.asarray(data["weights"], float) <= 0)):
+            log_weights = _reconstruct_log_weights(streams, data, beta, periods)
         coverage, _, _, _ = _coverage_diagnostic(
-            samples, data["weights"], frame_g, periods, options)
+            samples, data["weights"], frame_g, periods, options,
+            log_weights=log_weights,
+        )
         coverage["scope"] = "frozen_production"
     report.update(
         scope="frozen_production",
@@ -721,15 +1126,19 @@ def _production_refinement(plan, production, periods):
     """Propose a fresh pilot from production evidence without changing this plan."""
     centers = np.asarray(plan["centers"], float)
     options = plan["options"]
-    stiffness = np.asarray(plan.get("stiffness", np.eye(centers.shape[1])))
+    matrices = _window_matrices(
+        plan.get("stiffness", np.eye(centers.shape[1])), len(centers), centers.shape[1]
+    )
     labels = production["overlap_components"]
     groups = [(i, j) for i in range(len(centers)) for j in range(i + 1, len(centers))
               if labels[i] == labels[j]]
     _, union = _components(len(centers), groups)
     pairs = [(i, j) for i in range(len(centers)) for j in range(i + 1, len(centers))]
     def distance(pair):
-        delta = displacement(centers[pair[1]], centers[pair[0]], periods)
-        return float(delta @ stiffness @ delta), pair
+        i, j = pair
+        delta = displacement(centers[j], centers[i], periods)
+        metric = 0.5 * (matrices[i] + matrices[j])
+        return float(delta @ metric @ delta), pair
     inserted = []
     for i, j in sorted(pairs, key=distance):
         if union(i, j):
@@ -747,9 +1156,9 @@ def _production_refinement(plan, production, periods):
     }
 
 
-def _annotate(result, plan, output, production_steps=None, *, periods=None):
+def _annotate(result, plan, output, production_steps=None, *, periods=None, beta=None):
     summary = result["summary"]
-    production = _production_diagnostic(result, plan, periods)
+    production = _production_diagnostic(result, plan, periods, beta=beta)
     # Independent production can mix worse than an accepted pilot. Recheck
     # all configured targets, including domain coverage, on these samples.
     summary["adaptive_umbrella"] = {
@@ -793,6 +1202,12 @@ def _annotate(result, plan, output, production_steps=None, *, periods=None):
         summary["warnings"].append("Frozen production does not meet the declared adaptive umbrella coverage target; pilot coverage is reported separately and cannot establish production support.")
     if production_steps is not None and production_steps < plan["rounds"][-1]["pilot"]["production_steps"]:
         summary["warnings"].append("Production is shorter than the final accepted pilot; pilot success does not establish adequate production statistics.")
+    if "timestep_advisory" in plan and isinstance(plan["timestep_advisory"], Mapping):
+        advisory = dict(plan["timestep_advisory"])
+        summary["adaptive_umbrella"]["timestep_advisory"] = advisory
+        msg = advisory.get("message")
+        if msg and msg not in summary["warnings"]:
+            summary["warnings"].append(msg)
     if not production["target_met"]:
         refinement_path = Path(output) / "production-refinement.json"
         write_json(refinement_path, _production_refinement(plan, production, periods))
@@ -834,7 +1249,7 @@ def _continuation_pilot(tasks, cv, config, system, output, executor):
     initializations = root_call(_read_continuation, config, system, output) or {}
     pending = sorted({task["window"] for task in tasks})
     centers = {task["window"]: np.asarray(task["center"]) for task in tasks}
-    stiffness = np.asarray(tasks[0]["stiffness"])
+    matrices = {task["window"]: np.asarray(task["stiffness"], float) for task in tasks}
     reference = cv.value(np.repeat(system.geometry[None], config["beads"], axis=0))
     completed, sources = [], {}
     while pending:
@@ -842,7 +1257,8 @@ def _continuation_pilot(tasks, cv, config, system, output, executor):
         def distance(pair):
             i, j = pair
             delta = displacement(centers[i], reference if j is None else centers[j], cv.periods)
-            return float(delta @ stiffness @ delta), i, -1 if j is None else j
+            metric = matrices[i] if j is None else 0.5 * (matrices[i] + matrices[j])
+            return float(delta @ metric @ delta), i, -1 if j is None else j
         window, source = min(candidates, key=distance)
         if str(window) not in initializations:
             initialization = {"source": "reference_geometry"}
@@ -896,7 +1312,8 @@ def _production_continuation(config, system, frozen, plan, output):
     _save_continuation(frozen, system, output, initializations)
 
 
-def sample_adaptive_umbrellas(config, system, output, executor=None):
+def sample_adaptive_umbrellas(config, system, output, executor=None, *,
+                              floor_production_to_pilot=False):
     """Adapt pilot windows, freeze, then start independent production samples."""
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "adaptive_fes")
@@ -919,21 +1336,43 @@ def sample_adaptive_umbrellas(config, system, output, executor=None):
         pilot_output = Path(output) / "adaptation" / f"round_{index:03d}"
         replicas = checked_integer(config.get("sampling", {}).get("replicas", 1), "sampling.replicas")
         matrices = _window_matrices(plan["stiffness"], len(plan["centers"]), cv.dimension)
+        reused_sources = root_call(
+            _find_reusable_pilots, plan, config, system, str(output), cv, specs,
+            matrices, pilot, options, replicas,
+        )
         tasks = [{"config": stage, "system": system, "specs": specs, "window": i,
                   "replica": r, "center": center, "stiffness": matrices[i], "output": str(pilot_output)}
-                 for i, center in enumerate(plan["centers"]) for r in range(replicas)]
+                 for i, center in enumerate(plan["centers"]) if i not in reused_sources
+                 for r in range(replicas)]
         if options.get("continuation", False):
             streams = _continuation_pilot(tasks, cv, stage, system, pilot_output, executor)
-        else:
+        elif tasks:
             streams = (executor.map(_sample_window, tasks) if executor is not None else
                        run_tasks(_sample_window, tasks, config.get("parallel", {})))
-        plan = root_call(_record_round, plan, streams, config, system, str(output), cv, options, pilot)
+        else:
+            streams = []
+        plan = root_call(
+            _record_round, plan, streams, config, system, str(output), cv, options, pilot,
+            reused_sources=reused_sources, specs=specs, replicas=replicas,
+        )
     root_call(_require_frozen, plan, str(output))
+    if isinstance(plan.get("timestep_advisory"), Mapping) and plan["timestep_advisory"].get("message"):
+        def _emit_advisory(message):
+            import warnings
+
+            warnings.warn(message, UserWarning, stacklevel=3)
+
+        root_call(_emit_advisory, plan["timestep_advisory"]["message"])
     frozen = _stage_config(config, plan["centers"], plan["stiffness"], plan["production_seed"])
+    if floor_production_to_pilot and plan["rounds"]:
+        final_pilot_steps = int(plan["rounds"][-1]["pilot"]["production_steps"])
+        if final_pilot_steps > frozen["sampling"]["production_steps"]:
+            frozen["sampling"]["production_steps"] = final_pilot_steps
     if options.get("continuation", False):
         root_call(_production_continuation, config, system, frozen, plan, output)
     postprocess = partial(_annotate, plan=plan, output=str(output), periods=cv.periods,
-                          production_steps=frozen["sampling"]["production_steps"])
+                          production_steps=frozen["sampling"]["production_steps"],
+                          beta=config["beta"])
     return sample_umbrellas(frozen, system, output, executor=executor,
                             _postprocess=postprocess)
 
@@ -959,6 +1398,7 @@ def reanalyze_adaptive_fes(config, system, output, return_data=False):
     root_call(_require_frozen, plan, str(output))
     frozen = _stage_config(config, plan["centers"], plan["stiffness"], plan["production_seed"])
     postprocess = partial(_annotate, plan=plan, output=str(output), periods=cv.periods,
-                          production_steps=frozen["sampling"]["production_steps"])
+                          production_steps=frozen["sampling"]["production_steps"],
+                          beta=config["beta"])
     return reanalyze_fes(frozen, system, output, return_data=return_data,
                         _postprocess=postprocess)

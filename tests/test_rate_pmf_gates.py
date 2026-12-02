@@ -140,11 +140,13 @@ def test_kish_ess_is_stable_for_extreme_log_weights():
 
 def test_ess_collapse_rejects_the_rate_but_keeps_a_diagnostic_curve():
     samples, centers, kappa = _streams()
+    x_all = np.concatenate(samples)
+    in_domain = np.flatnonzero((x_all >= 0.0) & (x_all <= 1.0))
 
     def collapsed_solver(*args, **kwargs):
         fit = solve_mbar(*args, **kwargs)
         lw = np.full(len(fit.weights), -1200.0)
-        lw[np.argmax(fit.weights)] = 0.0
+        lw[int(in_domain[np.argmax(fit.weights[in_domain])])] = 0.0
         lw -= np.logaddexp.reduce(lw)
         fit.log_weights = lw
         fit.weights = np.exp(lw)
@@ -156,6 +158,8 @@ def test_ess_collapse_rejects_the_rate_but_keeps_a_diagnostic_curve():
                  xi_star=1.0, bootstrap=0, min_count=1, _solve_mbar=collapsed_solver)
     weights = result["weight_diagnostics"]
     assert weights["global_kish_ess"] == pytest.approx(1.0)
+    assert weights["evaluated_domain_kish_ess"] == pytest.approx(1.0)
+    assert weights["dominant_frame"]["in_evaluated_domain"] is True
     assert weights["max_normalized_weight"] == pytest.approx(1.0)
     assert weights["log_weight_span"] >= 1000
     assert len(weights["per_stream"]) == len(samples)
@@ -171,6 +175,36 @@ def test_ess_collapse_rejects_the_rate_but_keeps_a_diagnostic_curve():
     assert healthy["ready"], healthy["status"]
     assert all(g["passed"] for g in healthy["gates"])
     assert healthy["weight_ess"] > 10
+
+
+def test_outer_tail_spike_warns_without_falsely_collapsing_healthy_domain():
+    samples, centers, kappa = _streams()
+    x_all = np.concatenate(samples)
+    outer = np.flatnonzero(x_all > centers.max() + 0.05)
+    assert len(outer)
+
+    def outer_tail_solver(*args, **kwargs):
+        fit = solve_mbar(*args, **kwargs)
+        lw = fit.log_weights.copy()
+        lw[int(outer[0])] = float(lw.max()) + 1200.0
+        lw -= np.logaddexp.reduce(lw)
+        fit.log_weights = lw
+        fit.weights = np.exp(lw)
+        return fit
+
+    from pyrpmd.analysis.rate_pmf import mbar_rate_pmf as raw
+
+    result = raw(samples, centers, kappa, BETA, bins=60, ranges=[-0.1, 1.2],
+                 xi_star=1.0, bootstrap=0, min_count=1, _solve_mbar=outer_tail_solver)
+    weights = result["weight_diagnostics"]
+    assert weights["global_kish_ess"] == pytest.approx(1.0)
+    assert weights["evaluated_domain_kish_ess"] > 10.0
+    assert weights["dominant_frame"]["in_evaluated_domain"] is False
+    assert weights["dominant_frame"]["outside_umbrella_centers"] is True
+    assert result["ready"] is True
+    gate = {g["name"]: g for g in result["gates"]}["global_weight_ess"]
+    assert gate["passed"] is True and gate["scope"] == "evaluated_domain"
+    assert any("outer-tail frames outside the evaluated PMF domain" in w for w in result["warnings"])
 
 
 def test_stream_far_from_its_umbrella_center_is_a_hard_failure():

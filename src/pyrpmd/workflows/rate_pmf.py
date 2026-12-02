@@ -308,6 +308,36 @@ def _ui_mbar_point_comparison(
     return check
 
 
+def _auto_rate_min_blocks(config):
+    """Resolve minimum uncapped ``5*g`` blocks per stream for ``rate.auto``.
+
+    Aligns circular block-bootstrap support with the configured
+    ``adaptive_umbrella.min_effective_samples`` / precision preset instead of
+    imposing a hidden ``ESS >= 100`` (20-block) cliff on every stream.
+    Returns ``False`` when ``rate.auto`` is disabled.
+    """
+    auto = config.get("rate", {}).get("auto")
+    if not auto or (isinstance(auto, dict) and not auto.get("enabled", True)):
+        return False
+    stage = config.get("rate", {}).get("pmf", {})
+    min_ess = None
+    for candidate in (
+        config.get("adaptive_umbrella"),
+        stage.get("adaptive_umbrella") if isinstance(stage, dict) else None,
+    ):
+        if isinstance(candidate, dict) and candidate.get("min_effective_samples") is not None:
+            min_ess = candidate["min_effective_samples"]
+            break
+    if min_ess is None and isinstance(auto, dict):
+        precision = auto.get("precision", "normal")
+        min_ess = {"loose": 10.0, "normal": 20.0, "tight": 50.0}.get(precision, 20.0)
+    if min_ess is None or not np.isfinite(min_ess) or float(min_ess) <= 0:
+        min_ess = 20.0
+    # Each block spans ceil(5*g); require at least 4 uncapped blocks per stream
+    # (ESS >= 20) and scale up for stricter effective-sample targets.
+    return max(4, min(20, int(np.floor(float(min_ess) / 5.0))))
+
+
 def _ui_rate_pmf(sampled, config, centers, samples, stiffness, options):
     """Retain the existing Gaussian UI estimator with explicit diagnostics."""
     grid = np.linspace(0.0, centers.max(), options["points"])
@@ -323,13 +353,27 @@ def _ui_rate_pmf(sampled, config, centers, samples, stiffness, options):
     if not len(eligible):
         raise ValueError("rate.pmf_search_range contains no UI grid points")
     xi = options["xi_star"]
+    search_boundary_hit = False
     if xi is None:
-        xi = float(grid[eligible[np.argmax(curve[eligible])]])
+        selected = int(eligible[np.argmax(curve[eligible])])
+        xi = float(grid[selected])
+        search_boundary_hit = selected in (int(eligible[0]), int(eligible[-1]))
     barrier = float(np.interp(xi, grid, curve) - curve[0])
     connected = bool(sampled["data"]["connected"])
     gs = np.asarray(sampled["data"]["statistical_inefficiency"])
-    block_plan = _bootstrap_block_plan(np.asarray([len(s) for s in samples]), gs)
-    defer_bootstrap = bool(config.get("rate", {}).get("auto")) and block_plan["status"] != "finite_block_estimate"
+    auto_min_blocks = _auto_rate_min_blocks(config)
+    stream_groups = None
+    if auto_min_blocks:
+        from ..analysis.mbar import _identical_rows
+
+        _, stream_groups = _identical_rows(np.column_stack((centers, stiffness)))
+    block_plan = _bootstrap_block_plan(
+        np.asarray([len(s) for s in samples]),
+        gs,
+        min_blocks=auto_min_blocks if auto_min_blocks else 20,
+        stream_groups=stream_groups,
+    )
+    defer_bootstrap = bool(auto_min_blocks) and block_plan["status"] != "finite_block_estimate"
     rng = np.random.default_rng(np.random.SeedSequence([options["analysis_seed"], 401]))
     barriers, curves, records, endpoints, failures = [], [], [], [], []
     if connected and not defer_bootstrap:
@@ -428,6 +472,10 @@ def _ui_rate_pmf(sampled, config, centers, samples, stiffness, options):
             "Supported-draw errors are conditional on a valid estimator fit; "
             "inspect the recorded reasons and valid fraction."
         )
+    if search_boundary_hit:
+        warnings.append(
+            "The Gaussian UI maximum is at an edge of rate.pmf_search_range; inspect or extend the search range."
+        )
     if not connected:
         warnings.append(
             "Disconnected overlap does not identify the PMF barrier; no recrossing trajectories are launched."
@@ -459,6 +507,7 @@ def _ui_rate_pmf(sampled, config, centers, samples, stiffness, options):
             "dividing_surface": {"coordinate": xi, "model_supported": connected},
             "observed_histogram": empirical,
             "search_range": interval,
+            "search_boundary_hit": search_boundary_hit,
             "selection": (
                 "fixed"
                 if options["xi_star"] is not None
@@ -638,7 +687,7 @@ def _pmf_and_parent_tasks(sampled, config, system, output, options, executor=Non
                 # This function runs on root only. A collective MPI executor
                 # requires every rank to enter map(), unlike local pools.
                 bootstrap_executor=(executor if config.get("parallel", {}).get("backend") != "mpi" else None),
-                require_block_support=bool(config.get("rate", {}).get("auto")),
+                require_block_support=_auto_rate_min_blocks(config),
                 min_weight_ess=pmf_options.get("min_weight_ess"),
                 min_endpoint_ess=pmf_options.get("min_endpoint_ess"),
                 max_center_displacement_sigma=pmf_options.get("max_center_displacement_sigma"),
