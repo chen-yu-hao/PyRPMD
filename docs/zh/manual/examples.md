@@ -44,6 +44,7 @@
 | `examples/nonadiabatic/extensions/nah2_sm_nrpmd.inp` | 已发表 NaH₂ 分子双态 PES（含笛卡尔梯度） | pending | [分子多态势能（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/molecular-nonadiabatic.md) |
 | `examples/excited_state/toy_rpsh.py` | 即时绝热激发态表面跳跃与相位追踪 NAC | 约 1 s | [激发态接口（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/excited-state-interface.md) |
 | `examples/rate/research.inp` | 显式反应、独立 TS 检查、分区窗口与分开的母链/子轨迹 | pending | [速率输入指南](../rate-input-v2.md) |
+| `examples/rate/automatic.inp`、`bkmp2_auto.inp`、`hch4_auto.inp` | 自动 AUS + 回穿速率控制器（`rate.auto`）：解析 H₃ 示例、真实 BKMP2 H + H₂（1500 K）与六原子多体 CBE/PES-2008 H + CH₄（1000 K） | pending | [自动 AUS 速率计算](../automatic-rate.md) |
 | `examples/rate/subspace.inp`、`examples/subspace_correction/eckart_bath_2d.py`、`molecular_ts_to_cs.py` | 低温隧穿区含 `[rate.subspace_correction]` 的 `rate`（支持 `--stage subspace`）、二维 Eckart 基准及免伞抽样 9D 笛卡尔 TS $\to C_S, B_P$ | 约 20–65 s | [子空间速率修正](../subspace-correction.md) |
 | `examples/rate/pilot.inp` | 保留 schema 1 的 TS 准备、PMF 与回穿 | 约 15 s | [气相与自由能](workflows.md) |
 | `examples/rate/general_coordinate.inp` | 沿光滑非线性质心坐标的 `site_rate` | pending | [一般坐标速率（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/general-coordinate-rates.md) |

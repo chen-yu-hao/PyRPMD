@@ -46,6 +46,7 @@ pyrpmd run examples/rate/from_endpoints.inp --output runs/manual-endpoint-rate
 | `umbrella` | 窗口中心、范围、刚度 | 从反应物参考点到分割面的连通采样支持 |
 | `sampling` | 每窗口的平衡、生产、保存间隔与副本 | 分布形状、有效样本数、独立重复 |
 | `rate.pmf_method` | `ui` 或 `mbar` | UI 的高斯窗口假设；MBAR 的 bin 与支持 |
+| `rate.auto` | 自动 AUS + 回穿控制器（`beta`，可写 `true` 或 `[rate.auto]` 表） | [自动 AUS 速率计算](../automatic-rate.md)、区分 `sampling_converged` 与物理收敛、`resume --adaptive-max-rounds` / `--auto-max-rounds` |
 | `recrossing` | 母链数、采样间隔、child pairs、传播时间 | 独立母构型、稳定平台、能量误差 |
 | `rate.subspace_correction` | 可选的 1D/2D 子空间精确量子速率修正 $C_S=k_{\mathrm{QM}}(H_S)/k_{\mathrm{RPMD}}(H_S)$ | 有效性门禁（`path`、`bath`、`grid`、`ribbon`、`surface`、`solver`）、低温 `truncation_min`、1D/2D 嵌套灵敏度 |
 

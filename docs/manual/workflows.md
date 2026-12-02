@@ -54,6 +54,7 @@ pyrpmd run examples/rate/from_endpoints.inp --output runs/manual-endpoint-rate
 | `umbrella` | Window centers, range, stiffness | Connected support from the reactant reference to the dividing surface |
 | `sampling` | Equilibration, production, save interval and replicas per window | Distribution shapes, effective sample size, independent repeats |
 | `rate.pmf_method` | `ui` or `mbar` | UI's Gaussian-window assumption; MBAR bins and support |
+| `rate.auto` | Automatic AUS + recrossing controller (`beta`, `true` or `[rate.auto]` table) | [Automatic AUS rate calculations](../automatic-rate.md), `sampling_converged` vs physical convergence, `resume --adaptive-max-rounds` / `--auto-max-rounds` |
 | `recrossing` | Parent count, sampling interval, child pairs, propagation time | Independent parents, a stable plateau, energy errors |
 | `rate.subspace_correction` | Optional exact 1D/2D subspace quantum rate correction $C_S=k_{\mathrm{QM}}(H_S)/k_{\mathrm{RPMD}}(H_S)$ | Validity gates (`path`, `bath`, `grid`, `ribbon`, `surface`, `solver`), `truncation_min` at low $T$, nested 1D/2D sensitivity |
 

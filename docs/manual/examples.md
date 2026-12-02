@@ -53,6 +53,7 @@ measurements from the tutorial batch above. Unmeasured entries are `pending`.
 | `examples/nonadiabatic/extensions/nah2_sm_nrpmd.inp` | Published NaH2 molecular two-state PES with Cartesian gradients | pending | [Molecular potentials](../molecular-nonadiabatic.md) |
 | `examples/excited_state/toy_rpsh.py` | On-the-fly adiabatic excited-state surface hopping with phase-tracked NACs | ~1 s | [Excited-state interface](../excited-state-interface.md) |
 | `examples/rate/research.inp` | Explicit reaction, independent TS checks, regional windows and separate parent/child stages | pending | [Rate input guide](../rate-input-v2.md) |
+| `examples/rate/automatic.inp`, `bkmp2_auto.inp`, `hch4_auto.inp` | Automatic AUS + recrossing rate controller (`rate.auto`): analytic H₃ smoke test, physical BKMP2 H + H₂ (1500 K), and 6-atom polyatomic CBE/PES-2008 H + CH₄ (1000 K) | pending | [Automatic AUS rates](../automatic-rate.md) |
 | `examples/rate/subspace.inp`, `examples/subspace_correction/eckart_bath_2d.py`, `molecular_ts_to_cs.py` | Low-$T$ native `rate` with `[rate.subspace_correction]` (`--stage subspace`), 2D Eckart benchmark, and umbrella-free 9D Cartesian TS $\to$ $C_S, B_P$ | ~20–65 s | [Subspace rate correction](../subspace-correction.md) |
 | `examples/rate/pilot.inp` | Legacy schema-1 TS preparation, PMF and recrossing | ~15 s | [Gas phase and free energy](workflows.md) |
 | `examples/rate/general_coordinate.inp` | `site_rate` along a smooth nonlinear centroid coordinate | pending | [General-coordinate rates](../general-coordinate-rates.md) |

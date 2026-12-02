@@ -12,7 +12,7 @@ PyRPMD 用一个 Python 或 TOML 输入运行环聚合物分子动力学。它�
 | 计算目标 | `task` | 章节 |
 | --- | --- | --- |
 | 气相双分子 RPMD 速率 | `rate` | [气相与自由能](manual/workflows.md) |
-| 自动自适应伞抽样（AUS）与回穿速率 | `rate` 且 `auto = true` | [自动速率（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/automatic-rate.md) |
+| 自动自适应伞抽样（AUS）与回穿速率（beta） | `rate` 且 `auto = true` | [自动 AUS 速率计算](automatic-rate.md) |
 | 导入 RPMDrate 输入文件 | `import-rpmdrate` 命令 | [RPMDrate 导入（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rpmdrate-import.md) |
 | 精度驱动的热 RPMD 速率自适应控制 | `precision` 命令 | [速率精度控制（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/rate_precision.md) |
 | 直接碰撞与产物通道 | `drpmd` | [气相](manual/workflows.md)；[NRPMD](manual/nonadiabatic.md) |
@@ -107,6 +107,7 @@ pyrpmd report runs/job                  # 可选：由保存数据生成图、in
 气相与自由能 <manual/workflows>
 速率 PMF 方法选择 <rate-pmf-selection>
 显式速率输入与分区伞窗口 <rate-input-v2>
+自动 AUS 速率计算 <automatic-rate>
 统一增强采样 <enhanced-sampling>
 材料与表面 <manual/periodic>
 PCET <manual/pcet>

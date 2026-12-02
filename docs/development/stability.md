@@ -15,8 +15,9 @@ for example TRPMD spectroscopy is stable while f-QCMD is research.
 The stable core covers `rate`, thermal single-surface `drpmd`, umbrella `fes`,
 independent frozen-bias metadynamics, primitive distinguishable-particle `pimd`,
 centroid `diffusion`, `site_rate`, and RPMD/TRPMD `spectroscopy`. Their label
-applies within the registry's scope. Shared walkers, OPES, other FES methods,
-surface/network/PCET workflows and external PLUMED are beta. RP-IESH, f-QCMD,
+applies within the registry's scope. Shared walkers, OPES, other FES methods, automatic AUS rate (`rate.auto`,
+`feature:auto_rate`), surface/network/PCET workflows and external PLUMED are
+beta. RP-IESH, f-QCMD,
 signed thermal NRPMD rates, subspace corrections and reactive-path research
 ensembles retain research labels. A research feature cannot be made stable by
 embedding it inside a stable task.

@@ -5,6 +5,83 @@ not been published as a new wheel release; no release date or DOI is assigned.
 
 ## Unreleased
 
+- Automatic AUS rate workflow (`rate.auto`) reliability, scientific gates,
+  MBAR bootstrap acceleration, reporting, recovery and bilingual documentation:
+  - Fixed schema-4 per-window `(n_windows, D, D)` stiffness crashes in
+    `adaptive_umbrella._production_refinement` and `_continuation_pilot`,
+    fixed `AttributeError` when `rate.dividing_surface` sets
+    `search_endpoints = None` in `auto_rate._pmf_decision` (and added
+    `dividing_surface_endpoint` support checks), and added `__reduce__` to
+    both `RPMDrateBranchError` and `PropagationError` so process-pool workers
+    propagate regular-branch and propagation failures cleanly instead of
+    crashing with `BrokenProcessPool`.
+  - Fixed catastrophic `checkpoint_steps = "10 fs"` default in
+    `input_auto_rate.py` (set to `"500 fs"` for smooth live progress and
+    crash recovery inside initial production), raised automatic PMF defaults
+    to `equilibration = "500 fs"`, `interval = "5 fs"`,
+    `pilot_equilibration = "200 fs"`, `adaptive_umbrella.max_rounds = 12`,
+    and `recrossing.equilibration = "100 fs"` (plus physical `"20 fs"`
+    `recrossing.parent_thermostat.andersen_interval` and auto-scaling parent
+    equilibration `>= 4 * parent_interval_steps` on correlation detection),
+    floored automatic production length to the final accepted pilot duration,
+    added time-string support for `sampling.andersen_interval`, cached
+    verified `preparation.json` (fingerprint + SHA-256) on `pyrpmd resume`
+    to eliminate redundant numerical preparation PES calls, and routed
+    non-native Python/external potentials in fixed-bias umbrella sampling
+    through the FSAL `propagate_block` path (~1 PES call/step instead of ~2).
+  - Hardened schema-4 AUS stiffness adaptation (`adaptive_umbrella.py`):
+    prevented optional flat-window softening from blocking freezing once
+    overlap/ESS/coverage/centering pass, persisted per-window centering
+    stiffness floors (`stiffness_floor_scales`) against softening oscillation,
+    reused authenticated converged pilots for unchanged windows across AUS
+    rounds, rewrote `_coverage_diagnostic` in log-domain (`logsumexp`) to
+    prevent float64 underflow on stiff windows, propagated terminal
+    `stiffness_limit` at the `1024x` cap directly into `summary.json`, added a
+    non-fatal stiff-window `omega * dt >= 0.35` `timestep_advisory` warning
+    persisted in `adaptive-plan.json` and `summary["warnings"]`, enabled
+    up to `4x` upward spring ramps for severe displacements (`shift > 1.0`),
+    and scaled centering tolerance with window count.
+  - Hardened PMF, MBAR support and reaction preparation gates: `prepare_rate`
+    automatically infers symmetry-equivalent reactant-automorphism
+    `equivalent_paths` in inference mode (while respecting isotope masses and
+    validating `reaction.entry_side` in `{0, 1}`) and verifies PES permutation
+    invariance (`|V(P q) - V(q)|` at TS and asymmetric perturbations) during
+    numerical preparation, dropping broken permutations on non-PIPES surfaces
+    with a diagnostic warning; `mbar_rate_pmf` and `rate_support.py` now gate
+    `weight_ess_collapse` on the evaluated PMF/search domain
+    (`evaluated_domain_kish_ess`, `path_minimum_bin_kish_ess`,
+    `log_binned_kish_ess`, `dominant_frame`) while reporting `global_kish_ess`
+    and warning on outer-tail-only spikes; `_pmf_decision` scales budgets by
+    `max(qtst_ratio, barrier_ratio)`, checks dimensionless `min_spacing` when
+    inserting masked-interval midpoints, handles in-domain
+    `weight_ess_collapse` via targeted window refinement or actionable stop,
+    gates `rate.pmf_method = "ui"` against a thermal-width-resolved
+    `ui_mbar_comparison` (`ui_mbar_discrepancy`), and stops cleanly on
+    `support.search_boundary_hit` without launching futile recrossing;
+    `rate.auto` aligns block-bootstrap deferral and correlated-stream ESS
+    gating with configured ESS (`_bootstrap_block_plan(..., min_blocks=...,
+    stream_groups=...)`), aggregating multi-replica windows (`R >= 2`) by
+    window median, pooled total and hard per-stream floor to prevent `O(R)`
+    extreme-value false time doublings; and `classify_stability` marks
+    `rate.auto` as `beta` (`feature:auto_rate`).
+  - Accelerated MBAR rate-PMF bootstrap resampling (`_BootstrapAccelerator`
+    in `analysis/rate_pmf.py` and warm-start/Chord-Newton streaming updates in
+    `analysis/mbar_streaming.py` / `mbar_problem.py`): exact perturbation-based
+    multiplicity solver with streaming memory-capped CSR cache, exact
+    spanning-tree connectedness certificate, single-pass multiplicity-weighted
+    log-histogramming, and single-call worker-capped `TaskExecutor.map`
+    dispatch (~20–35x faster on 300k-sample / 200-draw production runs with
+    bit-for-bit determinism across serial/thread/process paths).
+  - Added schema-4 and multi-generation (`umbrella-generation-XXX`) support
+    to `pyrpmd report` (`report_sampling.py`, `reporting.py`), live
+    auto-rate generation/round/AUS-halt progress to `pyrpmd status`
+    (`progress_readers.py`), active-generation `--adaptive-max-rounds` and
+    new `--auto-max-rounds` budget-recovery (rejecting `--auto-max-rounds` on
+    AUS halts) to `pyrpmd resume`, polyatomic example
+    `examples/rate/hch4_auto.inp`, updated EN/ZH docs (`docs/automatic-rate.md`,
+    `docs/zh/automatic-rate.md`, `docs/rate-pmf-selection.md`,
+    `docs/zh/rate-pmf-selection.md`, `docs/manual/input.md`,
+    `docs/zh/manual/input.md`, and `bilingual_pages` switcher in `docs/conf.py`).
 - Documentation and regression guards: audit and synchronize the English and
   Chinese user manuals (`docs/` and `docs/zh/`) against current CLI commands,
   input schemas, CV contracts, FES output tables, optional potential adapters,
@@ -37,7 +114,6 @@ not been published as a new wheel release; no release date or DOI is assigned.
   `quantum_corrected_rate` attachment in `pyrpmd analyze`; and serialize
   per-job execution and ledger-seal ownership for concurrent
   `pyrpmd precision run --max-jobs` executors (PR #214).
-
 - Subspace correction triatomic RPH construction, normal-cut DVR robustness,
   and batched grid evaluation: orient 2D `rph_model` axis 0 along the bisector
   of the reactant reference and product absorber tangents (with oblique endcap
