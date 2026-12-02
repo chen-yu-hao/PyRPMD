@@ -252,7 +252,12 @@ class ReplicaExchange:
 
     def attempt(self, i, j):
         i, j = self._pair(i, j)
-        log_ratio, pot_ij, pot_ji = self._pair_energies(i, j)
+        if (getattr(type(self), "log_acceptance_ratio", None) is _ORIGINAL_LOG_ACCEPTANCE_RATIO
+                and "log_acceptance_ratio" not in self.__dict__):
+            log_ratio, pot_ij, pot_ji = self._pair_energies(i, j)
+        else:
+            log_ratio = self.log_acceptance_ratio(i, j)
+            pot_ij = pot_ji = None
         bi, bj = self.dynamics[i].beta, self.dynamics[j].beta
         scale = np.sqrt(bj / bi)
         qi, qj = self.states[j].q.copy(), self.states[i].q.copy()
@@ -349,6 +354,9 @@ class ReplicaExchange:
             self.rng.bit_generator.state = own_rng
             self.labels[:], self.attempts[:], self.accepts[:] = labels, attempts, accepts
             raise
+
+
+_ORIGINAL_LOG_ACCEPTANCE_RATIO = ReplicaExchange.log_acceptance_ratio
 
 
 def exchange_pairs(nstates, scheme="odd_even", sweep=0):

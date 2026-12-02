@@ -549,3 +549,107 @@ def test_replica_exchange_cache_invalidates_on_mutations_and_swaps():
     # Potential replacement invalidates cache.
     dyns[0].potential = CountedPythonHarmonic(1.4)
     assert rex.log_acceptance_ratio(0, 1) == pytest.approx(ref_ratio(), abs=1e-14)
+
+
+def test_composed_batched_dynamics_split_potential_subclass():
+    class CustomSplitPotential(SplitPotential):
+        def __init__(self, fast, slow, nbeads):
+            super().__init__(fast, slow, nbeads, nbeads)
+            # With contracted_beads == nbeads, frames are independent across rings.
+            self.metadata = {"trajectory_batch_safe": True}
+            self.fast_calls = 0
+            self.slow_calls = 0
+
+        def evaluate_fast(self, q):
+            self.fast_calls += 1
+            return super().evaluate_fast(q)
+
+        def evaluate_slow(self, q):
+            self.slow_calls += 1
+            return super().evaluate_slow(q)
+
+    K, P, N, steps = 3, 4, 2, 6
+    rng = np.random.default_rng(515)
+    initial = BatchedState(
+        rng.normal(scale=0.15, size=(K, P, N, 3)),
+        rng.normal(scale=0.2, size=(K, P, N, 3)),
+    )
+    actual = initial.copy()
+    sub = CustomSplitPotential(CountedPythonHarmonic(0.35), CountedPythonHarmonic(0.15), P)
+    batch = BatchedDynamics(
+        sub, [1.5, 2.5], 2.5, P, 0.01,
+        native=False, integrator="normal-mode-bab",
+        force_splitting=ForceSplitting(3), seed=42,
+    )
+    result = batch.propagate_block(actual, steps)
+    assert result.success
+    assert sub.fast_calls == K * (3 * steps + 1)
+    assert sub.slow_calls == K * (steps + 1)
+
+    for lane, reference in enumerate(initial.to_states()):
+        ref_pot = SplitPotential(HarmonicPotential(0.35), HarmonicPotential(0.15), P, P)
+        dyn = Dynamics(
+            ref_pot, [1.5, 2.5], 2.5, P, 0.01, native=False,
+            integrator="normal-mode-bab", loop_backend="python",
+            force_splitting=ForceSplitting(3),
+        )
+        for _ in range(steps):
+            dyn.step(reference)
+        np.testing.assert_allclose(actual.q[lane], reference.q, atol=2e-13, rtol=1e-13)
+        np.testing.assert_allclose(actual.p[lane], reference.p, atol=2e-13, rtol=1e-13)
+        assert result.energies[-1, lane] == pytest.approx(dyn.energy(reference), abs=2e-12)
+
+
+def test_replica_exchange_attempt_respects_log_acceptance_ratio_overrides(monkeypatch):
+    # 1. Subclass override
+    class SubclassREMD(ReplicaExchange):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.override_calls = 0
+
+        def log_acceptance_ratio(self, i, j):
+            self.override_calls += 1
+            return 0.0
+
+    p0, p1 = CountedPythonHarmonic(0.3), CountedPythonHarmonic(0.9)
+    dyns = [Dynamics(p0, [1.0], 2.0, 4, 0.01, native=False, seed=1),
+            Dynamics(p1, [1.0], 4.0, 4, 0.01, native=False, seed=2)]
+    states = [_initial_state(4, 1, seed=11), _initial_state(4, 1, seed=12)]
+    sub_rex = SubclassREMD(dyns, [s.copy() for s in states], seed=7)
+    sub_rex._potential_cache[0] = (sub_rex.states[0].q.copy(), p0, p0.evaluate, 999.0)
+    sub_rex._potential_cache[1] = (sub_rex.states[1].q.copy(), p1, p1.evaluate, 888.0)
+    move = sub_rex.attempt(0, 1)
+    assert sub_rex.override_calls == 1
+    assert move.accepted is True
+    assert move.log_acceptance_ratio == 0.0
+    assert sub_rex._potential_cache == [None, None]
+
+    # 2. Instance override
+    rex_inst = ReplicaExchange(dyns, [s.copy() for s in states], seed=7)
+    inst_calls = 0
+
+    def inst_ratio(i, j):
+        nonlocal inst_calls
+        inst_calls += 1
+        return -1e9
+
+    rex_inst.log_acceptance_ratio = inst_ratio
+    move_inst = rex_inst.attempt(0, 1)
+    assert inst_calls == 1
+    assert move_inst.accepted is False
+
+    # 3. Class-level monkeypatch override
+    rex_cls = ReplicaExchange(dyns, [s.copy() for s in states], seed=7)
+    cls_calls = 0
+
+    def cls_ratio(self, i, j):
+        nonlocal cls_calls
+        cls_calls += 1
+        return 0.0
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ReplicaExchange, "log_acceptance_ratio", cls_ratio)
+        move_cls = rex_cls.attempt(0, 1)
+    assert cls_calls == 1
+    assert move_cls.accepted is True
+    assert rex_cls._potential_cache == [None, None]

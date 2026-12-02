@@ -20,7 +20,7 @@ import numbers
 import numpy as np
 
 from .dynamics import CayleyIntegrator, Dynamics, State
-from .potentials.base import PotentialError, evaluate_checked
+from .potentials.base import PotentialError, evaluate_checked, validate_result
 from .validation import integer_count as _integer
 
 
@@ -443,7 +443,11 @@ class BatchedDynamics:
             try:
                 self.pes_calls += 1
                 self.pes_frames += len(q[j])
-                res = evaluate_checked(split_pot.evaluate_fast, q[j]) if callable(getattr(split_pot, "evaluate_fast", None)) else evaluate_checked(split_pot, q[j])
+                eval_fast = getattr(split_pot, "evaluate_fast", None)
+                if callable(eval_fast):
+                    res = validate_result(eval_fast(q[j].copy()), q[j].shape)
+                else:
+                    res = evaluate_checked(split_pot, q[j].copy())
                 energies[j] = float(res.energy.sum())
                 forces[j] = res.forces
             except Exception as exc:
@@ -475,7 +479,11 @@ class BatchedDynamics:
             try:
                 self.pes_calls += 1
                 self.pes_frames += len(q[j])
-                res = evaluate_checked(split_pot.evaluate_slow, q[j]) if callable(getattr(split_pot, "evaluate_slow", None)) else evaluate_checked(split_pot, q[j])
+                eval_slow = getattr(split_pot, "evaluate_slow", None)
+                if callable(eval_slow):
+                    res = validate_result(eval_slow(q[j].copy()), q[j].shape)
+                else:
+                    res = evaluate_checked(split_pot, q[j].copy())
                 energies[j] = float(res.energy.sum())
                 forces[j] = res.forces
             except Exception as exc:
