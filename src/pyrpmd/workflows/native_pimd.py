@@ -8,6 +8,7 @@ PILE-L equilibrates, then a thermostat-free native NVE engine records centroids.
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 import hashlib
 import json
@@ -143,16 +144,22 @@ def resolve_native_pimd(config, system):
         if bmode not in ("none", "bzp"):
             raise ValueError("mixed middle NPT requires isotropic BZP; flexible/SCR maps retain their legacy splitting")
     spec = config.get("potential", {})
-    kind = spec.get("provider", spec.get("type", "builtin"))
-    if kind not in ("builtin", "free", "harmonic", "periodic_cosine", "cabi", "native", "rpmdrate", "f2py", "native_periodic"):
-        raise ValueError("native PIMD requires a compiled PES or supported builtin; Python/ASE/Torch/socket callbacks are not native")
-    if any(system.pbc) and kind in ("cabi", "native", "rpmdrate", "f2py"):
-        raise ValueError("molecular native PES bindings do not carry cell/virial data")
-    if kind in ("builtin", "free", "harmonic", "periodic_cosine"):
-        # Constructing an analytic builtin has no external resource side effect
-        # and validates all its parameters using the existing provider contract.
-        from ..potentials import make_potential
-        _native_potential(make_potential(spec, system))
+    if not isinstance(spec, Mapping):
+        _native_potential(spec)
+    else:
+        kind = spec.get("provider", spec.get("type", "builtin"))
+        if kind not in ("builtin", "free", "harmonic", "periodic_cosine", "cabi", "native", "native_periodic"):
+            raise ValueError(
+                "native PIMD requires a compiled PES (cabi, native, native_periodic) or supported builtin; "
+                "Python/ASE/Torch/socket/rpmdrate/f2py callbacks are not native"
+            )
+        if any(system.pbc) and kind in ("cabi", "native"):
+            raise ValueError("molecular native PES bindings do not carry cell/virial data")
+        if kind in ("builtin", "free", "harmonic", "periodic_cosine"):
+            # Constructing an analytic builtin has no external resource side effect
+            # and validates all its parameters using the existing provider contract.
+            from ..potentials import make_potential
+            _native_potential(make_potential(spec, system))
     if task == "diffusion":
         # Reuse the materials validation contract without selecting its
         # legacy numerical backend. This validates atom/axis/lag choices
@@ -174,11 +181,14 @@ def resolve_native_pimd(config, system):
 
 
 def _native_potential(provider):
+    from ..potentials import _LivePotentialSpec
     from ..potentials.builtin import (
         FreePotential,
         HarmonicPotential,
         PeriodicCosinePotential,
     )
+    if isinstance(provider, _LivePotentialSpec):
+        provider = provider.potential
     if type(provider) is FreePotential:
         return {"kind": "free"}
     if type(provider) is HarmonicPotential:

@@ -42,6 +42,18 @@ from .input_tasks import (
 )
 
 
+def _copy_job_data(mapping):
+    from .potentials import _is_live_potential
+
+    copied = {}
+    for key, value in mapping.items():
+        if key == "potential" and _is_live_potential(value):
+            copied[key] = value
+        else:
+            copied[key] = deepcopy(value)
+    return copied
+
+
 @dataclass
 class JobSpec:
     data: dict
@@ -52,7 +64,7 @@ class JobSpec:
     def from_mapping(cls, mapping, *, base_directory=None):
         if not isinstance(mapping, Mapping):
             raise InputError("build() must return JobSpec or a mapping")
-        return cls(deepcopy(dict(mapping)), Path(base_directory or ".").resolve())
+        return cls(_copy_job_data(mapping), Path(base_directory or ".").resolve())
 
     @classmethod
     def from_file(cls, path):
@@ -97,7 +109,7 @@ class JobSpec:
         return result
 
     def with_overrides(self, **overrides):
-        d = deepcopy(self.data)
+        d = _copy_job_data(self.data)
 
         def table(name):
             value = d.setdefault(name, {})
@@ -206,7 +218,7 @@ class JobSpec:
                     "use fes or surface_rate for a slab"
                 )
             return resolved, system
-        d = deepcopy(self.data)
+        d = _copy_job_data(self.data)
         schema_version = _integer(d.get("schema_version", 1), "schema_version")
         if schema_version not in (1, 2):
             raise InputError("Supported schema_version values are 1 and 2")
@@ -219,15 +231,21 @@ class JobSpec:
         unknown = set(d) - _ROOT
         if unknown:
             raise _unknown_fields(unknown, _ROOT, "top-level")
+        from .potentials import _LivePotentialSpec, _is_live_potential
+
         for section, allowed in _SECTIONS.items():
             if section in d:
                 if section == "system" and isinstance(d[section], System):
+                    continue
+                if section == "potential" and _is_live_potential(d[section]):
                     continue
                 if not isinstance(d[section], Mapping):
                     raise InputError(f"{section} must be a table")
                 unknown = set(d[section]) - allowed
                 if unknown:
                     raise _unknown_fields(unknown, allowed, section)
+        if _is_live_potential(d.get("potential")) and not isinstance(d["potential"], _LivePotentialSpec):
+            d["potential"] = _LivePotentialSpec(d["potential"])
         normalize_rate_pmf_input(d, self.base_directory)
         normalize_rate_subspace(d)
         validate_input_preflight(d)
@@ -262,7 +280,31 @@ class JobSpec:
         sampling = resolve_sampling(
             d, runtime, selected=selected, materials=materials, native_pimd=native_pimd,
         )
+        if task == "rate" and sampling.get("engine") == "torch":
+            from .potentials.torch_workflow import validate_workflow_torch_provider_spec
+
+            try:
+                validate_workflow_torch_provider_spec(
+                    potential,
+                    context="sampling.engine='torch' rate workflow",
+                    device=sampling.get("device"),
+                )
+            except ValueError as error:
+                raise InputError(str(error)) from error
         parallel = resolve_parallel(d, potential)
+        if isinstance(potential, _LivePotentialSpec):
+            if (
+                parallel.get("backend", "serial") != "serial"
+                or parallel.get("mode", "serial") != "serial"
+                or parallel.get("trajectory_workers", 1) > 1
+                or parallel.get("bead_workers", 1) > 1
+                or parallel.get("pes_ranks", 1) > 1
+            ):
+                raise InputError(
+                    "Live in-memory Potential instances and Python callables are supported only "
+                    "for serial Python runs (parallel.backend='serial', parallel.mode='serial'); "
+                    "for process/MPI/worker execution use an importable factory or [potential] table"
+                )
         if "nonadiabatic" in d or potential.get("provider", potential.get("type")) == "diabatic_python":
             validate_nonadiabatic(d, potential=potential, parallel=parallel, system=system)
             runtime.notes.append("Experimental NRPMD: state-selected scattering, not electronic thermal-equilibrium RPMD rate; real-chemistry validation is pending")

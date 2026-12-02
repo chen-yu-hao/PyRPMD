@@ -1,5 +1,9 @@
 """Physical PES providers and their uniform batch interface."""
 
+from collections.abc import Mapping
+import importlib
+import uuid
+
 from .base import (
     PESResult,
     Potential,
@@ -25,17 +29,207 @@ from ..geometry import validate_cell_pbc
 import numpy as np
 
 
+_LIVE_POTENTIAL_PROVIDER = "live_python"
+
 _PHYSICAL_SPEC_FIELDS = frozenset(
     "provider type name library manifest factory module function initializer initializer_params "
     "with_dimensions model weights device dtype units derivative params abi_version periodic virial "
     "trajectory_batch_safe max_batch_frames model_directory basis checkpoint kind alpha position_unit energy_unit "
-    "atomic_numbers charge multiplicity max_frames_per_call allow_unvalidated batched".split()
+    "atomic_numbers charge multiplicity max_frames_per_call allow_unvalidated batched "
+    "k center batch_independent".split()
 )
 _LIFECYCLE_SPEC_FIELDS = {
     "committee": frozenset({"provider", "type", "members"}),
     "delta": frozenset({"provider", "type", "reference", "correction", "contracted_beads", "nbeads"}),
 }
 _POTENTIAL_SPEC_FIELDS = _PHYSICAL_SPEC_FIELDS.union(*_LIFECYCLE_SPEC_FIELDS.values())
+
+_BUILTIN_QUANTITY_FIELDS = {
+    "harmonic": {
+        "k": ("spring", True),
+        "center": ("length", True),
+    },
+    "periodic_cosine": {
+        "height": ("energy", True),
+        "confinement": ("spring", False),
+    },
+    "morse_pair": {
+        "depth": ("energy", False),
+        "alpha": ((-1, 0, 0, 0, 0, 0), False),
+        "equilibrium": ("length", False),
+    },
+    "double_well": {
+        "height": ("energy", False),
+        "width": ("length", False),
+        "confinement": ("spring", False),
+    },
+}
+
+
+class _LivePotentialSpec(Potential):
+    """Non-serializable wrapper for a live Potential or Python callable in serial JobSpecs."""
+
+    def __init__(self, potential, *, runtime_id=None):
+        inner = potential.potential if isinstance(potential, _LivePotentialSpec) else potential
+        self.potential = inner
+        self.metadata = dict(getattr(inner, "metadata", {}) or {})
+        self._runtime_id = runtime_id or ("runtime:" + uuid.uuid4().hex)
+        target = getattr(inner, "obj", inner)
+        module = getattr(target, "__module__", type(target).__module__)
+        qualname = getattr(target, "__qualname__", type(target).__qualname__)
+        self._description = f"{module}:{qualname}"
+
+    def evaluate(self, x):
+        return self.potential.evaluate(x)
+
+    def close(self):
+        # The caller owns the live Potential's lifetime; workflows borrow it.
+        pass
+
+    def get(self, key, default=None):
+        if key == "provider":
+            return self.metadata.get("provider", _LIVE_POTENTIAL_PROVIDER)
+        return default
+
+    def __contains__(self, key):
+        return False
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        raise TypeError(
+            "Live in-memory Potential objects cannot be serialized across process/MPI workers; "
+            "use an importable factory or [potential] table"
+        )
+
+    def to_dict(self):
+        return {
+            "provider": _LIVE_POTENTIAL_PROVIDER,
+            "non_serializable": True,
+            "target": self._description,
+            "runtime_id": self._runtime_id,
+        }
+
+    def __getattr__(self, name):
+        return getattr(self.potential, name)
+
+
+def _is_live_potential(obj):
+    """Return True for a live Potential instance or Python callable (not a mapping or class)."""
+    if isinstance(obj, (Mapping, type)):
+        return False
+    return callable(getattr(obj, "evaluate", None)) or callable(obj)
+
+
+def as_potential(potential, *, cell=None, pbc=None):
+    """Return a Potential-like object with ``.evaluate(q)`` from a provider or callable."""
+    if isinstance(potential, _LivePotentialSpec):
+        return potential.potential
+    if isinstance(potential, type):
+        raise TypeError(
+            f"Expected a Potential instance or callable fn(q), got class {potential.__name__!r}"
+        )
+    if callable(getattr(potential, "evaluate", None)):
+        return potential
+    if callable(potential):
+        return PythonPotential(potential, cell=cell, pbc=pbc, batched="auto")
+    raise TypeError("potential must implement evaluate(q) or be callable")
+
+
+def _parse_builtin_quantity(value, dimension, *, allow_array=False):
+    from ..units import parse_quantity
+
+    if isinstance(value, str):
+        return parse_quantity(value, dimension)
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("Boolean is not a physical quantity")
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        return float(value)
+    if isinstance(value, (tuple, list)):
+        if (
+            len(value) == 2
+            and isinstance(value[1], str)
+            and not isinstance(value[0], (str, tuple, list, np.ndarray))
+        ):
+            return parse_quantity(value, dimension)
+        if allow_array:
+            return [
+                _parse_builtin_quantity(item, dimension, allow_array=True)
+                for item in value
+            ]
+    if allow_array and isinstance(value, np.ndarray):
+        if value.dtype.kind in "iuf":
+            return value
+        if value.dtype.kind in "SUO":
+            return np.asarray(
+                [
+                    _parse_builtin_quantity(item, dimension, allow_array=True)
+                    for item in value.tolist()
+                ],
+                dtype=float,
+            )
+    if not allow_array:
+        return parse_quantity(value, dimension)
+    return value
+
+
+def _resolve_builtin_params(model, spec):
+    raw_params = spec.get("params", {})
+    if not isinstance(raw_params, Mapping):
+        raise ValueError("builtin potential params must be a mapping")
+    params = dict(raw_params)
+    if model == "harmonic":
+        for key in ("k", "center"):
+            if key in spec:
+                if key in params:
+                    raise ValueError(
+                        f"Specify {key} in potential.{key} or potential.params.{key}, not both"
+                    )
+                params[key] = spec[key]
+    for key, (dimension, allow_array) in _BUILTIN_QUANTITY_FIELDS.get(model, {}).items():
+        if key in params and params[key] is not None:
+            params[key] = _parse_builtin_quantity(
+                params[key], dimension, allow_array=allow_array
+            )
+    return params
+
+
+def _validate_live_periodic(provider, cell, pbc):
+    periodic = bool(pbc.any())
+    if isinstance(provider, (HarmonicPotential, MorsePairPotential, DoubleWellPotential)):
+        if periodic:
+            name = getattr(provider, "metadata", {}).get("provider", type(provider).__name__)
+            raise PotentialError(
+                f"Builtin {name!r} is nonperiodic; periodic cells require a cell-aware PES"
+            )
+        return
+    if isinstance(provider, PeriodicCosinePotential):
+        if not periodic:
+            raise PotentialError("periodic_cosine requires a periodic cell")
+        if not np.array_equal(provider.cell, cell) or not np.array_equal(provider.pbc, pbc):
+            raise PotentialError("PES cell/PBC do not match System")
+        return
+    if not periodic or isinstance(provider, PythonPotential):
+        return
+    metadata = getattr(provider, "metadata", {}) or {}
+    if metadata.get("supports_pbc") is True:
+        if not callable(getattr(provider, "bind_system", None)):
+            raise PotentialError("Periodic PES must implement bind_system(system)")
+        return
+    configured_cell = getattr(provider, "cell", None)
+    configured_pbc = getattr(provider, "pbc", None)
+    if configured_cell is not None and configured_pbc is not None:
+        if not np.array_equal(configured_cell, cell) or not np.array_equal(configured_pbc, pbc):
+            raise PotentialError("PES cell/PBC do not match System")
+        if not metadata.get("periodic", False):
+            raise PotentialError("Configured PES does not declare periodic capability")
+        return
+    if not (metadata.get("periodic") is True or metadata.get("boundary_conditions") == "periodic"):
+        raise PotentialError(
+            "Periodic live Potential must declare metadata['periodic']=True or "
+            "metadata['supports_pbc']=True with bind_system(system)"
+        )
 
 
 def _potential_spec_fields(kind):
@@ -52,6 +246,20 @@ def energy_convention_identity(config):
     Python factories remain responsible for declaring their own provenance.
     """
     potential = config.get("potential", {})
+    if config.get("resume") and (
+        isinstance(potential, _LivePotentialSpec)
+        or (isinstance(potential, dict) and potential.get("provider") == _LIVE_POTENTIAL_PROVIDER)
+    ):
+        from ..input_schema import InputError
+
+        raise InputError(
+            "Checkpoint resume is unsupported for non-serializable live Potential instances "
+            "or Python callables; use an importable factory or [potential] table for resumable runs"
+        )
+    if isinstance(potential, _LivePotentialSpec):
+        if potential.metadata.get("provider") in ("ase", "mace", "nequip", "fairchem"):
+            return "ase-force-consistent-v1"
+        return None
     if isinstance(potential, dict) and potential.get(
         "provider", potential.get("type")
     ) in ("ase", "mace", "nequip", "fairchem"):
@@ -72,11 +280,39 @@ def validate_periodic_spec(config, system=None, *, _nested=False):
     this preflight never imports factories, opens sockets, or loads model data.
     """
     if not isinstance(config, dict):
+        if isinstance(config, _LivePotentialSpec) and system is not None:
+            get = system.get if isinstance(system, dict) else lambda key, default=None: getattr(system, key, default)
+            cell, pbc = validate_cell_pbc(get("cell"), get("pbc"))
+            _validate_live_periodic(config.potential, cell, pbc)
         return
     get = system.get if isinstance(system, dict) else lambda key, default=None: getattr(system, key, default)
     _, pbc = validate_cell_pbc(get("cell"), get("pbc"))
     periodic = bool(pbc.any())
     kind = config.get("provider", config.get("type", "builtin"))
+    if kind == _LIVE_POTENTIAL_PROVIDER:
+        raise PotentialError(
+            "Non-serializable live Potential/callable specifications cannot be reconstructed "
+            "or resumed from saved JSON; use an importable factory or [potential] table"
+        )
+    if "batch_independent" in config:
+        if kind != "torch":
+            raise PotentialError(
+                "potential.batch_independent is supported only for provider='torch'"
+            )
+        if not isinstance(config["batch_independent"], (bool, np.bool_)):
+            raise PotentialError("Torch batch_independent must be a boolean")
+    if any(key in config for key in ("k", "center")):
+        is_harmonic = kind == "harmonic" or (
+            kind == "builtin" and config.get("name", config.get("model", "harmonic")) == "harmonic"
+        )
+        if not is_harmonic:
+            raise PotentialError(
+                "potential.k and potential.center are supported only for harmonic potentials"
+            )
+    if kind == "python" and "batched" in config:
+        batched = config["batched"]
+        if not (isinstance(batched, (bool, np.bool_)) or batched == "auto"):
+            raise PotentialError("python batched must be a boolean or 'auto'")
     if "trajectory_batch_safe" in config:
         if kind not in ("ase", "mace", "nequip", "fairchem"):
             raise PotentialError(
@@ -218,6 +454,10 @@ def validate_periodic_spec(config, system=None, *, _nested=False):
             raise PotentialError(f"Builtin {model!r} is nonperiodic; periodic cells require a cell-aware PES")
         if model == "periodic_cosine" and not periodic:
             raise PotentialError("periodic_cosine requires a periodic cell")
+        try:
+            _resolve_builtin_params(model, config)
+        except ValueError as error:
+            raise PotentialError(str(error)) from error
 
 
 def make_potential(config, system=None):
@@ -258,6 +498,9 @@ def _make_potential(config, system=None):
 
     cell, pbc = validate_cell_pbc(get("cell"), get("pbc"))
     periodic = bool(pbc.any())
+    if isinstance(config, _LivePotentialSpec):
+        _validate_live_periodic(config.potential, cell, pbc)
+        return config
     if hasattr(config, "evaluate"):
         if not periodic or isinstance(config, PythonPotential):
             return config
@@ -276,7 +519,11 @@ def _make_potential(config, system=None):
             return config
         return PythonPotential(config, cell=cell, pbc=pbc)
     if callable(config):
-        return PythonPotential(config, cell=cell, pbc=pbc)
+        if isinstance(config, type):
+            raise TypeError(
+                f"Expected a Potential instance or callable fn(q), got class {config.__name__!r}"
+            )
+        return PythonPotential(config, cell=cell, pbc=pbc, batched="auto")
     if not isinstance(config, dict):
         raise ValueError("potential must be a provider, callable, or mapping")
     spec = dict(config)
@@ -313,21 +560,19 @@ def _make_potential(config, system=None):
         model = spec.get(
             "name", spec.get("model", kind if kind != "builtin" else "harmonic")
         )
+        resolved_params = _resolve_builtin_params(model, spec)
         if model == "free":
             return FreePotential()
         if model == "periodic_cosine":
-            if "cell" in params or "pbc" in params:
+            if "cell" in resolved_params or "pbc" in resolved_params:
                 raise ValueError("periodic_cosine obtains cell/PBC from System")
-            return PeriodicCosinePotential(cell=cell, pbc=pbc, **params)
+            return PeriodicCosinePotential(cell=cell, pbc=pbc, **resolved_params)
         if model == "harmonic":
-            for key in ("k", "center"):
-                if key in spec:
-                    params.setdefault(key, spec[key])
-            return HarmonicPotential(**params)
+            return HarmonicPotential(**resolved_params)
         if model == "morse_pair":
-            return MorsePairPotential(**params)
+            return MorsePairPotential(**resolved_params)
         if model == "double_well":
-            return DoubleWellPotential(**params)
+            return DoubleWellPotential(**resolved_params)
         raise ValueError(f"unknown builtin PES {model}")
     if kind == "native_periodic":
         from ..native_ensemble import NativePeriodicPES
@@ -349,7 +594,7 @@ def _make_potential(config, system=None):
         try:
             return PythonPotential(
                 obj, units=spec.get("units"), derivative=spec.get("derivative", "force"),
-                cell=cell, pbc=pbc,
+                cell=cell, pbc=pbc, batched=spec.get("batched", True),
             )
         except BaseException:
             # A constructed model may own a socket, accelerator or calculator.
@@ -405,6 +650,7 @@ def _make_potential(config, system=None):
             dtype=spec.get("dtype", params.get("dtype", "float64")),
             cell=cell, pbc=pbc, periodic=spec.get("periodic", False),
             virial=spec.get("virial", "auto"),
+            batch_independent=spec.get("batch_independent"),
         )
     if kind == "jax-dlpack":
         return JAXDLPackPotential.from_spec(spec, system=system)
@@ -437,6 +683,43 @@ def _make_potential(config, system=None):
     raise ValueError(f"unknown PES provider {kind!r}")
 
 
+def from_ase(atoms, calculator=None, *, trajectory_batch_safe=None):
+    """Construct an :class:`ASEPotential` from an ASE ``Atoms`` object.
+
+    Converts cell and PBC from angstrom to bohr using :meth:`System.from_ase`.
+    Uses ``calculator`` if provided, otherwise falls back to ``atoms.calc``.
+    """
+    from ..system import System
+    from .optional import ASEPotential
+
+    calc = calculator if calculator is not None else getattr(atoms, "calc", None)
+    if calc is None:
+        raise ValueError(
+            "from_ase requires a calculator argument or an ASE Atoms object with atoms.calc attached"
+        )
+    system = System.from_ase(atoms)
+    return ASEPotential(
+        system.symbols,
+        calc,
+        cell=system.cell,
+        pbc=system.pbc,
+        trajectory_batch_safe=trajectory_batch_safe,
+    )
+
+
+_LAZY_EXPORTS = {
+    "ASEPotential": ".optional",
+    "TorchPotential": ".optional",
+    "DeePMDPotential": ".adapters",
+    "TBLitePotential": ".adapters",
+    "PySCFPotential": ".adapters",
+    "OpenMMPotential": ".openmm",
+    "LAMMPSPotential": ".lammps",
+    "IPIPotential": ".socket",
+    "DiabaticPythonPotential": ".diabatic",
+}
+
+
 __all__ = [
     "PESResult",
     "Potential",
@@ -446,6 +729,8 @@ __all__ = [
     "validate_result",
     "check_potential",
     "make_potential",
+    "as_potential",
+    "from_ase",
     "FreePotential",
     "HarmonicPotential",
     "MorsePairPotential",
@@ -462,10 +747,24 @@ __all__ = [
     "MetatomicBatchedPotential",
     "JAXDLPackPotential",
     "JaxPIPPotential",
+    "ASEPotential",
+    "TorchPotential",
+    "DeePMDPotential",
+    "TBLitePotential",
+    "PySCFPotential",
+    "OpenMMPotential",
+    "LAMMPSPotential",
+    "IPIPotential",
+    "DiabaticPythonPotential",
 ]
 
 
 def __getattr__(name):
+    if name in _LAZY_EXPORTS:
+        module = importlib.import_module(_LAZY_EXPORTS[name], __name__)
+        value = getattr(module, name)
+        globals()[name] = value
+        return value
     from . import batched_ml
 
     if name in batched_ml.__all__:

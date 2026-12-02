@@ -129,4 +129,34 @@ def input_diagnostics(raw, resolved, system):
         if electrons < 0 or spin > electrons or (electrons - spin) % 2:
             declaration = "explicit" if isinstance(spec, Mapping) and "multiplicity" in spec else "default"
             notes.append(f"system has {electrons} electrons (charge={system.charge}) but {declaration} multiplicity={system.multiplicity} is incompatible with electron/spin parity. Set system.multiplicity for the intended electronic state; analytic teaching models may not represent an electronic state.")
+    pot = resolved.get("potential")
+    if not isinstance(pot, Mapping):
+        pot = raw.get("potential")
+    if isinstance(pot, Mapping):
+        provider = pot.get("provider", pot.get("type"))
+        if provider in ("mace", "nequip", "fairchem"):
+            beads = resolved.get("beads", raw.get("beads", 1))
+            try:
+                bead_count = int(beads) if not isinstance(beads, bool) else 1
+            except (TypeError, ValueError):
+                bead_count = 1
+            params = pot.get("params")
+            device = pot.get(
+                "device",
+                params.get("device", "") if isinstance(params, Mapping) else "",
+            )
+            is_cuda = isinstance(device, str) and device.startswith("cuda")
+            if bead_count >= 4 or is_cuda:
+                batched_name = f"{provider}-batched"
+                reasons = []
+                if bead_count >= 4:
+                    reasons.append(f"beads={bead_count}")
+                if is_cuda:
+                    reasons.append(f"device={device!r}")
+                notes.append(
+                    f"potential.provider = {provider!r} ({', '.join(reasons)}) uses a serial "
+                    f"per-frame ASE loop (native_batch=false); for batched evaluation use "
+                    f"provider = {batched_name!r} (and sampling.engine = 'torch' for "
+                    f"device-resident GPU propagation)."
+                )
     return notes

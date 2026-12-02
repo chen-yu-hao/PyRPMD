@@ -23,6 +23,7 @@ import numpy as np
 from scipy.optimize import root
 
 from .constants import ATOMIC_TIME_S, BOHR_M, KB_AU
+from .potentials import as_potential
 from .potentials.base import coordinates, evaluate_checked
 from .validation import finite_positive
 
@@ -82,7 +83,7 @@ class _CountingPotential:
     """Count actual provider work without changing the provider's interface."""
 
     def __init__(self, potential):
-        self.potential = potential
+        self.potential = as_potential(potential)
         self.statistics = {
             "force_calls": 0, "force_configurations": 0,
             "physical_hessian_evaluations": 0,
@@ -118,6 +119,8 @@ def _physical_hessians(potential, q, mask, step):
     explicitly, without falling back to a different derivative calculation.
     """
     counts = potential.statistics if isinstance(potential, _CountingPotential) else None
+    if counts is None:
+        potential = as_potential(potential)
     if counts is not None:
         counts["physical_hessian_evaluations"] += 1
     missing = object()
@@ -163,6 +166,7 @@ def crossover_temperature(potential, transition_state, masses, *, active_mask=No
     a general projector onto rigid modes. This test concerns the supplied
     geometry, not TS optimization. Tc = |omega_b| / (2*pi*kB) in atomic units.
     """
+    potential = as_potential(potential)
     q = coordinates(np.asarray(transition_state)[None])
     mask, mass = _mask_and_masses(q.shape[1:], masses, active_mask)
     step = _positive(hessian_step_bohr, "hessian_step_bohr")
@@ -190,7 +194,7 @@ class RingPolymerAction:
 
     def __init__(self, potential, masses, temperature_kelvin, *, active_mask=None,
                  energy_reference_hartree=0.0, hessian_step_bohr=1e-4):
-        self.potential = potential
+        self.potential = as_potential(potential)
         self.masses = np.asarray(masses).copy()
         self.temperature_kelvin = _positive(temperature_kelvin, "temperature_kelvin")
         self.beta = 1.0 / (KB_AU * self.temperature_kelvin)
@@ -501,6 +505,7 @@ def optimize_instanton(potential, masses, temperature_kelvin, initial_path, *,
     Hessian for pyrpmd.low_temperature.instanton_rate, avoiding another set
     of PES finite differences. The cache is excluded from JSON diagnostics.
     """
+    potential = as_potential(potential)
     if not isinstance(retain_hessian, (bool, np.bool_)):
         raise ValueError("retain_hessian must be boolean")
     if not isinstance(raise_on_failure, (bool, np.bool_)):
@@ -715,6 +720,7 @@ def instanton_rate_1d(potential, masses, temperature_kelvin, initial_path, *,
     bead and semiclassical error are independent.  This approximation is not
     uniform close to crossover and is not an exact quantum rate.
     """
+    potential = as_potential(potential)
     q = coordinates(initial_path)
     mask, _ = _mask_and_masses(q.shape[1:], masses, active_mask)
     if int(mask.sum()) != 1:

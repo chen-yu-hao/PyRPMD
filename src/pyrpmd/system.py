@@ -174,6 +174,79 @@ class System:
             result._omit_nonperiodic_pbc = True
         return result
 
+    @classmethod
+    def from_ase(
+        cls,
+        atoms,
+        *,
+        fragments=(),
+        charge=0,
+        multiplicity=1,
+        fixed_atoms=None,
+        bond_constraints=(),
+    ):
+        """Construct a canonical atomic-unit System from an ASE ``Atoms`` object.
+
+        Converts positions and cell vectors from angstrom to bohr and atomic
+        masses from amu to electron masses. Nonperiodic molecules with ASE's
+        default zero cell are stored with ``cell=None``. ``FixAtoms``
+        constraints are imported unless ``fixed_atoms`` is passed explicitly.
+        """
+        if (
+            not callable(getattr(atoms, "get_chemical_symbols", None))
+            or not callable(getattr(atoms, "get_masses", None))
+            or not (callable(getattr(atoms, "get_positions", None)) or hasattr(atoms, "positions"))
+        ):
+            raise TypeError(
+                "atoms must be an ASE Atoms-like object with get_chemical_symbols(), "
+                "get_masses(), and positions"
+            )
+        symbols = tuple(atoms.get_chemical_symbols())
+        masses = np.asarray(atoms.get_masses(), dtype=float) * AMU_TO_AU
+        raw_positions = (
+            atoms.get_positions()
+            if callable(getattr(atoms, "get_positions", None))
+            else atoms.positions
+        )
+        geometry = np.asarray(raw_positions, dtype=float) * ANGSTROM_TO_AU
+        raw_pbc = (
+            atoms.get_pbc()
+            if callable(getattr(atoms, "get_pbc", None))
+            else getattr(atoms, "pbc", (False, False, False))
+        )
+        pbc = tuple(bool(flag) for flag in np.asarray(raw_pbc, dtype=bool))
+        raw_cell = (
+            atoms.get_cell()
+            if callable(getattr(atoms, "get_cell", None))
+            else getattr(atoms, "cell", None)
+        )
+        cell = None
+        if raw_cell is not None:
+            cell_array = np.asarray(getattr(raw_cell, "array", raw_cell), dtype=float)
+            if cell_array.shape == (3, 3) and np.all(cell_array == 0.0):
+                if any(pbc):
+                    cell = cell_array
+            else:
+                cell = cell_array * ANGSTROM_TO_AU
+        if fixed_atoms is None:
+            fixed = []
+            for constraint in getattr(atoms, "constraints", ()) or ():
+                if type(constraint).__name__ == "FixAtoms" and hasattr(constraint, "index"):
+                    fixed.extend(int(i) for i in np.asarray(constraint.index).ravel().tolist())
+            fixed_atoms = tuple(dict.fromkeys(fixed))
+        return cls(
+            symbols=symbols,
+            masses=masses,
+            geometry=geometry,
+            fragments=fragments,
+            charge=charge,
+            multiplicity=multiplicity,
+            cell=cell,
+            pbc=pbc,
+            fixed_atoms=fixed_atoms,
+            bond_constraints=bond_constraints,
+        )
+
 
 def _xyz_data(path):
     lines = Path(path).read_text(encoding="utf-8").splitlines()

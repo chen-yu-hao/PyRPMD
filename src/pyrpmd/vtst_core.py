@@ -127,8 +127,10 @@ def _scaled_hessian(
 
 def _provider_energy_gradient(potential: Any, geometry: np.ndarray) -> tuple[float, np.ndarray]:
     """Evaluate a PyRPMD PES and copy provider-owned buffers immediately."""
+    from .potentials import as_potential
     from .potentials.base import coordinates, validate_result
 
+    potential = as_potential(potential)
     q = coordinates(np.asarray(geometry, dtype=float)[None])
     result = validate_result(potential.evaluate(q), q.shape)
     return float(result.energy[0]), -np.array(result.forces[0], dtype=float, copy=True)
@@ -170,11 +172,14 @@ def evaluate_energy_gradient_hessian(
     An advertised analytic Hessian is authoritative: malformed or failed
     analytic calls are never replaced silently by finite differences.
     """
+    from .potentials import as_potential
+
     geometry = _finite_array(geometry_bohr, None, "geometry_bohr")
     if geometry.ndim != 2 or geometry.shape[1] != 3:
         raise VTSTError("geometry_bohr must have shape (N,3)")
     step = _positive(finite_difference_step, "finite_difference_step")
-    energy, gradient = _provider_energy_gradient(potential, geometry)
+    wrapped = as_potential(potential)
+    energy, gradient = _provider_energy_gradient(wrapped, geometry)
     hessian = _analytic_hessian(potential, geometry)
     if hessian is None:
         flat = geometry.ravel()
@@ -184,8 +189,8 @@ def evaluate_energy_gradient_hessian(
             minus = flat.copy()
             plus[column] += step
             minus[column] -= step
-            _, gradient_plus = _provider_energy_gradient(potential, plus.reshape(geometry.shape))
-            _, gradient_minus = _provider_energy_gradient(potential, minus.reshape(geometry.shape))
+            _, gradient_plus = _provider_energy_gradient(wrapped, plus.reshape(geometry.shape))
+            _, gradient_minus = _provider_energy_gradient(wrapped, minus.reshape(geometry.shape))
             hessian[:, column] = (
                 gradient_plus.ravel() - gradient_minus.ravel()
             ) / (2.0 * step)

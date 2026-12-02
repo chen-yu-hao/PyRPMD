@@ -287,6 +287,15 @@ class Dynamics:
                 raise TypeError("force splitting requires an explicit SplitPotential")
             if potential.nbeads != nbeads:
                 raise ValueError("Dynamics and SplitPotential bead counts must agree")
+        else:
+            from .potentials import _LivePotentialSpec, as_potential
+            if isinstance(potential, _LivePotentialSpec):
+                potential = potential.potential
+            elif not callable(getattr(potential, "evaluate", None)):
+                # Fail fast on non-callable objects; plain callables are bound with
+                # cell/pbc once validated below.
+                if isinstance(potential, type) or not callable(potential):
+                    as_potential(potential)
         self.potential = potential
         self.integrator = CayleyIntegrator(
             masses, beta, nbeads, dt / self.inner_steps, threads=threads, native=native, scheme=integrator
@@ -354,6 +363,10 @@ class Dynamics:
         self.cell = None if cell is None else np.array(cell, dtype=float, copy=True)
         self._initial_cell = None if self.cell is None else self.cell.copy()
         self.pbc = None if pbc is None else tuple(pbc)
+        if force_splitting is None and not callable(getattr(potential, "evaluate", None)):
+            from .potentials import as_potential
+            potential = as_potential(potential, cell=self.cell, pbc=self.pbc)
+            self.potential = potential
         if potential_identity is not None and (not isinstance(potential_identity, str) or not potential_identity.strip()):
             raise ValueError("potential_identity must be a nonempty string")
         self.potential_identity = potential_identity

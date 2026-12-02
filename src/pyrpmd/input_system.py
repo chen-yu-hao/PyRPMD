@@ -67,6 +67,25 @@ def resolve_system(d, base, runtime, *, initial_ensemble, source_pmf):
 
 
 def resolve_potential(d, base, system, *, beads):
+    from .potentials import (
+        PotentialError,
+        _LivePotentialSpec,
+        _is_live_potential,
+        as_potential,
+        validate_periodic_spec,
+    )
+
+    raw = d.get("potential")
+    if isinstance(raw, _LivePotentialSpec):
+        raw = raw.potential
+    if _is_live_potential(raw):
+        try:
+            wrapped = as_potential(raw, cell=system.cell, pbc=system.pbc)
+            spec = _LivePotentialSpec(wrapped)
+            validate_periodic_spec(spec, system)
+        except (ValueError, TypeError, PotentialError) as error:
+            raise InputError(str(error)) from error
+        return spec
     potential = deepcopy(d.get("potential", {}))
     if not potential:
         raise InputError("Specify [potential] or --pes; no PES is guessed")
@@ -81,8 +100,6 @@ def resolve_potential(d, base, system, *, beads):
             raise InputError("LAMMPS params.asset_files must be a list of external input-file paths")
         if "asset_files" in potential.get("params", {}):
             potential["params"]["asset_files"] = [_path(base, p) for p in assets]
-    from .potentials import PotentialError, validate_periodic_spec
-
     try:
         validate_periodic_spec(potential, system)
     except (ValueError, PotentialError) as error:
