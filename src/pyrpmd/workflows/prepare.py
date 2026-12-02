@@ -501,7 +501,10 @@ def prepare_rate(config, system, potential=None, numerical=False):
             if not candidates:
                 diagnostics.append("TS downhill traces do not connect the supplied endpoint bond graphs.")
         if "entry_side" in reaction:
-            candidates = [c for c in candidates if c["entry_side"] == reaction["entry_side"]]
+            side = reaction["entry_side"]
+            if isinstance(side, (bool, np.bool_)) or not isinstance(side, (int, np.integer)) or int(side) not in (0, 1):
+                raise ValueError("reaction.entry_side must be 0 or 1")
+            candidates = [c for c in candidates if c["entry_side"] == int(side)]
         if reaction.get("fragments"):
             requested = {frozenset(f) for f in reaction["fragments"]}
             candidates = [c for c in candidates if {frozenset(f) for f in c["fragments"]} == requested]
@@ -540,6 +543,49 @@ def prepare_rate(config, system, potential=None, numerical=False):
             reaction.update(declared)
             if definition == "infer" and "product_fragments" not in reaction:
                 reaction["product_fragments"] = fragments[1 - candidates[0]["entry_side"]]
+            inferred_paths = _infer_equivalent_paths(
+                reaction["fragments"],
+                bonds[candidates[0]["entry_side"]],
+                reaction["forming_bonds"],
+                reaction["breaking_bonds"],
+                optimized_system.symbols,
+                optimized_system.masses,
+            )
+            rejected_paths = []
+            if (inferred_paths
+                    and "equivalent_paths" not in reaction
+                    and float(reaction.get("symmetry_factor", 1.0)) == 1.0):
+                inferred_paths, rejected_paths = _filter_pes_symmetric_paths(
+                    potential,
+                    q,
+                    inferred_paths,
+                    reactant_geometry=traces[candidates[0]["entry_side"]]["geometry"],
+                )
+            if (not explicit and "equivalent_paths" not in reaction
+                    and float(reaction.get("symmetry_factor", 1.0)) == 1.0
+                    and inferred_paths):
+                reaction["equivalent_paths"] = inferred_paths
+                diagnostics.append(
+                    f"Inferred {len(inferred_paths)} PES-verified equivalent reactant-permutation path(s) "
+                    f"({len(inferred_paths) + 1} total symmetry-equivalent reaction channels)."
+                )
+            elif (explicit and "equivalent_paths" not in reaction
+                    and float(reaction.get("symmetry_factor", 1.0)) == 1.0
+                    and inferred_paths):
+                diagnostics.append(
+                    f"Note: {len(inferred_paths)} PES-verified symmetry-equivalent reactant permutation(s) exist "
+                    f"({inferred_paths}); supply reaction.equivalent_paths or reaction.symmetry_factor "
+                    "if exchange path multiplicity should be included."
+                )
+            if rejected_paths:
+                details = "; ".join(
+                    f"{item['permutation']} ({item['reason']})"
+                    for item in rejected_paths
+                )
+                diagnostics.append(
+                    f"Warning: excluded {len(rejected_paths)} structurally inferred equivalent path(s) "
+                    f"that break PES permutation invariance: {details}."
+                )
             _validate_reaction(reaction, system.natoms)
             _validate_equivalent_paths(reaction, optimized_system)
         else:
@@ -586,6 +632,235 @@ def _validate_reaction(reaction, natoms):
     for bond in forming + breaking:
         if len(bond) != 2 or bond[0] == bond[1] or min(bond) < 0 or max(bond) >= natoms:
             raise ValueError("invalid forming/breaking bond atom index")
+
+
+def _infer_equivalent_paths(fragments, reactant_bonds, forming_bonds, breaking_bonds,
+                            symbols, masses, *, max_paths=128):
+    """Enumerate distinct symmetry-equivalent reaction channels from reactant automorphisms.
+
+    Each returned permutation preserves the unordered reactant fragment
+    partition, element symbols, isotope masses, and reactant bond graph, while
+    producing a distinct (forming_bonds, breaking_bonds) channel signature.
+    """
+    natoms = len(symbols)
+    if len(fragments) != 2 or natoms == 0:
+        return []
+    masses = np.asarray(masses, float)
+    bonds = {tuple(sorted((int(u), int(v)))) for u, v in reactant_bonds}
+    adj = [set() for _ in range(natoms)]
+    for u, v in bonds:
+        adj[u].add(v)
+        adj[v].add(u)
+    frag_id = {}
+    for idx, group in enumerate(fragments):
+        for atom in group:
+            frag_id[int(atom)] = idx
+
+    def signature(mapping):
+        return tuple(
+            (tuple(sorted((mapping[f[0]], mapping[f[1]]))),
+             tuple(sorted((mapping[b[0]], mapping[b[1]]))))
+            for f, b in zip(forming_bonds, breaking_bonds)
+        )
+
+    identity = list(range(natoms))
+    seen = {signature(identity)}
+    active = sorted({int(a) for b in list(forming_bonds) + list(breaking_bonds) for a in b})
+    active_set = set(active)
+    spectators = [a for a in range(natoms) if a not in active_set]
+    order = active + spectators
+    k_active = len(active)
+    paths = []
+
+    swap_options = [False]
+    if len(fragments[0]) == len(fragments[1]):
+        swap_options.append(True)
+
+    for swap_frags in swap_options:
+        compatible = {}
+        possible = True
+        for u in order:
+            target_frag = 1 - frag_id[u] if swap_frags else frag_id[u]
+            choices = [
+                v for v in fragments[target_frag]
+                if symbols[u] == symbols[v]
+                and len(adj[u]) == len(adj[v])
+                and np.isclose(masses[u], masses[v], rtol=1e-10, atol=1e-8)
+            ]
+            if not choices:
+                possible = False
+                break
+            # Prefer fixing spectator atoms in place for clean transposition output.
+            if u not in active_set and u in choices:
+                choices.remove(u)
+                choices.insert(0, u)
+            compatible[u] = choices
+        if not possible:
+            continue
+
+        mapping = [-1] * natoms
+        used = [False] * natoms
+        assigned = []
+
+        def consistent(u, v):
+            adj_u, adj_v = adj[u], adj[v]
+            for w in assigned:
+                if (w in adj_u) != (mapping[w] in adj_v):
+                    return False
+            return True
+
+        def extend_spectators(pos):
+            if pos == natoms:
+                return True
+            u = order[pos]
+            for v in compatible[u]:
+                if used[v] or not consistent(u, v):
+                    continue
+                mapping[u] = v
+                used[v] = True
+                assigned.append(u)
+                if extend_spectators(pos + 1):
+                    assigned.pop()
+                    used[v] = False
+                    return True
+                assigned.pop()
+                used[v] = False
+                mapping[u] = -1
+            return False
+
+        def search_active(pos):
+            if len(paths) >= max_paths:
+                return
+            if pos == k_active:
+                sig = signature(mapping)
+                if sig in seen:
+                    return
+                if extend_spectators(k_active):
+                    seen.add(sig)
+                    paths.append(list(mapping))
+                    for s in spectators:
+                        mapping[s] = -1
+                return
+            u = order[pos]
+            for v in compatible[u]:
+                if used[v] or not consistent(u, v):
+                    continue
+                mapping[u] = v
+                used[v] = True
+                assigned.append(u)
+                search_active(pos + 1)
+                assigned.pop()
+                used[v] = False
+                mapping[u] = -1
+                if len(paths) >= max_paths:
+                    return
+
+        search_active(0)
+    return paths
+
+
+def _permute_geometry(geometry, permutation):
+    """Apply an equivalent-path atom mapping (old atom i -> new index perm[i])."""
+    q = np.asarray(geometry, dtype=float)
+    permuted = np.empty_like(q)
+    permuted[list(permutation)] = q
+    return permuted
+
+
+def _asymmetric_perturbation(geometry, *, seed, amplitude_factor=1.0):
+    """Build a small deterministic zero-COM displacement that breaks spatial symmetry."""
+    q = np.asarray(geometry, dtype=float)
+    natoms = len(q)
+    if natoms >= 2:
+        i, j = np.triu_indices(natoms, 1)
+        dists = np.linalg.norm(q[i] - q[j], axis=-1)
+        positive = dists[dists > 0]
+        min_dist = float(np.min(positive)) if positive.size else 1.0
+    else:
+        min_dist = 1.0
+    scale = min(0.03, 0.05 * min_dist) * float(amplitude_factor)
+    rng = np.random.default_rng(seed)
+    delta = rng.uniform(-1.0, 1.0, size=q.shape)
+    delta -= delta.mean(axis=0, keepdims=True)
+    max_norm = float(np.max(np.linalg.norm(delta, axis=1)))
+    if max_norm > 0:
+        delta *= scale / max_norm
+    return q + delta
+
+
+def _filter_pes_symmetric_paths(
+    potential,
+    ts_geometry,
+    candidate_paths,
+    *,
+    reactant_geometry=None,
+    atol=1e-6,
+    rtol=1e-7,
+):
+    """Verify PES permutation invariance |V(P*q) - V(q)| for candidate equivalent paths.
+
+    Checks both the transition-state geometry and a deterministic asymmetric
+    perturbation of the TS (plus an asymmetrically perturbed reactant geometry
+    when distinct from the TS) so coincidental degeneracy at a symmetric saddle
+    cannot mask a non-permutationally-invariant PES.
+    """
+    if not candidate_paths:
+        return [], []
+
+    q_ts = np.asarray(ts_geometry, dtype=float)
+    probes = []
+    e_ts, _ = _potential_values(potential, q_ts)
+    probes.append(("ts", q_ts, e_ts))
+
+    for factor in (1.0, 0.1):
+        q_asym = _asymmetric_perturbation(q_ts, seed=20261201, amplitude_factor=factor)
+        try:
+            e_asym, _ = _potential_values(potential, q_asym)
+        except ValueError:
+            continue
+        probes.append(("ts_perturbed", q_asym, e_asym))
+        break
+
+    if reactant_geometry is not None:
+        q_react = np.asarray(reactant_geometry, dtype=float)
+        if q_react.shape == q_ts.shape and not np.allclose(q_react, q_ts, atol=1e-8, rtol=0.0):
+            for factor in (1.0, 0.1):
+                q_r_asym = _asymmetric_perturbation(q_react, seed=20261202, amplitude_factor=factor)
+                try:
+                    e_r_asym, _ = _potential_values(potential, q_r_asym)
+                except ValueError:
+                    continue
+                probes.append(("reactant_perturbed", q_r_asym, e_r_asym))
+                break
+
+    accepted = []
+    rejected = []
+    for perm in candidate_paths:
+        max_delta = 0.0
+        failed_reason = None
+        for label, probe_q, ref_e in probes:
+            perm_q = _permute_geometry(probe_q, perm)
+            try:
+                perm_e, _ = _potential_values(potential, perm_q)
+            except ValueError as exc:
+                failed_reason = f"PES evaluation failed at {label} ({exc})"
+                break
+            delta = abs(perm_e - ref_e)
+            if delta > max_delta:
+                max_delta = delta
+            tol = atol + rtol * max(abs(ref_e), abs(perm_e))
+            if not np.isfinite(delta) or delta > tol:
+                failed_reason = f"|dV|={delta:.3e} Eh at {label} (tol={tol:.2e} Eh)"
+                break
+        if failed_reason is None:
+            accepted.append(perm)
+        else:
+            rejected.append({
+                "permutation": list(perm),
+                "max_delta_hartree": float(max_delta),
+                "reason": failed_reason,
+            })
+    return accepted, rejected
 
 
 def _validate_equivalent_paths(reaction, system):

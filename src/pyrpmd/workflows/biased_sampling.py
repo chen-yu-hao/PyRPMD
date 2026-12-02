@@ -12,7 +12,12 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..block_propagation import PropagationError, NotNative, _native_plan
+from ..block_propagation import (
+    PropagationError,
+    NotNative,
+    _fast_python_step_supported,
+    _native_plan,
+)
 from ..momentum_refresh import plan_refresh
 from ..sampling_block import propagate_sampling_block, _eligibility as _sampling_native_eligibility
 from ..dynamics import State
@@ -211,8 +216,9 @@ def dispatch_tasks(worker, tasks, config, executor=None, *, batch_trajectories=F
 
 
 def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
-                checkpoint_steps, sampling, sampler, fused):
-    """Advance an unchanged bias, retaining already committed native steps."""
+                checkpoint_steps, sampling, sampler, fused,
+                python_block=False, force_cache=None):
+    """Advance an unchanged bias, retaining already committed block steps."""
     state = runtime.state
     collision_clock = runtime.collision_clock
     initial_elapsed = runtime.elapsed
@@ -225,17 +231,28 @@ def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
         if thermostat_p is not None:
             state.p[:] = dynamics.sample_momenta()
             collision_clock.refreshed(state.step, dynamics.rng)
-        if fused:
+        if fused or python_block:
             count = min(dynamics.block_steps, 4096, total - runtime.elapsed,
                         collision_clock.steps_until_collision(state.step),
                         checkpoint_steps - runtime.elapsed % checkpoint_steps)
             production = runtime.elapsed + np.arange(1, count + 1) - neq
             observe = (production > 0) & (production % interval == 0)
             accumulator = runtime.centroid_accumulator
+            block_options = {}
+            if accumulator is not None:
+                block_options["record_states"] = True
+            if fused:
+                block_options["check_energy"] = True
+            else:
+                block_options.update(
+                    backend="python",
+                    check_energy=False,
+                    record_step_energies=True,
+                    _force_cache=force_cache,
+                )
             block = dynamics.propagate_block(
                 state, count, bias=bias, cv=cv, observe=observe,
-                check_energy=True, raise_on_error=False,
-                **({"record_states": True} if accumulator is not None else {}),
+                raise_on_error=False, **block_options,
             )
             runtime.elapsed += block.completed
             runtime.values.extend(block.values.copy())
@@ -533,8 +550,18 @@ def run_biased_sampling(runtime, dynamics, cv, bias=None, *, neq, nprod, interva
     total = neq + nprod if stop is None else min(stop, neq + nprod)
     if update is None and runtime.collision_clock is None:
         runtime.collision_clock = AndersenSchedule(sampling.get("andersen_interval", 10))
+    composed = getattr(dynamics, "plan", None) is not None and dynamics.plan.active
     fused = (update is None and sampler.thermostat == "andersen"
              and dynamics.can_fuse(bias=bias, observe=cv))
+    python_block = (
+        not fused
+        and update is None
+        and sampler.thermostat == "andersen"
+        and getattr(sampler, "thermostat_spec", None) is None
+        and dynamics.loop_backend != "python"
+        and _fast_python_step_supported(dynamics, bias, None, (), composed)
+    )
+    force_cache = {} if python_block else None
     try:
         for component in getattr(cv, "cvs", (cv,)):
             if getattr(component, "regular_branch_only", False):
@@ -554,7 +581,8 @@ def run_biased_sampling(runtime, dynamics, cv, bias=None, *, neq, nprod, interva
             if update is None:
                 _fixed_step(runtime, dynamics, cv, bias, neq=neq, total=block_end,
                             interval=interval, checkpoint_steps=checkpoint_steps,
-                            sampling=sampling, sampler=sampler, fused=fused)
+                            sampling=sampling, sampler=sampler, fused=fused,
+                            python_block=python_block, force_cache=force_cache)
             else:
                 handled = False
                 if runtime.native_path_contract == 1:
@@ -569,6 +597,8 @@ def run_biased_sampling(runtime, dynamics, cv, bias=None, *, neq, nprod, interva
                                   active_bias=active_bias, energy_bias=energy_bias,
                                   fallback_reason=fallback_reason)
         except BaseException as error:
+            if force_cache is not None:
+                force_cache.clear()
             # Fixed-bias propagation historically rolls back ordinary
             # Exceptions, while an asynchronous interrupt may land inside an
             # uncommitted Python/native map. Preserve the last durable prefix

@@ -596,6 +596,9 @@ class RPMDrateBranchError(ValueError):
                        "branch": "beyond_singular_surface", "regular": False}
         super().__init__(f"RPMDrate umbrella left the regular branch: s0-s1={denominator:g}")
 
+    def __reduce__(self):
+        return (type(self), (self.branch["s0"], self.branch["s1"]))
+
 
 def _check_rate_branch(coordinate, s0, s1):
     denominator = s0 - s1
