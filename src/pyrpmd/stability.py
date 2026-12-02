@@ -33,7 +33,7 @@ METHOD_STABILITY = {
     "fes:opes": "beta", "fes:abf": "beta", "fes:eabf": "beta",
     "fes:steered": "beta", "fes:ves": "beta",
     "spectroscopy:pa-cmd": "beta", "spectroscopy:f-cmd": "beta",
-    "spectroscopy:f-qcmd": "research",
+    "spectroscopy:f-qcmd": "research", "spectroscopy:h-cmd": "research",
     "nonadiabatic:rp-iesh": "research",
     "nonadiabatic:rp-mash-ba": "research",
     "nonadiabatic:multistate-mash": "research",

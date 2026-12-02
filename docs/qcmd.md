@@ -1,11 +1,13 @@
-# Molecular quasi-centroids and experimental f-QCMD
+# Molecular quasi-centroids, experimental f-QCMD and partitioned h-CMD
 
-PyRPMD provides an experimental **f-QCMD** production route for nonperiodic,
-fixed-topology, bent triatomic molecules. Its training tools construct
-bead-averaged internal-coordinate distributions, update separable correction
-potentials by iterative Boltzmann inversion (IBI), and save a portable,
-temperature-specific model. The spectroscopy workflow runs classical dynamics
-on the original potential plus that correction with `method = "f-qcmd"` and
+PyRPMD provides experimental **f-QCMD** and partitioned intramolecular **h-CMD**
+production routes for nonperiodic, fixed-topology, bent triatomic molecules.
+Their training tools construct bead-averaged (f-QCMD) or Cartesian-centroid
+(f-CMD partition) internal-coordinate distributions, update separable
+correction potentials by iterative Boltzmann inversion (IBI), and save a
+portable, temperature-specific model. The spectroscopy workflow runs classical
+dynamics on the original potential plus that correction with `method = "f-qcmd"`
+(and `fqcmd_model_file`) or `method = "h-cmd"` (and `hcmd_model_file`), using
 `beads = 1`.
 
 A separate constrained PIMD API samples ring polymers at fixed mean internal
@@ -14,9 +16,8 @@ is not a real-time QCMD trajectory. Existing PA-CMD and quadratic force-matched
 f-CMD retain their behavior and input identities.
 
 This implementation does not establish converged liquid-water IR spectra.
-Real-time adiabatic QCMD and mixed molecular partitions for h-CMD remain outside
-this first implementation. Requests for spectroscopy methods `qcmd` or `h-cmd`
-continue to fail explicitly.
+Real-time adiabatic QCMD remains outside this implementation, and requests for
+spectroscopy method `qcmd` continue to fail explicitly.
 
 ## Method and supported molecular geometry
 
@@ -180,7 +181,6 @@ model = FQCMDModel(
     provenance={
         "training": "unconstrained PIMD followed by separable IBI",
         "pimd_beads": pimd_frames.shape[1],
-        "physical_converged": False,
     },
 )
 
@@ -238,8 +238,7 @@ energy-spline interpolation.
 
 Each update records count hashes, parent-model identity, damping,
 regularization and polynomial degree. Reported marginal errors refer to the
-supplied **pre-update** classical samples. The routine keeps `converged` and
-`physical_converged` false.
+supplied **pre-update** classical samples. The routine keeps `converged` false.
 
 ## Production through the spectroscopy workflow
 
@@ -509,12 +508,45 @@ results or from a QCMD-versus-exact-quantum residual.
 The separable intramolecular correction and effective-property approximation
 remain method limitations after numerical parameters have been converged.
 
+## Partitioned intramolecular h-CMD
+
+PyRPMD also provides an explicitly partitioned intramolecular **h-CMD** route
+(`HCMDModel`, `HCMDPotential`, `hcmd_coordinate_histograms`, `update_hcmd_model`)
+for nonperiodic, fixed-topology, bent triatomic molecules:
+
+- Every molecule must be assigned explicitly to one of two disjoint, nonempty
+  partitions: `{"f-qcmd": [...], "f-cmd": [...]}`. Partitions are never inferred
+  from element symbols, and coordinate groups cannot span both partitions.
+- Molecules in `"f-qcmd"` match bead-averaged internal-coordinate targets;
+  molecules in `"f-cmd"` match Cartesian-centroid internal-coordinate targets
+  under the same separable IBI correction representation (without adding the
+  separate quadratic full-PMF `QuadraticCentroidPotential`).
+- `HCMDPotential` preserves all original physical interactions and adds the
+  combined conservative intramolecular IBI correction once per evaluation.
+- In `[spectroscopy]`, select `method = "h-cmd"` and supply
+  `hcmd_model_file = "hcmd-model.npz"` with `beads = 1`. Complete file SHA256
+  (`hcmd_model_sha256`) and explicit partitions (`hcmd_partitions`) enter the
+  trajectory identity for `pyrpmd validate`, `run`, `resume` and
+  `analyze --recompute`.
+
+A runnable demonstration lives in `examples/spectroscopy/hcmd_water.py`:
+
+```bash
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python \
+  examples/spectroscopy/hcmd_water.py --output runs/hcmd-water
+```
+
+Conditional whole-molecule bootstrap uncertainty summaries for independent
+molecular stretch spectra are provided by
+`examples/spectroscopy/fqcmd_statistics.py`.
+
 ## Further methods and primary references
 
 Original real-time QCMD requires additional adiabatic dynamics and mean-force
-machinery beyond this fixed-window equilibrium sampler. h-CMD requires explicit
-molecular partitions and consistent combinations of f-QCMD and f-CMD reference
-distributions and corrections. Neither method is selected implicitly here.
+machinery beyond this fixed-window equilibrium sampler and remains
+unimplemented (`method = "qcmd"` is rejected). Intermolecular quantum
+corrections and general polyatomic topologies remain outside the current
+intramolecular f-QCMD and h-CMD implementations.
 
 - [Trenins, Willatt and Althorpe, QCMD, JCP 151, 054109 (2019)](https://doi.org/10.1063/1.5100587).
 - [Fletcher et al., f-QCMD, JCP 155, 231101 (2021)](https://doi.org/10.1063/5.0076704).
