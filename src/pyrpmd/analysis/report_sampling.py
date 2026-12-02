@@ -66,12 +66,12 @@ def _read_adaptive_plan(run, path, *, require_frozen=False):
         else:
             raise ValueError("Adaptive plan lacks the checksum required for saved diagnostics")
         # Schema 2 adds a pilot schedule; schema 3 normalizes the MBAR overlap
-        # score. Centers and physical stiffness keep the same units and shape.
-        if data.get("schema_version") not in (1, 2, 3):
+        # score; schema 4 allows per-window stiffness matrices (n_windows, D, D).
+        if data.get("schema_version") not in (1, 2, 3, 4):
             raise ValueError("Unsupported adaptive plan schema version")
-        metric = ("normalized_mbar_cosine" if data["schema_version"] == 3
+        metric = ("normalized_mbar_cosine" if data["schema_version"] >= 3
                   else "mbar_symmetric_transition")
-        if data.get("overlap_metric", None if data["schema_version"] == 3 else metric) != metric:
+        if data.get("overlap_metric", None if data["schema_version"] >= 3 else metric) != metric:
             raise ValueError("Adaptive overlap metric does not match the plan schema")
         if data.get("status") not in ("adapting", "incomplete", "frozen"):
             raise ValueError("Unsupported adaptive plan status")
@@ -95,8 +95,12 @@ def _checkpoint_metadata(run, path, summary, dimension):
         plan = _read_adaptive_plan(run, plan_path, require_frozen=True)
         centers = np.asarray(plan["centers"], dtype=float)
         stiffness = np.asarray(plan["stiffness"], dtype=float)
+        valid_stiffness = (
+            stiffness.shape == (dimension, dimension)
+            or (plan["schema_version"] >= 4 and stiffness.shape == (len(centers), dimension, dimension))
+        )
         if (centers.ndim != 2 or centers.shape[1] != dimension or not len(centers)
-                or stiffness.shape != (dimension, dimension)
+                or not valid_stiffness
                 or not np.isfinite(centers).all() or not np.isfinite(stiffness).all()):
             raise ValueError("Frozen adaptive center/stiffness dimensions are invalid")
         _finding(run, "frozen_umbrella_metadata",
@@ -483,13 +487,15 @@ def _umbrella_streams(run, path, summary, dimension):
                             if len(matches) != 1:
                                 raise ValueError("Saved umbrella checkpoint center is absent or ambiguous in its frozen adaptive plan")
                             stream["window"] = window = int(matches[0])
+                        expected_stiffness = stiffness[window] if stiffness.ndim == 3 else stiffness
                         if (window >= len(centers) or not np.array_equal(saved["center"], centers[window])
-                                or not np.array_equal(saved["stiffness"], stiffness)):
+                                or not np.array_equal(saved["stiffness"], expected_stiffness)):
                             raise ValueError("Saved umbrella checkpoint center/stiffness contradicts its frozen adaptive plan")
             else:
                 legacy_metadata()
                 if centers is not None and window < len(centers):
-                    stream.update(center=centers[window], stiffness=stiffness)
+                    expected_stiffness = stiffness[window] if stiffness.ndim == 3 else stiffness
+                    stream.update(center=centers[window], stiffness=expected_stiffness)
             streams.append(_stream_metadata(stream, dimension))
         _guard(run, checkpoint.name, read)
     unindexed = sorted({stream["window_id"] for stream in streams if stream["window"] is None})
@@ -687,9 +693,9 @@ def _adaptive(run, path, prefix):
     if not plan.exists():
         return
     data = _read_adaptive_plan(run, plan)
-    metric = ("normalized_mbar_cosine" if data["schema_version"] == 3
+    metric = ("normalized_mbar_cosine" if data["schema_version"] >= 3
               else "mbar_symmetric_transition")
-    metric_label = ("Normalized MBAR cosine overlap" if data["schema_version"] == 3
+    metric_label = ("Normalized MBAR cosine overlap" if data["schema_version"] >= 3
                     else "Legacy symmetric MBAR transition overlap")
     rounds = data.get("rounds", [])
     if not isinstance(rounds, list) or any(not isinstance(row, dict) for row in rounds):

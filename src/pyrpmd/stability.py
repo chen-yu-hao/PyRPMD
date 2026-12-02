@@ -46,6 +46,7 @@ METHOD_STABILITY = {
     "path_integral:fermionic": "research",
     "feature:shared_walkers": "beta", "feature:nonadiabatic_scattering": "research",
     "feature:subspace_correction": "research", "feature:state_selected_scattering": "beta",
+    "feature:auto_rate": "beta",
 }
 
 
@@ -82,6 +83,11 @@ def classify_stability(config):
         keys.append("feature:nonadiabatic_scattering")
     if task == "drpmd" and config.get("initial_ensemble"):
         keys.append("feature:state_selected_scattering")
+    auto_rate = config.get("rate", {}).get("auto")
+    if task == "rate" and (
+        auto_rate is True or (isinstance(auto_rate, dict) and auto_rate.get("enabled", True))
+    ):
+        keys.append("feature:auto_rate")
     for key in keys:
         level = METHOD_STABILITY.get(key)
         if level is not None:

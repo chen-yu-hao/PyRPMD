@@ -180,6 +180,70 @@ class CheckpointProgress:
                     method = "external"
             if method == "external":
                 pass
+            elif task == "rate" and (self.directory / "auto-rate" / "state.json").is_file():
+                auto_state = None
+                try:
+                    auto_state = _json(self.directory / "auto-rate" / "state.json")
+                except (OSError, ValueError) as error:
+                    self.warnings.append(f"Cannot read auto-rate state: {error}")
+                if isinstance(auto_state, dict):
+                    gen = int(auto_state.get("generation", 0))
+                    rnd = int(auto_state.get("round", 0))
+                    sampling_dir = self.directory / "umbrella"
+                    candidate = auto_state.get("sampling_directory")
+                    if isinstance(candidate, str) and candidate:
+                        resolved_dir = (
+                            Path(candidate).resolve()
+                            if Path(candidate).is_absolute()
+                            else (self.directory / candidate).resolve()
+                        )
+                        root_resolved = self.directory.resolve()
+                        if (resolved_dir == root_resolved or root_resolved in resolved_dir.parents) and resolved_dir.is_dir():
+                            sampling_dir = resolved_dir
+                        elif (self.directory / Path(candidate).name).is_dir():
+                            sampling_dir = self.directory / Path(candidate).name
+                    plan_path = sampling_dir / "adaptive-plan.json"
+                    plan_data = None
+                    if plan_path.is_file():
+                        try:
+                            plan_data = _json(plan_path)
+                        except (OSError, ValueError):
+                            plan_data = None
+                    plan_status = plan_data.get("status") if isinstance(plan_data, dict) else None
+                    if plan_status == "adapting":
+                        aus_round = int(plan_data.get("next_round", 0))
+                        pilot_steps = self._sum(
+                            f"adaptation/round_{aus_round:03d}/checkpoints/window_*.npz",
+                            directory=sampling_dir,
+                        )
+                        add(f"auto pmf gen {gen} (aus pilot round {aus_round})", pilot_steps, None)
+                    elif plan_status == "incomplete":
+                        aus_rounds = plan_data.get("rounds") or []
+                        last_round = (
+                            int(aus_rounds[-1].get("round", max(0, int(plan_data.get("next_round", 1)) - 1)))
+                            if aus_rounds else max(0, int(plan_data.get("next_round", 0)) - 1)
+                        )
+                        pilot_steps = self._sum(
+                            f"adaptation/round_{last_round:03d}/checkpoints/window_*.npz",
+                            directory=sampling_dir,
+                        )
+                        add(f"auto pmf gen {gen} (aus incomplete after round {last_round})", pilot_steps, None)
+                    else:
+                        prod_steps = self._sum("checkpoints/window_*.npz", directory=sampling_dir)
+                        add(f"auto pmf gen {gen} round {rnd} (umbrella)", prod_steps, None)
+                    recross_root = self.directory / "auto-rate" / "recrossing"
+                    recross_rounds = sorted(p for p in recross_root.glob("round-*") if p.is_dir()) if recross_root.is_dir() else []
+                    if recross_rounds:
+                        latest = recross_rounds[-1]
+                        add(f"auto recrossing {latest.name} parent",
+                            self._sum("checkpoints/parent_*.npz", directory=latest), None)
+                        add(f"auto recrossing {latest.name} child",
+                            self._sum("checkpoints/child_*.npz", paired=True, directory=latest), None)
+                    elif auto_state.get("phase") == "recrossing":
+                        add("auto recrossing parent", None, None)
+                        add("auto recrossing child", None, None)
+                else:
+                    add("adaptive umbrella", None, None)
             elif dynamic:
                 add("adaptive umbrella", None, None)
             elif self.config.get("replica_exchange", {}).get("enabled"):
@@ -199,7 +263,7 @@ class CheckpointProgress:
                     add(method, self._sum(prefix + f"checkpoints/{method}_[0-9]*.npz"), budget or None)
             else:
                 add(method, None, None)
-            if task == "rate":
+            if task == "rate" and not (self.directory / "auto-rate" / "state.json").is_file():
                 add("recrossing parent", self._sum("checkpoints/parent_*.npz", directory=self.checkpoint_directory), self._budget("recrossing parent"))
                 add("recrossing child", self._sum("checkpoints/child_*.npz", paired=True, directory=self.checkpoint_directory), self._budget("recrossing child"))
         elif task == "drpmd":

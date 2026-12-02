@@ -69,10 +69,10 @@ def test_public_independent_pmf_stage_preserves_unfinished_window_tuning_on_resu
                 "dynamics": {"timestep": .003},
                 "sampling": {"equilibration_steps": 50, "production_steps": 200,
                              "sample_interval": 2, "andersen_interval": 20},
-                "umbrella": {"centers": np.linspace(0, 1, 11).tolist(), "kappa": 10.},
+                "umbrella": {"centers": np.linspace(0, 1, 11).tolist(), "kappa": 200.},
                 "adaptive_umbrella": {
                     "pilot_steps": 100, "pilot_equilibration_steps": 20,
-                    "target_overlap": .0001, "min_effective_samples": 1., "max_rounds": 2,
+                    "target_overlap": .05, "min_effective_samples": 1., "max_rounds": 2,
                     "coverage_bins": [1], "coverage_ranges": [[0., 1.]],
                     "min_bin_effective_samples": .1,
                 },

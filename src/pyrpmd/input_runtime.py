@@ -287,11 +287,21 @@ def resolve_sampling(d, runtime, *, selected, materials, native_pimd):
             interval, "sampling.interval_steps"
         )
         if method != "steered":
+            raw_andersen = sampling.get(
+                "andersen_interval",
+                sampling.get("thermostat_params", {}).get("interval_steps", 10),
+            )
+            if isinstance(raw_andersen, str):
+                raw_andersen = _steps(
+                    {"andersen_interval_duration": raw_andersen},
+                    "andersen_interval_steps",
+                    "andersen_interval_duration",
+                    "20 fs",
+                    dt,
+                    timestep=_timestep_source(d),
+                )
             sampling["andersen_interval"] = _integer(
-                sampling.get(
-                    "andersen_interval",
-                    sampling.get("thermostat_params", {}).get("interval_steps", 10),
-                ),
+                raw_andersen,
                 "sampling.andersen_interval",
             )
         sampling["replicas"] = _integer(

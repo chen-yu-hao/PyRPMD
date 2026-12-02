@@ -65,6 +65,7 @@ def propagation_backend_plan(config, system, *, potential=None):
 
     from .propagation import native_support_reason
 
+    inferred_rate_cv = False
     if config.get("task") == "rate":
         from .workflows.prepare import prepare_rate
         from .workflows.rate_pmf import configure_rate_umbrella
@@ -73,8 +74,8 @@ def propagation_backend_plan(config, system, *, potential=None):
             config = configure_rate_umbrella(config, system, preparation["reaction"])
         except (KeyError, ValueError):
             # Inferred reactions need numerical preparation before their CVs
-            # exist; the stage below reports that unavailable plan explicitly.
-            pass
+            # exist; the stage below reports that deferred plan explicitly.
+            inferred_rate_cv = not config.get("cvs")
 
     options = config.get("dynamics", {})
     if not isinstance(options, Mapping):
@@ -137,7 +138,13 @@ def propagation_backend_plan(config, system, *, potential=None):
             from .bias import UmbrellaBias
             stage_config = (rate_pmf_stage(config, system) if task == "rate" else None) or config
             external = task == "rate" and rate_pmf_options(config)["source"] is not None
-            if stage_config is not config:
+            if inferred_rate_cv and not external:
+                add(
+                    "umbrella",
+                    "umbrella plan unavailable until numerical TS preparation infers reaction coordinate xi",
+                    backend="unknown",
+                )
+            elif stage_config is not config:
                 # Independent PMF stages own their integrator, clock, native
                 # switch and thermostat; use the same resolved stage as run_rate.
                 stages.extend(propagation_backend_plan(stage_config, system, potential=provider))
@@ -219,28 +226,34 @@ def propagation_backend_plan(config, system, *, potential=None):
             parent_reason = child_reason = None
             parent_backend = child_backend = base_backend
             if dynamics is not None:
-                try:
-                    from .block_propagation import _native_plan, NotNative
-                    from .propagation import NativeUnavailableError
-                    from .workflows.rate_constraints import rate_coordinate
-                    dividing_surface = 1.0
-                    if task == "surface_rate":
-                        from .workflows.surface import surface_definition
-                        dividing_surface = surface_definition(config, system)["dividing_surface_bohr"]
-                    surface = rate_coordinate(config, system).dividing_surface(dividing_surface)
-                    child_reason = native_support_reason(dynamics, observe=surface)
-                    child_backend = "python" if child_reason else "native"
-                    if dynamics.loop_backend == "python":
-                        parent_reason = "explicit Python loop backend"
-                    else:
-                        try:
-                            _native_plan(dynamics, None, None, surface, (), 1e-10, False, 0.0)
-                        except (NotNative, NativeUnavailableError) as exc:
-                            parent_reason = str(exc)
-                    parent_backend = "python" if parent_reason else "native"
-                except Exception as exc:
-                    parent_reason = child_reason = f"rate surface plan unavailable: {exc}"
+                if inferred_rate_cv:
+                    parent_reason = child_reason = (
+                        "rate surface plan unavailable until numerical TS preparation infers reaction coordinate xi"
+                    )
                     parent_backend = child_backend = "unknown"
+                else:
+                    try:
+                        from .block_propagation import _native_plan, NotNative
+                        from .propagation import NativeUnavailableError
+                        from .workflows.rate_constraints import rate_coordinate
+                        dividing_surface = 1.0
+                        if task == "surface_rate":
+                            from .workflows.surface import surface_definition
+                            dividing_surface = surface_definition(config, system)["dividing_surface_bohr"]
+                        surface = rate_coordinate(config, system).dividing_surface(dividing_surface)
+                        child_reason = native_support_reason(dynamics, observe=surface)
+                        child_backend = "python" if child_reason else "native"
+                        if dynamics.loop_backend == "python":
+                            parent_reason = "explicit Python loop backend"
+                        else:
+                            try:
+                                _native_plan(dynamics, None, None, surface, (), 1e-10, False, 0.0)
+                            except (NotNative, NativeUnavailableError) as exc:
+                                parent_reason = str(exc)
+                        parent_backend = "python" if parent_reason else "native"
+                    except Exception as exc:
+                        parent_reason = child_reason = f"rate surface plan unavailable: {exc}"
+                        parent_backend = child_backend = "unknown"
             raw = _recrossing_spec(config)
             if raw.get("dynamics", "rpmd") == "trpmd" or raw.get("child_batch_pairs", 1) > 1:
                 child_reason = "TRPMD or batched child propagation uses Python scheduling"
@@ -741,7 +754,8 @@ def _resume_parallel(current, overrides):
     return merged
 
 
-def resume_run(directory, *, parallel=None, execution=None, adaptive_budget=None):
+def resume_run(directory, *, parallel=None, execution=None, adaptive_budget=None,
+               auto_max_rounds=None):
     path = Path(directory).resolve()
     if path.name == "checkpoints":
         path = path.parent
@@ -764,7 +778,7 @@ def resume_run(directory, *, parallel=None, execution=None, adaptive_budget=None
         ledger = json.loads(extension_path.read_text())
         if not isinstance(ledger, dict) or ledger.get("format") != "PyRPMD.rate.extensions.v1":
             raise InputError("Unknown rate production extension ledger")
-        if parallel is not None or execution is not None or adaptive_budget is not None:
+        if parallel is not None or execution is not None or adaptive_budget is not None or auto_max_rounds is not None:
             raise InputError("Resume the rate extension without execution or adaptive-budget overrides")
         requests = ledger.get("requests")
         if not isinstance(requests, list) or not requests or not isinstance(requests[-1], dict):
@@ -778,7 +792,7 @@ def resume_run(directory, *, parallel=None, execution=None, adaptive_budget=None
             raise InputError("Unknown unresolved-trajectory extension ledger")
         requests = ledger.get("requests", [])
         if requests and requests[-1].get("status") == "running":
-            if parallel is not None or execution is not None or adaptive_budget is not None:
+            if parallel is not None or execution is not None or adaptive_budget is not None or auto_max_rounds is not None:
                 raise InputError("Resume the pending extension without execution or adaptive-budget overrides")
             target = requests[-1].get("max_steps")
             if type(target) is not int or target <= config["collision"]["max_steps"]:
@@ -827,7 +841,45 @@ def resume_run(directory, *, parallel=None, execution=None, adaptive_budget=None
         # Authenticate saved inputs/model files before modifying the plan.
         root_call(_initialize_output, config, system, path, True)
         pilot_output = path / "umbrella" if config["task"] == "rate" else path
+        if config["task"] == "rate":
+            state_path = path / "auto-rate" / "state.json"
+            if state_path.is_file():
+                try:
+                    saved_state = json.loads(state_path.read_text())
+                    candidate = saved_state.get("sampling_directory")
+                    if isinstance(candidate, str) and candidate:
+                        resolved_dir = (
+                            Path(candidate).resolve()
+                            if Path(candidate).is_absolute()
+                            else (path / candidate).resolve()
+                        )
+                        if (resolved_dir == path or path in resolved_dir.parents) and resolved_dir.is_dir():
+                            pilot_output = resolved_dir
+                        elif (path / Path(candidate).name).is_dir():
+                            pilot_output = path / Path(candidate).name
+                except (OSError, ValueError):
+                    pass
         root_call(extend_adaptive_budget, pilot_output, adaptive_budget)
+    if auto_max_rounds is not None:
+        from .parallel import root_call
+        from .workflows.auto_rate import extend_auto_rate_budget
+
+        auto_cfg = config.get("rate", {}).get("auto")
+        if config["task"] != "rate" or not auto_cfg:
+            raise InputError("auto_max_rounds requires an automatic rate run")
+        if isinstance(auto_max_rounds, bool) or not isinstance(auto_max_rounds, int) or auto_max_rounds < 1:
+            raise InputError("auto_max_rounds must be a positive integer")
+        root_call(_initialize_output, config, system, path, True)
+        try:
+            root_call(extend_auto_rate_budget, path, auto_max_rounds)
+        except ValueError as error:
+            raise InputError(str(error)) from error
+        except RuntimeError as error:
+            prefix = "Root stage failed: ValueError: "
+            message = str(error)
+            if message.startswith(prefix):
+                raise InputError(message[len(prefix):]) from error
+            raise
     return run_resolved(config, system, output=path, resume=True)
 
 

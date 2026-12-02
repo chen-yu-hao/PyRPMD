@@ -124,6 +124,8 @@ def parser():
     c.add_argument("--adaptive-max-rounds", type=int, help="Extend an exhausted adaptive pilot budget")
     c.add_argument("--adaptive-max-windows", type=int)
     c.add_argument("--adaptive-max-pilot-steps", type=int)
+    c.add_argument("--auto-max-rounds", type=int,
+                   help="Extend an exhausted automatic rate PMF/recrossing round budget")
     extend = commands.add_parser(
         "extend", help="Raise a saved dRPMD time or fixed-window rate production budget"
     )
@@ -567,7 +569,8 @@ def main(argv=None):
                 }.items() if value is not None
             }
             result = resume_run(args.directory, parallel=override, execution=execution or None,
-                                adaptive_budget=adaptive_budget or None)
+                                adaptive_budget=adaptive_budget or None,
+                                auto_max_rounds=args.auto_max_rounds)
             if result is not None:
                 _print(result)
         elif args.command == "extend":

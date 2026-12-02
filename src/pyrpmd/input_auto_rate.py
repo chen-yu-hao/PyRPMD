@@ -40,9 +40,9 @@ def _default_steps(duration, dt):
 
 def _sampling_defaults(sampling, inherited, dt):
     for aliases, key, value in (
-        (("equilibration", "equilibration_steps"), "equilibration_steps", _default_steps("100 fs", dt)),
+        (("equilibration", "equilibration_steps"), "equilibration_steps", _default_steps("500 fs", dt)),
         (("production", "production_steps"), "production_steps", _default_steps("1000 fs", dt)),
-        (("interval", "save_interval", "interval_steps", "sample_interval"), "interval_steps", _default_steps("1 fs", dt)),
+        (("interval", "save_interval", "interval_steps", "sample_interval"), "interval_steps", _default_steps("5 fs", dt)),
         (("replicas",), "replicas", 2),
     ):
         if not any(name in sampling or name in inherited for name in aliases):
@@ -143,7 +143,7 @@ def normalize_auto_rate_input(config, *, original=None):
     if not isinstance(output, Mapping):
         raise InputError("output must be a table")
     if "checkpoint_steps" not in output and "checkpoint_interval" not in output:
-        output["checkpoint_steps"] = _default_steps("10 fs", parent_dt)
+        output["checkpoint_steps"] = _default_steps("500 fs", parent_dt)
     shared_sampling = config.setdefault("sampling", {})
     sampling = stage.setdefault("sampling", {})
     if not isinstance(shared_sampling, Mapping) or not isinstance(sampling, Mapping):
@@ -184,7 +184,9 @@ def normalize_auto_rate_input(config, *, original=None):
             raise InputError(f"rate.auto requires adaptive_umbrella.{key}=true")
         adaptive[key] = True
     adaptive.setdefault("pilot_steps", _default_steps("200 fs", dt))
-    adaptive.setdefault("pilot_equilibration_steps", _default_steps("100 fs", dt))
+    adaptive.setdefault("pilot_equilibration_steps", _default_steps("200 fs", dt))
+    adaptive.setdefault("max_pilot_steps", _default_steps("10000 fs", dt))
+    adaptive.setdefault("max_rounds", 12)
     adaptive.setdefault("target_overlap", _PRECISION[precision]["target_overlap"])
     adaptive.setdefault("min_effective_samples", _PRECISION[precision]["min_effective_samples"])
     adaptive.setdefault("min_bin_effective_samples", 5.0)
@@ -200,23 +202,44 @@ def normalize_auto_rate_input(config, *, original=None):
         raise InputError("recrossing must be a table")
     if recrossing.get("dynamics", "rpmd") != "rpmd":
         raise InputError("rate.auto requires recrossing.dynamics='rpmd'")
-    # Stage normalization supplies four configurations by default; distinguish
-    # that default from an explicit count before installing the auto start.
+    # Stage normalization supplies four configurations and a ten-step parent
+    # Andersen clock by default; distinguish those defaults from explicit user
+    # settings before installing the automatic physical-time starts.
     source = config if original is None else original
-    source_rate = source.get("rate", {})
-    source_recrossing = source.get("recrossing", source_rate.get("recrossing", {}))
-    parent = source_recrossing.get("parent", {})
+    source_rate = source.get("rate", {}) if isinstance(source.get("rate"), Mapping) else {}
+    raw_source_recrossing = source.get("recrossing", source_rate.get("recrossing", {}))
+    source_recrossing = raw_source_recrossing if isinstance(raw_source_recrossing, Mapping) else {}
+    parent = source_recrossing.get("parent", {}) if isinstance(source_recrossing.get("parent"), Mapping) else {}
     if "parent_samples" not in source_recrossing and "configurations_per_chain" not in parent:
         legacy_parent_count = (source.get("sampling", {}).get("parents")
                                if source.get("schema_version", 1) == 1 else None)
         recrossing["parent_samples"] = 16 if legacy_parent_count is None else legacy_parent_count
+    parent_thermo_src = (
+        parent.get("thermostat", {})
+        if isinstance(parent.get("thermostat"), Mapping)
+        else {}
+    )
+    direct_thermo_src = (
+        source_recrossing.get("parent_thermostat", {})
+        if isinstance(source_recrossing.get("parent_thermostat"), Mapping)
+        else {}
+    )
+    explicit_parent_interval = (
+        any(key in parent_thermo_src for key in ("refresh_every", "mean_refresh_interval"))
+        or "andersen_interval" in direct_thermo_src
+    )
+    if (not explicit_parent_interval
+            and isinstance(recrossing.get("parent_thermostat"), Mapping)
+            and recrossing["parent_thermostat"].get("thermostat", "andersen") == "andersen"):
+        recrossing["parent_thermostat"] = dict(recrossing["parent_thermostat"])
+        recrossing["parent_thermostat"]["andersen_interval"] = _default_steps("20 fs", parent_dt)
     recrossing.setdefault("parent_replicas", 4)
     _integer(recrossing["parent_replicas"], "automatic recrossing.parent_replicas", 2)
     if not any(key in recrossing for key in ("child_pairs", "child_pairs_per_parent")):
         recrossing["child_pairs"] = 2
     for key, duration, default in (
         ("child_steps", "child_time", "50 fs"),
-        ("equilibration_steps", "equilibration", "20 fs"),
+        ("equilibration_steps", "equilibration", "100 fs"),
         ("parent_interval_steps", "parent_interval", "5 fs"),
     ):
         if key not in recrossing and duration not in recrossing:
