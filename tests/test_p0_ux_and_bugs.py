@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import pickle
+import subprocess
 import sys
 import threading
 import types
@@ -496,8 +498,22 @@ def test_p0_unified_lazy_exports_without_importing_optional_deps():
         assert name in potentials_mod.__all__
         assert getattr(potentials_mod, name) is not None
 
-    for opt_dep in ("torch", "ase", "deepmd", "tblite", "pyscf", "openmm", "lammps"):
-        assert opt_dep not in sys.modules
+    # Verify optional-dependency isolation in a fresh interpreter so earlier
+    # tests in the same pytest process (e.g. ASE/Torch suites) cannot pollute sys.modules.
+    probe = "\n".join([
+        "import sys",
+        "import pyrpmd",
+        "import pyrpmd.potentials as potentials_mod",
+        f"for name in {top_level_expected!r}: getattr(pyrpmd, name)",
+        f"for name in {potentials_lazy!r}: getattr(potentials_mod, name)",
+        "leaked = [m for m in ('torch', 'ase', 'deepmd', 'tblite', 'pyscf', 'openmm', 'lammps') if m in sys.modules]",
+        "assert not leaked, f'optional deps leaked: {leaked}'",
+    ])
+    env = dict(os.environ)
+    src_path = str(ROOT / "src")
+    env["PYTHONPATH"] = src_path + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    proc = subprocess.run([sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr + proc.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -521,6 +537,10 @@ def test_p0_as_potential_and_callable_support_in_dynamics_instanton_vtst():
         as_potential(HarmonicPotential)
     with pytest.raises(TypeError):
         as_potential(42)
+
+    # Dynamics(None, ...) remains supported for checkpoint/operator inspection (ABF/VES)
+    dyn_none = Dynamics(None, [1836.0], beta=1000.0, nbeads=1, dt=1.0, seed=0, loop_backend="python")
+    assert dyn_none.potential is None
 
     q0 = np.array([[[0.2, -0.1, 0.3], [-0.2, 0.4, 0.1]]] * 4)
     p0 = np.zeros_like(q0)

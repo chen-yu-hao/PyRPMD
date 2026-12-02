@@ -287,7 +287,7 @@ class Dynamics:
                 raise TypeError("force splitting requires an explicit SplitPotential")
             if potential.nbeads != nbeads:
                 raise ValueError("Dynamics and SplitPotential bead counts must agree")
-        else:
+        elif potential is not None:
             from .potentials import _LivePotentialSpec, as_potential
             if isinstance(potential, _LivePotentialSpec):
                 potential = potential.potential
@@ -363,7 +363,11 @@ class Dynamics:
         self.cell = None if cell is None else np.array(cell, dtype=float, copy=True)
         self._initial_cell = None if self.cell is None else self.cell.copy()
         self.pbc = None if pbc is None else tuple(pbc)
-        if force_splitting is None and not callable(getattr(potential, "evaluate", None)):
+        if (
+            force_splitting is None
+            and potential is not None
+            and not callable(getattr(potential, "evaluate", None))
+        ):
             from .potentials import as_potential
             potential = as_potential(potential, cell=self.cell, pbc=self.pbc)
             self.potential = potential
