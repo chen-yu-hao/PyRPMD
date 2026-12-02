@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import argparse
+from collections.abc import Mapping
 import json
 from pathlib import Path
 import sys
@@ -320,7 +321,7 @@ def _report_after_result(args, result, directory):
     if not args.report and (args.report_output or args.report_overwrite or args.report_style):
         raise InputError("--report-output, --report-overwrite and --report-style require --report")
     from .parallel import is_root
-    if args.report and is_root() and result is not None:
+    if args.report and is_root() and result is not None and directory is not None:
         try:
             from .analysis.reporting import generate_report
             report = generate_report(directory, output=args.report_output, overwrite=args.report_overwrite,
@@ -437,7 +438,7 @@ def main(argv=None):
 
             result = run(_job(args), resume=args.resume, init_from=args.init_from,
                          init_index=args.init_index, init_bias=args.init_bias, stage=args.stage)
-            if result is not None:
+            if isinstance(result, Mapping) and "output" in result:
                 result = _report_after_result(args, result, result["output"])
             if result is not None:
                 _print(result)

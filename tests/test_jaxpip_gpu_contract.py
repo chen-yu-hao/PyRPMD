@@ -48,6 +48,9 @@ def test_jaxpip_gpu_rate_contract_is_accepted_without_importing_accelerator():
         ("harmonic", {"params": {"k": 0.5}}),
         ("periodic_cosine", {}),
         ("builtin", {"name": "harmonic"}),
+        ("cabi", {"library": "libpes.so", "params": {"device": "cuda:0"}}),
+        ("native", {"library": "libpes.so", "params": {"device": "cuda:0"}}),
+        ("cabi", {"library": "libpes.so"}),
     ],
 )
 def test_torch_rate_widened_provider_validation_accepts_tensor_workflow_providers(
@@ -59,7 +62,8 @@ def test_torch_rate_widened_provider_validation_accepts_tensor_workflow_provider
 @pytest.mark.parametrize(
     "provider,extra",
     [
-        ("cabi", {"library": "libpes.so"}),
+        ("cabi", {"library": "libpes.so", "params": {"device": "cpu"}}),
+        ("native", {"library": "libpes.so", "device": "cpu"}),
         ("python", {"function": "mod:pes"}),
         ("ase", {"factory": "mod:calc"}),
         ("lammps", {"model": "in.lammps"}),
@@ -73,7 +77,7 @@ def test_torch_rate_widened_provider_validation_accepts_tensor_workflow_provider
 def test_torch_rate_rejects_host_only_and_unsupported_providers_at_preflight(
     provider, extra
 ):
-    with pytest.raises(InputError, match="tensor workflow|builtin potential"):
+    with pytest.raises(InputError, match="tensor workflow|builtin potential|CUDA device"):
         validate_task_sections(_rate(provider, **extra))
 
 

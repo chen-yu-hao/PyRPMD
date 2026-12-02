@@ -1,5 +1,6 @@
 """Importable Python and RPMDrate/f2py potential adapters."""
 
+from collections.abc import Mapping
 import importlib
 import importlib.util
 import hashlib
@@ -8,7 +9,7 @@ import sys
 import numpy as np
 from .base import Potential, PESResult, PotentialError, coordinates, validate_result
 from ..geometry import validate_cell_pbc
-from ..constants import BOHR_ANGSTROM, EV_TO_AU as EV_HARTREE
+from ..constants import BOHR_ANGSTROM, EV_TO_AU as EV_HARTREE, KB_AU
 
 
 def import_object(name):
@@ -48,35 +49,138 @@ def import_object(name):
     return value
 
 
+def _resolve_length_unit(unit):
+    if not isinstance(unit, str) or not unit.strip():
+        raise ValueError(
+            f"unsupported provider units (length={unit!r}); "
+            "use bohr, angstrom, nm, pm, or another pyrpmd.units length unit"
+        )
+    token = unit.strip().lower()
+    if token in ("pm", "picometer", "picometre"):
+        return 0.01 / BOHR_ANGSTROM
+    from ..units import unit_factor
+
+    try:
+        return unit_factor(unit, "length")
+    except ValueError as error:
+        raise ValueError(
+            f"unsupported provider units (length={unit!r}); "
+            "use bohr, angstrom, nm, pm, or another pyrpmd.units length unit"
+        ) from error
+
+
+def _resolve_energy_unit(unit):
+    if not isinstance(unit, str) or not unit.strip():
+        raise ValueError(
+            f"unsupported provider units (energy={unit!r}); "
+            "use hartree, eV, kcal/mol, kJ/mol, cm^-1, K, or another pyrpmd.units energy unit"
+        )
+    token = unit.strip().lower()
+    if token in ("k", "kelvin"):
+        return KB_AU
+    from ..units import unit_factor
+
+    try:
+        return unit_factor(unit, "energy")
+    except ValueError as error:
+        raise ValueError(
+            f"unsupported provider units (energy={unit!r}); "
+            "use hartree, eV, kcal/mol, kJ/mol, cm^-1, K, or another pyrpmd.units energy unit"
+        ) from error
+
+
 def unit_factors(units):
     units = units or {}
+    if not isinstance(units, Mapping):
+        raise ValueError("unsupported provider units; expected a mapping")
     length = units.get("positions", units.get("length", "bohr"))
     energy = units.get("energy", "hartree")
-    lf = {"bohr": 1.0, "angstrom": 1 / BOHR_ANGSTROM}.get(length)
-    ef = {
-        "hartree": 1.0,
-        "eV": EV_HARTREE,
-        "ev": EV_HARTREE,
-        "kcal/mol": 1 / 627.5094740631,
-        "kJ/mol": 1 / 2625.4996394799,
-    }.get(energy)
-    if lf is None or ef is None:
-        raise ValueError(
-            "unsupported provider units; use bohr/angstrom and hartree/eV/kcal/mol/kJ/mol"
+    return _resolve_length_unit(length), _resolve_energy_unit(energy)
+
+
+def _normalize_single_frame_result(result, atom_shape):
+    """Validate and unpack one single-frame [N,3] callback result."""
+    if isinstance(result, (tuple, list)):
+        if len(result) not in (2, 3, 4, 5):
+            raise PotentialError(
+                "single-frame PES must return (energy, forces[, status[, message[, virial]]])"
+            )
+        energy = result[0]
+        forces = result[1]
+        status = result[2] if len(result) >= 3 else None
+        message = result[3] if len(result) >= 4 else None
+        virial = result[4] if len(result) >= 5 else None
+    elif isinstance(result, PESResult) or all(hasattr(result, k) for k in ("energy", "forces")):
+        energy = result.energy
+        forces = result.forces
+        status = getattr(result, "status", None)
+        message = getattr(result, "messages", getattr(result, "message", None))
+        virial = getattr(result, "virial", None)
+    else:
+        raise PotentialError("PES result does not implement the energy/forces contract")
+
+    e_arr = np.asarray(energy)
+    f_arr = np.asarray(forces)
+    if e_arr.dtype.kind not in "fiu" or f_arr.dtype.kind not in "fiu":
+        raise PotentialError("PES energy/forces must be real numerical arrays")
+    if e_arr.shape not in ((), (1,)):
+        raise PotentialError(
+            f"single-frame PES energy must be a scalar or shape (1,), got {e_arr.shape}"
         )
-    return lf, ef
+    if f_arr.shape != tuple(atom_shape):
+        raise PotentialError(
+            f"single-frame PES forces shape mismatch: expected {tuple(atom_shape)}, got {f_arr.shape}"
+        )
+    e_val = float(e_arr.reshape(()))
+    f_val = np.array(f_arr, dtype=np.float64, copy=True)
+
+    if status is None:
+        st_val = 0
+    else:
+        st_arr = np.asarray(status)
+        if (
+            st_arr.dtype.kind not in "iu"
+            or st_arr.shape not in ((), (1,))
+            or int(st_arr.reshape(())) < 0
+            or int(st_arr.reshape(())) > np.iinfo(np.int32).max
+        ):
+            raise PotentialError("PES status must be a nonnegative int32 scalar")
+        st_val = int(st_arr.reshape(()))
+
+    if message is None:
+        msg_val = ""
+    elif isinstance(message, (tuple, list)):
+        if len(message) != 1:
+            raise PotentialError("single-frame PES messages must have length 1")
+        msg_val = str(message[0])
+    else:
+        msg_val = str(message)
+
+    if virial is None:
+        v_val = None
+    else:
+        v_arr = np.asarray(virial)
+        if v_arr.dtype.kind not in "fiu" or v_arr.shape != (3, 3):
+            raise PotentialError("single-frame PES virial must be a real [3,3] array")
+        v_val = np.array(v_arr, dtype=np.float64, copy=True)
+
+    return e_val, f_val, st_val, msg_val, v_val
 
 
 class PythonPotential(Potential):
-    def __init__(self, obj, *, units=None, derivative="force", cell=None, pbc=None):
+    def __init__(self, obj, *, units=None, derivative="force", cell=None, pbc=None, batched=True):
         if not (callable(obj) or callable(getattr(obj, "evaluate", None))):
             raise TypeError("Python factory must return callable or PES provider")
         if derivative not in ("force", "gradient"):
             raise ValueError("derivative must be force or gradient")
+        if not (isinstance(batched, (bool, np.bool_)) or batched == "auto"):
+            raise ValueError("batched must be True, False, or 'auto'")
         self.obj = obj
         self.fn = obj.evaluate if hasattr(obj, "evaluate") else obj
         self.length_factor, self.energy_factor = unit_factors(units)
         self.sign = -1 if derivative == "gradient" else 1
+        self.batched = "auto" if batched == "auto" else bool(batched)
+        self._resolved_batched = None if self.batched == "auto" else self.batched
         self.metadata = dict(getattr(obj, "metadata", {}) or {})
         if self.metadata.get("requires_atomic_units") is True and (
             self.length_factor != 1 or self.energy_factor != 1 or self.sign != 1
@@ -139,7 +243,9 @@ class PythonPotential(Potential):
         from ..propagation import NativeUnavailableError
         if self.pbc.any():
             raise NativeUnavailableError("periodic Python PES requires the cell-aware Python route")
-        if type(self) is not PythonPotential or self.sign != 1 or self.length_factor != 1 or self.energy_factor != 1:
+        if (type(self) is not PythonPotential or self.sign != 1
+                or self.length_factor != 1 or self.energy_factor != 1
+                or self.batched is not True):
             raise NativeUnavailableError("custom or unit-converting Python PES requires Python")
         if ("evaluate" in self.__dict__ or PythonPotential.evaluate is not _PYTHON_EVALUATE
                 or self.fn != (self.obj.evaluate if hasattr(self.obj, "evaluate") else self.obj)):
@@ -149,17 +255,16 @@ class PythonPotential(Potential):
             raise NativeUnavailableError("Python PES has no explicit native binding")
         return factory()
 
-    def evaluate(self, x):
-        x = coordinates(x)
+    def _call_fn(self, q):
         if self.pbc.any() and self._periodic_kwargs:
-            result = self.fn(
-                x / self.length_factor,
+            return self.fn(
+                q,
                 cell=self.cell.copy() / self.length_factor,
                 pbc=self.pbc.copy(),
             )
-        else:
-            result = self.fn(x / self.length_factor)
-        result = validate_result(result, x.shape, require_success=False)
+        return self.fn(q)
+
+    def _scale_result(self, result, shape):
         result = PESResult(
             result.energy * self.energy_factor,
             result.forces * (self.sign * self.energy_factor / self.length_factor),
@@ -171,7 +276,86 @@ class PythonPotential(Potential):
             # Multiplication only copied the validated arrays. Keep those
             # independent output buffers without scanning their values again.
             return result
-        return validate_result(result, x.shape, require_success=False)
+        return validate_result(result, shape, require_success=False)
+
+    def _evaluate_single_frames(self, x_units, shape, *, first_frame=None):
+        energies, forces, statuses, messages, virials = [], [], [], [], []
+        start = 0
+        if first_frame is not None:
+            e0, f0, s0, m0, v0 = first_frame
+            energies.append(e0)
+            forces.append(f0)
+            statuses.append(s0)
+            messages.append(m0)
+            virials.append(v0)
+            start = 1
+        for frame in x_units[start:]:
+            e_i, f_i, s_i, m_i, v_i = _normalize_single_frame_result(
+                self._call_fn(frame), shape[1:]
+            )
+            energies.append(e_i)
+            forces.append(f_i)
+            statuses.append(s_i)
+            messages.append(m_i)
+            virials.append(v_i)
+        if all(v is None for v in virials):
+            virial_arr = None
+        elif any(v is None for v in virials):
+            raise PotentialError("single-frame PES must return virial consistently across frames")
+        else:
+            virial_arr = np.stack(virials, axis=0)
+        stacked = PESResult(
+            np.asarray(energies, dtype=np.float64),
+            np.stack(forces, axis=0),
+            np.asarray(statuses, dtype=np.int32),
+            tuple(messages),
+            virial_arr,
+        )
+        validated = validate_result(stacked, shape, require_success=False)
+        return self._scale_result(validated, shape)
+
+    def evaluate(self, x):
+        x = coordinates(x)
+        x_units = x / self.length_factor
+        if self._resolved_batched is True:
+            result = validate_result(self._call_fn(x_units), x.shape, require_success=False)
+            return self._scale_result(result, x.shape)
+        if self._resolved_batched is False:
+            return self._evaluate_single_frames(x_units, x.shape)
+        # batched == "auto": try batched [B,N,3] first; only fall back to
+        # single-frame [N,3] on structural/shape mismatch, never on NaN/Inf.
+        batched_error = None
+        try:
+            raw = self._call_fn(x_units)
+        except (ValueError, IndexError, TypeError, AssertionError) as error:
+            batched_error = error
+        else:
+            try:
+                validated = validate_result(raw, x.shape, require_success=False)
+            except PotentialError as error:
+                message = str(error)
+                if (
+                    "shape mismatch" not in message
+                    and "energy/forces contract" not in message
+                    and "must return energy" not in message
+                ):
+                    raise
+                batched_error = error
+            else:
+                self._resolved_batched = True
+                return self._scale_result(validated, x.shape)
+        try:
+            first_frame = _normalize_single_frame_result(
+                self._call_fn(x_units[0]), x.shape[1:]
+            )
+        except Exception as probe_error:
+            if isinstance(batched_error, PotentialError):
+                raise batched_error from probe_error
+            raise PotentialError(
+                f"Python PES failed both batched [B,N,3] and single-frame [N,3] contracts: {probe_error}"
+            ) from probe_error
+        self._resolved_batched = False
+        return self._evaluate_single_frames(x_units, x.shape, first_frame=first_frame)
 
     def close(self):
         close = getattr(self.obj, "close", None)

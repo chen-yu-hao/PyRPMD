@@ -22,8 +22,11 @@ def _training_data(torch, method, n_samples, seed):
         labels = np.arange(n_samples) % 2
         centers = np.array([[-0.8, 0.4], [0.8, -0.3]])
         data = centers[labels] + rng.normal(scale=0.25, size=(n_samples, 2))
+        # mlcolvar's DictDataset.get_stats() computes Statistics/torch.mean across
+        # all non-ref_idx keys, and LDA selects classes via torch.unique(labels)
+        # and (labels == i); float64 class indices work across mlcolvar>=1.2,<2.
         return {"data": torch.as_tensor(data, dtype=torch.float64),
-                "labels": torch.as_tensor(labels, dtype=torch.int64)}
+                "labels": torch.as_tensor(labels, dtype=torch.float64)}
     # Two reversible stationary OU processes with distinct relaxation times.
     # These are uniformly sampled unbiased data, so time-pair weights are 1.
     decay = np.array([0.97, 0.45])

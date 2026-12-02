@@ -77,6 +77,22 @@ def __getattr__(name):
         from .system import System
 
         return System
+    if name in (
+        "make_potential",
+        "as_potential",
+        "PESResult",
+        "Potential",
+        "PythonPotential",
+        "check_potential",
+        "HarmonicPotential",
+        "FreePotential",
+        "MorsePairPotential",
+        "DoubleWellPotential",
+        "PeriodicCosinePotential",
+    ):
+        from . import potentials
+
+        return getattr(potentials, name)
     if name in ("TrajectoryFrame", "write_trajectory", "frames_from_states", "export_materials_trajectory"):
         from . import trajectory_export
         return getattr(trajectory_export, name)
@@ -205,6 +221,9 @@ __all__ = [
     "RingPolymerContraction", "SplitPotential", "DifferencePotential",
     "NRPMDState", "NRPMDDynamics", "DiabaticResult",
     "JobSpec", "System", "State", "Dynamics", "NoseHooverChain", "run", "prepare",
+    "make_potential", "as_potential", "PESResult", "Potential", "PythonPotential",
+    "check_potential", "HarmonicPotential", "FreePotential", "MorsePairPotential",
+    "DoubleWellPotential", "PeriodicCosinePotential",
     "resume_run", "extend_run", "analyze_run", "analyze_diffusion", "__version__",
     "CommittorSampler", "CommittorShot", "CommittorResult", "committor_statistics",
     "OPESBias", "PlumedBias", "PlumedBiasResult", "TransitionInterfaceSampler",

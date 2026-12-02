@@ -160,11 +160,14 @@ class TorchPotential(Potential):
         pbc=None,
         periodic=False,
         virial="auto",
+        batch_independent=None,
     ):
         if not isinstance(periodic, (bool, np.bool_)):
             raise ValueError("Torch periodic must be a boolean")
         if virial not in ("auto", "autograd", "provided", "none"):
             raise ValueError("Torch virial must be auto, autograd, provided, or none")
+        if batch_independent is not None and not isinstance(batch_independent, (bool, np.bool_)):
+            raise ValueError("Torch batch_independent must be a boolean")
         self.cell, self.pbc = validate_cell_pbc(cell, pbc)
         self.periodic = bool(periodic)
         self.virial_mode = virial
@@ -258,6 +261,21 @@ class TorchPotential(Potential):
                          "coupled_frames", "stateful", "capabilities", "reuse_across_tasks"):
                 if name in batch_metadata:
                     self.metadata[name] = batch_metadata[name]
+        if batch_independent is not None:
+            if batch_independent:
+                capabilities = self.metadata.get("capabilities", {}) or {}
+                if (
+                    self.metadata.get("batch_independent") is False
+                    or self.metadata.get("trajectory_batch_safe") is False
+                    or self.metadata.get("stateful") is True
+                    or (isinstance(capabilities, dict) and capabilities.get("stateful") is True)
+                    or self.metadata.get("ring_polymer_coupled") is True
+                    or self.metadata.get("coupled_frames") is True
+                ):
+                    raise ValueError(
+                        "Torch model explicitly rejects independent, stateless frame batching"
+                    )
+            self.metadata["batch_independent"] = bool(batch_independent)
 
     def _check_cell_contract(self):
         if self.pbc.any() and not self.periodic:

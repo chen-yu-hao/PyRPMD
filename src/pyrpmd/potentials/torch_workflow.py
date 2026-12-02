@@ -8,6 +8,7 @@ Constructing this module does not import Torch or initialize an accelerator.
 from __future__ import annotations
 
 from collections.abc import Mapping
+import re
 import numpy as np
 
 from .base import BackendUnavailableError
@@ -30,14 +31,20 @@ TENSOR_WORKFLOW_BRIDGE_PROVIDERS = (
     "fairchem-batched",
     "deepmd-batched",
     "metatomic",
+    "cabi",
+    "native",
 )
 
 
-def validate_workflow_torch_provider_spec(potential, *, context="sampling.engine='torch'"):
+def validate_workflow_torch_provider_spec(potential, *, context="sampling.engine='torch'", device=None):
     """Validate statically that a potential spec can bind to ``make_workflow_torch_pes``.
 
     Runs at input preflight without importing Torch/JAX or opening model files.
     """
+    from . import _LivePotentialSpec
+
+    if isinstance(potential, _LivePotentialSpec):
+        potential = potential.potential
     if isinstance(potential, Mapping):
         if not potential:
             raise ValueError(f"{context} requires an explicit [potential] specification")
@@ -59,10 +66,24 @@ def validate_workflow_torch_provider_spec(potential, *, context="sampling.engine
             )
             if dtype is not None and dtype != "float64":
                 raise ValueError(f"{context} requires float64 potential precision")
+            if provider in ("cabi", "native"):
+                spec_device = potential.get(
+                    "device", params.get("device") if isinstance(params, Mapping) else None
+                )
+                for candidate in (spec_device, device):
+                    if candidate is not None and (
+                        not isinstance(candidate, str)
+                        or re.fullmatch(r"cuda(?::[0-9]+)?", candidate) is None
+                    ):
+                        raise ValueError(
+                            f"{context} with C ABI / native potentials requires a CUDA device "
+                            "('cuda' or 'cuda:<index>'); CPU C ABI uses sampling.engine='native'"
+                        )
             return
         raise ValueError(
             f"{context} requires a supported tensor workflow potential provider "
-            "(free, harmonic, periodic_cosine, jax-dlpack, jaxpip, torch, or batched ML), "
+            "(free, harmonic, periodic_cosine, jax-dlpack, jaxpip, torch, batched ML, "
+            "or CUDA cabi/native), "
             f"got {provider!r}"
         )
     if potential is not None and (
@@ -72,7 +93,8 @@ def validate_workflow_torch_provider_spec(potential, *, context="sampling.engine
     ):
         return
     raise ValueError(
-        f"{context} requires a supported analytic, Torch, JAX DLPack, or batched ML potential"
+        f"{context} requires a supported analytic, Torch, JAX DLPack, batched ML, "
+        "or CUDA C ABI potential"
     )
 
 
@@ -239,7 +261,10 @@ def make_workflow_torch_pes(provider, *, device=None):
     except ImportError as error:
         raise BackendUnavailableError("tensor workflow requires PyTorch; install pyrpmd[gpu]") from error
     from ..torch_backend import TorchPES, TensorPESResult, _tensor
+    from . import _LivePotentialSpec
 
+    if isinstance(provider, _LivePotentialSpec):
+        provider = provider.potential
     if getattr(provider, "closed", False):
         raise ValueError("tensor workflow cannot bind a closed provider")
     if type(provider) in _BUILTINS:
