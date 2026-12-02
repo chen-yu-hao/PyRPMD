@@ -39,7 +39,7 @@ def duration_steps(value, dt_au, *, path, allow_zero=False):
     try:
         return time_steps(value, dt_au, allow_zero=allow_zero)
     except (TypeError, ValueError) as error:
-        raise InputError(f"{path}: {error}") from error
+        raise InputError(f"{path}; dynamics.timestep = {dt_au:g} autime: {error}") from error
 
 
 def _thermostat_input(value, dt_au, path, *, parent=False):
@@ -120,7 +120,7 @@ def _umbrella_analysis(d, raw):
     path = "umbrella.analysis"
     raw = _table(raw, path)
     _fields(raw, {"estimator", "integration_points", "bins", "ranges", "bootstrap_replicates",
-                  "seed", "min_count", "overlap_threshold", "max_grid_points"}, path)
+                  "bootstrap_workers", "seed", "min_count", "overlap_threshold", "max_grid_points"}, path)
     analysis = _table(d.get("analysis", {}), "analysis")
     rate = _table(d.get("rate", {}), "rate")
     if "estimator" in raw:

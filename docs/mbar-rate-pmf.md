@@ -11,10 +11,72 @@ histogram MBAR 势垒 18.3085 kcal/mol。此前的 40 次配对重采样中，
 不能用作两个独立重复。
 
 新后端让速率工作流直接使用 MBAR，并保留默认 UI 的兼容行为。
-输入和失败语义见 [输入规范](input.md#速率-pmf-后端与分割面)，
+输入和失败语义见 [输入规范](zh/input.md#速率-pmf-后端与分割面)，
 测度和速率公式见 [科学约定](science.md)。
 
 ## 数值实现与核验
+
+### 原生分块求解与并行分析
+
+`solve_mbar(..., backend="auto", threads=1)` 默认使用可选的 C++ 扩展
+`pyrpmd._mbar`；没有该扩展时，使用 NumPy 的分块实现。
+`backend="native"` 要求该扩展可用，`backend="numpy"` 显式选择分块参考实现。
+`method="legacy"` 保留原来的密集 SciPy 求解路径作为数值对照。
+原生内核在固定点方程、Newton 梯度/Hessian、目标 log 权重和 overlap
+累加期间释放 GIL，并支持 `threads>1` 的 OpenMP 样本并行。线程数受当前
+CPU affinity 限制；不会扩大调度器或用户给定的 CPU 范围。
+
+FES 和 rate 的 harmonic umbrella 路径按需计算 1D/2D/3D 约化势能，包含
+非均匀刚度、非对角刚度矩阵和周期 CV。bootstrap 使用原始样本的索引视图，
+不再创建 `u[:, indices]` 的完整副本。省略 state weights 时，原生求解的
+工作空间为 `O(N + threads*K²)`；输入已有的密集矩阵不复制，伞形路径也不
+创建 `K×N` 势能矩阵。显式请求 `return_state_weights=True` 时仍需保存
+API 要求的 `N×K` 输出。NumPy 回退路径使用最多 1024 帧的中间块。
+
+速率输入沿用已有的 `bootstrap_workers` 设置，例如：
+
+```toml
+[rate.pmf.analysis]
+bootstrap = 200
+bootstrap_workers = 8
+```
+
+省略时，普通 rate workflow 从 `parallel.trajectory_workers` 解析并行度；
+MPI 默认保持 root 上的串行分析。全数据拟合使用声明的总核心预算；
+bootstrap 在并发 draw 之间分配该预算，每个 draw 的原生线程数最多为
+总核心数除以并发数。Python API 可通过 `solver_options={"threads": 4}`
+进一步限制单次求解；未声明总核心预算的直接分析调用默认保持单线程拟合。
+`reconstruct_fes` 同样支持
+`bootstrap_workers` 和 `solver_options`，保持交换 ladder 的同步重采样。
+
+内存预算优先使用 Linux `MemAvailable`，包含可回收的文件缓存；存在有限
+cgroup v1/v2 内存限制时，再取各级限制减去当前用量的最小值。没有这些
+信息的平台使用系统空闲页估计。每个 draw 的预算针对索引、权重向量和
+有界求解工作区，谐波伞形势不分配完整的窗口数 × 样本数矩阵。
+
+普通和自动 rate 工作流均将传入的 executor 传递给 MBAR bootstrap。
+分析调用方也可以直接传 `bootstrap_executor`。这样已绑定单核的协调进程
+可以使用原有轨迹 worker，而不在该单核上再开一组本地线程。传输的任务只
+含原始数据引用和小型 RNG 状态；每次最多派发解析后的 worker 数量，子进程
+中重建相同 circular-block 索引。外部 executor 负责其 CPU 绑定和通信。
+
+并行前后保持同一 coordinator RNG 顺序、每个原始时间流的相关性分块、
+成对 UI/MBAR draw、失败 draw 顺序以及条件性误差语义。并行累加与旧版
+浮点求和次序不同，数值等价采用严格容差；同一内核单线程 draw 的串行/
+并行 bootstrap 使用完全相同的随机样本。求解器仍以原 MBAR 固定点残差
+判断收敛，保留断连、ESS、端点支撑和窗口异常门槛。
+
+`solver.details` 保存 `backend`、`threads_used`、`native_calls`、
+`potential_storage` 和 `state_weights_materialized`；bootstrap 的
+`draws[].solver_execution` 保存每个 draw 的原生运行证据。
+`bootstrap.backend` 区分 `serial`、`thread`、`executor`。
+执行 `benchmarks/efficiency/mbar_streaming.py` 可在固定 affinity、BLAS 设置和
+相同样本上，测量完整求解或完整 rate-PMF/bootstrap 的时间与峰值 RSS。
+这类性能测量不表示真实体系的物理收敛。
+
+自动采样增加样本后仍按完整的原始时间流重采样。相关块不足时继续延后
+bootstrap；热启动使用前一次完整拟合的自由能，减少初始迭代，最终仍要求
+相同的 MBAR 方程残差。`tight` 统计阈值和全部请求的 bootstrap draw 均保留。
 
 求解器在固定自由能 gauge 后使用阻尼 Newton；完全相同的约化势能行
 可以精确合并，连续时间序列仍分别重采样。原求解器保留为 fallback
@@ -30,6 +92,60 @@ stride 只控制核验成本，不宣称已去除时间相关性；不用 PyMBAR
 数值测试还包括已知非高斯双阱的解析势垒、独立的端点协方差参考、
 缺失中间 bin、断连、仅一次有效 bootstrap、重复状态和旧算法等价性。
 这些测试分别检查统计估计、失败处理和非线性方程，不证明真实体系遍历性。
+
+## 支撑、权重与窗口门槛
+
+直方图 PMF 只在 bin **中心**有定义。`analysis.ranges=[[-0.1,1.1]]`、`bins=240`
+时最后一个中心是 1.0975，而不是 1.1。输入预检会拒绝落在
+`[first_center, last_center]` 之外的参考点 ξ=0、`rate.dividing_surface` 或
+`rate.pmf_search_range` 端点，同时报告 edge/center 范围和需要的边界，
+绝不把 1.1 静默截断为 1.0975。端点恰在中心或内部 edge 上可以接受。
+省略 `analysis.ranges`（按数据决定 bin）时，在分析阶段给出同样的分类。
+
+`rate_pmf.json` 保存解析后的分箱与支撑：`support.histogram`
+（edges、centers、首末中心、宽度）、`support.search_endpoints`
+（`on_center`、`between_centers`、`outside_histogram_centers` 或 `masked`，
+含相邻 bin 和被屏蔽区间）、`support.reference_endpoint` 与
+`support.dividing_surface_endpoint`。
+
+MBAR 速率直方图由归一化 log 权重以 log-sum-exp 累积 bin 质量，
+极小但非零的权重不再因下溢变成屏蔽/NaN。`weight_diagnostics` 报告全局
+Kish ESS、每条流的 ESS 与权重占比、端点 bin ESS、最大归一化权重和
+log 权重跨度。log 域运算只能恢复**诊断**曲线，最终速率仍受门槛约束：
+
+| 门槛 | 默认 | `[rate]` 选项 | 失败状态 |
+| --- | --- | --- | --- |
+| 全局 Kish 权重 ESS（坍缩报警） | ≥ 2 | `pmf_min_weight_ess` | `weight_ess_collapse` |
+| 参考点/分割面 bin 的 ESS | ≥ 2 | `pmf_min_endpoint_ess` | `endpoint_weight_ess_collapse` |
+| 流均值距中心不超过 N 个偏置宽度 `1/sqrt(beta K)` | N = 20 | `pmf_max_window_displacement` | `umbrella_stream_anomaly` |
+| 末态质心位于 RPMDrate ξ 的正常分支 `s0-s1>0` | 始终 | — | `umbrella_stream_anomaly` |
+| 自适应伞形：冻结生产的重叠、每窗 ESS 与覆盖 | 自适应目标 | `[adaptive_umbrella]` | `adaptive_production_targets_not_met` |
+
+即使数据健康，无偏伞形权重的全局 ESS 也很小：边缘窗口的权重按
+`exp(beta K (xi-c)^2/2)` 增长，因此该下限只用于拒绝坍缩到一两帧的情形；
+端点 bin 的 ESS 才衡量进入势垒的支撑。仅在有意做诊断时把门槛设为 `"off"`。任一门槛失败时：`ready=false`、
+`status="unsupported_pmf"`、`curve_role="diagnostic_only"`、`k_qtst=null`，
+不启动 recrossing；潜在势垒只写入 `diagnostic_free_energy_barrier_hartree`。
+`rate_pmf.npz` 含 `diagnostic_only=true` 与 `log_density`，`gates` 列出全部检查。
+
+偏离中心或位于错误分支的流还会写出 `umbrella_stream_anomalies.json`
+（中心、刚度、均值、宽度、以 σ 计的偏移、均值处偏置能 kcal/mol、
+由末态质心重算的 ξ、s0、s1 与分支，以及检查清单）。越过奇异面
+`s0=s1` 后，RPMDrate ξ 跳到 −∞，再沿产物通道回升到约 1/3；因此中心为
+ξ=1.1 的窗口可能报告 ξ≈0.4–0.7、偏置能巨大而回复力很弱。
+继续该流不是收敛手段。
+
+自适应 pilot 只负责选择窗口。即使所有 pilot 目标都满足，速率仍要求
+冻结生产满足 `target_overlap`、`min_effective_samples` 及声明的覆盖。
+
+### 失败的偏置 history
+
+伞形窗口、WT-MetaD 与 OPES history 在传播或 PES 失败时（BKMP2 中任一
+原子对距离小于 0.2 bohr）写出 `failures/<history>.json`，记录错误、最后一个
+已提交状态的 step/time/时钟、步长、珠子与质心最小原子对距离、质心 CV、
+最后记录的 CV、偏置状态（hills 或 kernels）、native/Python 传播计数和
+checkpoint。此时 `rate_pmf.json` 以 `status="sampling_incomplete"` 列出全部失败
+history，运行抛出错误；不会挑选已完成的 history 拼接 PMF。
 
 ## 预先固定的四组计算
 

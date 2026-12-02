@@ -15,12 +15,67 @@
 `method` 表示采样方法或已有来源，`estimator` 表示重构方法。
 UI 和 MBAR 都使用伞形采样的数据。原始 MetaD 偏置估计和 OPES KDE 不能直接充当速率 PMF。
 
+## 伞形采样不再选择速率 PMF 估计器
+
+UI 速率只需在一处选择估计器：
+
+```toml
+[rate.pmf]
+method = "umbrella"
+estimator = "ui"
+
+[rate.pmf.analysis]
+bootstrap = 40
+```
+
+不要用 `analysis.method="mbar"` 或 `analysis.method="ui"` 选择速率 PMF。
+新建的伞形采样阶段不再注入 `analysis.method`。历史上显式填写的 `"mbar"`
+仍可读取，但不会覆盖 `rate.pmf.estimator`；已保存的阶段输入也不会被改写。
+旧的 `rate.pmf_method` 选择器继续支持。普通 `task="fes"` 的
+`analysis.method="mbar"` 接口不变。
+
+伞形采样器只产生可续算的样本流，随后由速率分析阶段执行所选估计器和端点配对
+bootstrap。UI 仍保留一次 MBAR 拟合来检查重叠和实际直方图支撑；这个拟合不是
+UI 的 PMF 估计器，也不再运行额外的 FES bootstrap。MBAR 速率直接复用其
+最终拟合生成诊断，不再先求解一遍生产阶段的预备 FES。自适应 pilot 仍需评估
+重叠以选择窗口，只有冻结后的独立生产样本进入最终速率分析。
+
+`umbrella/fes.h5`、标准 `umbrella/fes.*` 和 `umbrella/summary.json` 继续保留，
+改由速率分析阶段写出。这些文件保存样本和 MBAR 点估计诊断，**不是第二份误差
+估计**：bootstrap 次数为零，误差不可用。元数据记录 `analysis_owner="rate"`
+和所选 `rate_estimator`。所选 UI/MBAR 曲线及势垒误差应读取 `rate_pmf.*`。
+普通续算和固定窗口生产扩展采用相同的职责划分；采样时钟、checkpoint 标识、
+flux 测度以及重叠断连时拒绝速率的规则保持不变。
+
+### UI 高斯模型偏差检查（#170）
+
+UI 继续作为兼容性默认估计器，但不能将它视作无需验证的定量结果。
+当偏置窗口过宽或分布偏斜时，高斯近似可能高估自由能势垒；UI bootstrap
+的标准误差只度量采样误差，**不包含**这种模型偏差。定量研究宜使用
+`rate.pmf.estimator = "mbar"`，或在保证相邻窗口重叠的情况下收窄窗口，
+验证势垒随窗口宽度收敛。
+
+每次完成的 UI 分析会复用重叠/支撑诊断中**已经求出的、无 bootstrap 的 MBAR
+直方图点估计**。仅当参考端点、分界面和两者之间的直方图都受采样支撑，且
+bin 宽度小于最窄窗口谐振热宽度的一半时，才在**同一固定分界面**比较势垒。
+如果差值超过 `max(UI 势垒标准误差, 0.1 k_B T)`，输出包含两个势垒和差值
+的具体警告。这只是保守的模型诊断，不是统计假设检验或第二套误差条；
+有限 bin 的 MBAR 本身也有离散化和采样误差。为保留现有速率语义，
+警告不会自动替换或撤销 UI 速率。如果直方图不足或分辨率过低，则明确警告
+无法比较，绝不外推无支撑区间。
+
+`rate_pmf.json` 中的 `ui_mbar_comparison` 记录阈值、支撑原因、比较结果
+及估计的 UI/MBAR QTST 比值；`window_moments` 记录各窗的均值、标准差、
+偏度、超额峰度和热宽度，供定位偏离高斯的窗口。不需要额外的 MBAR 求解、
+bootstrap 或改变采样测度。
+
 ## 从完整示例开始
 
-三个示例使用项目已有的解析教学势能面和 TS：
+四个示例方案使用项目已有的解析教学势能面和 TS：
 
 ```bash
 pyrpmd validate examples/rate/pmf_umbrella.inp --check-pes
+pyrpmd validate examples/rate/pmf_umbrella_mbar.inp --check-pes
 pyrpmd validate examples/rate/pmf_metadynamics.inp --check-pes
 pyrpmd validate examples/rate/pmf_opes.inp --check-pes
 
@@ -65,7 +120,7 @@ replicas = 2
 start = -0.05
 stop = 1.10
 count = 47
-kappa = "0.16 hartree"
+force_constant = 0.1
 
 [rate.pmf.analysis]
 bins = 80
@@ -187,6 +242,60 @@ freeze_equilibration_steps = 100
 
 `analysis.ranges` 只定义直方图区间，不会施加限制动力学的墙。
 RPMDrate xi 在反应走廊外可能出现奇点，因此全局探索范围和平稳采样区域仍需针对具体体系检查。
+
+## 支撑、权重与窗口门槛
+
+直方图 PMF 只在 bin **中心**有定义。`analysis.ranges=[[-0.1,1.1]]`、`bins=240`
+时最后一个中心是 1.0975，而不是 1.1。输入预检会拒绝落在
+`[first_center, last_center]` 之外的参考点 ξ=0、`rate.dividing_surface` 或
+`rate.pmf_search_range` 端点，同时报告 edge/center 范围和需要的边界，
+绝不把 1.1 静默截断为 1.0975。端点恰在中心或内部 edge 上可以接受。
+省略 `analysis.ranges`（按数据决定 bin）时，在分析阶段给出同样的分类。
+
+`rate_pmf.json` 保存解析后的分箱与支撑：`support.histogram`
+（edges、centers、首末中心、宽度）、`support.search_endpoints`
+（`on_center`、`between_centers`、`outside_histogram_centers` 或 `masked`，
+含相邻 bin 和被屏蔽区间）、`support.reference_endpoint` 与
+`support.dividing_surface_endpoint`。
+
+MBAR 速率直方图由归一化 log 权重以 log-sum-exp 累积 bin 质量，
+极小但非零的权重不再因下溢变成屏蔽/NaN。`weight_diagnostics` 报告全局
+Kish ESS、每条流的 ESS 与权重占比、端点 bin ESS、最大归一化权重和
+log 权重跨度。log 域运算只能恢复**诊断**曲线，最终速率仍受门槛约束：
+
+| 门槛 | 默认 | `[rate]` 选项 | 失败状态 |
+| --- | --- | --- | --- |
+| 全局 Kish 权重 ESS（坍缩报警） | ≥ 2 | `pmf_min_weight_ess` | `weight_ess_collapse` |
+| 参考点/分割面 bin 的 ESS | ≥ 2 | `pmf_min_endpoint_ess` | `endpoint_weight_ess_collapse` |
+| 流均值距中心不超过 N 个偏置宽度 `1/sqrt(beta K)` | N = 20 | `pmf_max_window_displacement` | `umbrella_stream_anomaly` |
+| 末态质心位于 RPMDrate ξ 的正常分支 `s0-s1>0` | 始终 | — | `umbrella_stream_anomaly` |
+| 自适应伞形：冻结生产的重叠、每窗 ESS 与覆盖 | 自适应目标 | `[adaptive_umbrella]` | `adaptive_production_targets_not_met` |
+
+即使数据健康，无偏伞形权重的全局 ESS 也很小：边缘窗口的权重按
+`exp(beta K (xi-c)^2/2)` 增长，因此该下限只用于拒绝坍缩到一两帧的情形；
+端点 bin 的 ESS 才衡量进入势垒的支撑。仅在有意做诊断时把门槛设为 `"off"`。任一门槛失败时：`ready=false`、
+`status="unsupported_pmf"`、`curve_role="diagnostic_only"`、`k_qtst=null`，
+不启动 recrossing；潜在势垒只写入 `diagnostic_free_energy_barrier_hartree`。
+`rate_pmf.npz` 含 `diagnostic_only=true` 与 `log_density`，`gates` 列出全部检查。
+
+偏离中心或位于错误分支的流还会写出 `umbrella_stream_anomalies.json`
+（中心、刚度、均值、宽度、以 σ 计的偏移、均值处偏置能 kcal/mol、
+由末态质心重算的 ξ、s0、s1 与分支，以及检查清单）。越过奇异面
+`s0=s1` 后，RPMDrate ξ 跳到 −∞，再沿产物通道回升到约 1/3；因此中心为
+ξ=1.1 的窗口可能报告 ξ≈0.4–0.7、偏置能巨大而回复力很弱。
+继续该流不是收敛手段。
+
+自适应 pilot 只负责选择窗口。即使所有 pilot 目标都满足，速率仍要求
+冻结生产满足 `target_overlap`、`min_effective_samples` 及声明的覆盖。
+
+### 失败的偏置 history
+
+伞形窗口、WT-MetaD 与 OPES history 在传播或 PES 失败时（BKMP2 中任一
+原子对距离小于 0.2 bohr）写出 `failures/<history>.json`，记录错误、最后一个
+已提交状态的 step/time/时钟、步长、珠子与质心最小原子对距离、质心 CV、
+最后记录的 CV、偏置状态（hills 或 kernels）、native/Python 传播计数和
+checkpoint。此时 `rate_pmf.json` 以 `status="sampling_incomplete"` 列出全部失败
+history，运行抛出错误；不会挑选已完成的 history 拼接 PMF。
 
 ## 复用已有 PMF
 

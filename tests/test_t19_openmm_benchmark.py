@@ -81,3 +81,31 @@ def test_t19_openmm_reference_benchmark_records_samples_and_errors():
     assert result["mode_orders"][1] == result["mode_orders"][0][::-1]
     assert result["reference_evaluation_seconds"] > 0.
     assert result["model_parameters"]["spring_constant_kj_mol_nm2"] == 12.
+    assert result["cross_mode_consistency"]["passed"] is True
+    assert result["cross_mode_consistency"]["atol"] == 1e-12
+    assert result["cross_mode_consistency"]["rtol"] == 1e-11
+
+
+def test_t19_openmm_cuda_parameter_tolerances_and_cross_mode_gate():
+    from types import SimpleNamespace
+    from benchmarks.efficiency.t19_openmm import _cross_mode_consistency, _reference_tolerances
+
+    assert _reference_tolerances("Reference", "lj") == (1e-12, 1e-10, 1e-12, 1e-10)
+    assert _reference_tolerances("CPU", "lj") == (1e-7, 3e-6, 1e-7, 3e-6)
+    assert _reference_tolerances("CUDA", "lj") == (1e-7, 1e-5, 1e-9, 1e-5)
+    assert _reference_tolerances("CUDA", "water") == (2e-7, 2e-6, 2e-7, 2e-6)
+
+    out_ok = SimpleNamespace(energy=np.array([1.0, 2.0]), forces=np.ones((2, 2, 3)))
+    out_drift = SimpleNamespace(energy=np.array([1.0 + 1e-8, 2.0]), forces=np.ones((2, 2, 3)))
+    raw_ok = {
+        "serial": [{"_evaluated": [out_ok]}],
+        "contexts-4": [{"_evaluated": [out_ok]}],
+        "rpmd": [{"_evaluated": [out_ok]}],
+    }
+    assert _cross_mode_consistency(raw_ok, 1)["passed"] is True
+    raw_bad = {
+        "serial": [{"_evaluated": [out_ok]}],
+        "contexts-4": [{"_evaluated": [out_ok]}],
+        "rpmd": [{"_evaluated": [out_drift]}],
+    }
+    assert _cross_mode_consistency(raw_bad, 1)["passed"] is False

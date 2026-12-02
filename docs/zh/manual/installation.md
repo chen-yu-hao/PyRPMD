@@ -31,7 +31,7 @@ PyRPMD 需要 **Python 3.11 或更高版本**、NumPy ≥ 1.26、SciPy ≥ 1.11 
 | `native.integrators` | 已编译的积分器：`cayley-bcb`、`normal-mode-bab`、`velocity-verlet` |
 | `workflows` | 当前安装报告的可用 `task` 值；各工作流的输入约定见[输入与 CLI](input.md) |
 | `enhanced_sampling`、`initial_ensembles` | 增强采样方法与选态初始制备（`thermal_parent`、`ne_rpmd`、`qct`） |
-| `input_schema_version` | 当前输入版本（1） |
+| `input_schema_version`、`supported_input_schema_versions` | 输入未写 `schema_version` 时采用的版本（1），以及本安装可读取的版本（1 和 2；版本 2 是分阶段的[速率输入布局](../rate-input-v2.md)） |
 
 ASE、MPI、Torch 和外部势能库等可选功能需要各自的依赖，见[可选依赖](#可选依赖)。
 
@@ -70,11 +70,13 @@ Python PES 或偏置回调仍由 Python 调度。单独选择的原生 PIMD 引�
 | 安装选项 | 启用功能 | 另需 |
 | --- | --- | --- |
 | `python -m pip install -e '.[ase]'` | ASE calculator 势能 | calculator 的模型或程序 |
+| `python -m pip install -e '.[openmm]'`、`'.[lammps]'` | OpenMM 与 LAMMPS 力场/势能适配器 | 对应的力场或势能文件 |
 | `python -m pip install -e '.[mpi]'` | MPI 轨迹组与珠子分块 | 与 mpi4py 匹配的 MPI 库和启动器 |
-| `python -m pip install -e '.[gpu]'` | Torch 势能 | 与节点驱动匹配的 PyTorch/CUDA 及模型 |
+| `python -m pip install -e '.[gpu]'`、`'.[jax]'` | Torch 势能（`torch`）与零拷贝 JAX DLPack 势能（`jax-dlpack`） | 与节点驱动匹配的 PyTorch/JAX 及模型 |
 | `python -m pip install -e '.[plots]'` | Matplotlib 出图与 `pyrpmd report` 的 HTML/JSON 分析报告 | 保存的 PyRPMD 结果；出报告不需要外部 PES |
 | `python -m pip install -e '.[analysis]'` | PyMBAR 对照及绘图依赖 | 常规 FES 使用内置 MBAR |
 | `python -m pip install -e '.[mace]'`、`'.[nequip]'`、`'.[fairchem]'`、`'.[deepmd]'` | 现成的 ML 势能 provider | 模型检查点 |
+| `python -m pip install -e '.[mace-batched]'`、`'.[nequip-batched]'`、`'.[fairchem-batched]'`、`'.[deepmd-batched]'`、`'.[metatomic]'` | 原生张量批处理 ML 势能 provider（`*-batched`、`metatomic`） | 模型检查点；见[批处理 ML 势能（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/batched-ml-potentials.md) |
 | `python -m pip install -e '.[tblite]'`（别名 `xtb`）、`'.[pyscf]'` | 即时 xTB 与 HF/DFT provider | 无 |
 | `python -m pip install -e '.[pesgen]'` | [势能生成](pes-generation.md)中的 PySCF 参考数据 | 可选原生 Caracal 工具；JaxPIP 有单独固定的依赖栈，见 [JaxPIP](jaxpip-generation.md) |
 | `python -m pip install -e '.[test]'` | pytest 测试 | 缺少可选接口时相应测试跳过 |
@@ -95,8 +97,8 @@ pyrpmd analyze installation-check/run
 pyrpmd resume installation-check/run
 ```
 
-保存的摘要应显示 `task="fes"`、3 个窗口、6 条采样流与 120 个样本；已完成任务在 `resume` 后仍为完成状态。
-[快速入门](quickstart.md)解释诊断字段，以及为什么短 pilot 不能作为收敛检验。重复检查时请选择另一个入门目录。
+保存的摘要应显示 `task="fes"`、5 个窗口、10 条采样流与 20000 个样本，单核约需 4 s；已完成任务在 `resume` 后仍为完成状态。
+[快速入门](quickstart.md)解释诊断字段，并把结果与谐振子自由能的精确解对比。重复检查时请选择另一个入门目录。
 
 开发者可安装 `.[test]`，再从仓库根目录运行 `python -m pytest -q`。
 缺少依赖时，可选接口与外部模型的测试可能跳过，请阅读具体原因。编译器、socket、MPI 与真实模型的验证要求见

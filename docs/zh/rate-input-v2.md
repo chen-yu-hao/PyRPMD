@@ -65,39 +65,52 @@ $$
 | `force_constant = "0.16 hartree"` | 固定 0.16 hartree，不随 T 改变 |
 | 旧 `stiffness = 0.16` 或 `kappa = 0.16` | 保留原来固定原子单位力常数的含义 |
 
-因此教学模板在 1000 K 下用 `0.00016` 得到原来的 0.16 hartree。
-直接照抄 RPMDrate 示例系数 `0.1` 会得到 100 hartree，强度并不等价。
-省略速率力常数时仍保留原来的 `50 k_B T` 强度，不会因更换输入约定而突然改变默认势。
+旧教学模板在 1000 K 下用 `0.00016` 得到 0.16 hartree 的软约束；当前 rate 教程改用 RPMDrate H + H₂ 示例系数 `force_constant = 0.1`，在 1000 K 下为 100 hartree。这只是便于对照的示例设置，**不是适用于所有体系的收敛最优值**。省略力常数时程序仍使用原有 `50 k_B T` 默认值；要与教程一致需显式指定 `0.1`。
 
 对于有量纲 CV，显式使用相应的刚度/K 单位，例如 `hartree/bohr^2/K`；
 `1/T` 简写只适用于无量纲 CV。`force_matrix` 的裸系数同样表示原子刚度单位/K。
 已有多维 FES 的标量、对角及完整 `stiffness` 矩阵继续支持。
 程序负责珠子数 P 的 Hamiltonian 缩放，用户不再手动乘 P。
 
+**应同时检查窗口热宽度与中心间距。** 对无量纲速率坐标，谐振近似的热宽度为
+`sigma_xi = sqrt(k_B T / k) = sqrt(k_B / a)`（裸数
+`force_constant = a`，`k_B = 3.16681156e-6 hartree/K`）。
+示例中 `a=0.00016` 的 `sigma_xi ≈ 0.141`，势垒区
+`a=0.00032` 的宽度约为 `0.0995`，对应中心间距为 0.05 和 0.01。
+这些宽窗口即使重叠良好且 bootstrap 标准误差很小，也可能使 UI 高斯近似产生
+系统性误差。为与 RPMDrate H + H₂ 示例一致，当前 rate 教程使用 `a=0.1`（`sigma_xi ≈ 0.00563`），窗口中心间距为 `0.005`。这会显著增加窗口数量和计算量，也需要重新检查积分步长稳定性、窗口重叠、热化和 PMF/速率收敛。
+
+`pyrpmd prepare` 在 `umbrella_preparation.window_plan` 中为每个一维
+速率窗口报告 `thermal_sigma_xi`（热宽度）与
+`nearest_center_spacing_xi`（最近不同中心间距）。UI 工作流还会复用
+已计算的 MBAR 直方图点估计进行势垒偏差检查；有显著差异或缺乏支撑时输出
+具体警告，详见 [PMF 估计器选择](rate-pmf-selection.md)。
+这些检查都不能代替真正的物理收敛验证。
+
 ## 分区设置密度和力常数
 
 ```toml
 [umbrella]
 coordinate = "xi"
-force_constant = 0.00016
+force_constant = 0.1
 
 [[umbrella.regions]]
 id = "entrance"
 start = 0.0
 stop = 0.8
-spacing = 0.05
+spacing = 0.005
 include_endpoints = "left"
 
 [[umbrella.regions]]
 id = "barrier"
 start = 0.8
 stop = 1.05
-spacing = 0.01
+spacing = 0.005
 include_endpoints = "both"
-force_constant = 0.00032
+force_constant = 0.1
 ```
 
-第一段生成 0 至 0.75 的 16 个中心，第二段生成 0.8 至 1.05 的 26 个中心，共 42 个。
+第一段生成 0 至 0.795 的 160 个中心，第二段生成 0.8 至 1.05 的 51 个中心，共 211 个。
 端点包含方式可选 `left`、`right`、`both`、`neither`。间距必须整除区间，
 不静默追加一个较短尾间隔；重复中心和冲突定义会被拒绝。
 禁止的是分区定义冲突，采样分布之间的统计重叠仍然必要。
@@ -185,3 +198,41 @@ pyrpmd resume runs/research-layout
 执行资源改变仍遵守原有续跑规则。旧运行继续使用其保存的 schema 与输入。
 若手动迁移旧输入以保持行为，旧物理力常数要除以 T 得到新系数，并把共享的旧 Andersen 时钟
 分别复制到伞采样和母链两处。不要直接修改已有运行目录里的保存输入。
+
+### 更新后的默认窗口宽度
+
+新建隐式 rate umbrella 计划采用 `beta*kappa=500`，因此 `sigma_xi=0.04472`；
+UI 仍是默认估计器。research 示例在入口/势垒区均采用 `k/T=0.1`，
+间隔均为 `0.005`；此设置还需独立的收敛验证。显式弹簧参数和已解析 checkpoint 不变；收窄窗口
+不能替代采样收敛以及 UI/MBAR 同样本比较。
+
+## 可选的子空间量子速率修正
+
+在同一份 schema-2 `.inp` 文件中追加 `[rate.subspace_correction]`
+（完整示例见 [`examples/rate/subspace.inp`](../../examples/rate/subspace.inp)），即可在回穿阶段后自动执行
+1D/2D 子空间精确量子速率修正（$C_S = k_{\mathrm{QM}}(H_S)/k_{\mathrm{RPMD}}(H_S)$）：
+
+```toml
+[rate.subspace_correction]
+enabled = true
+mode = "apply"             # 或 "factor_only"
+dimension = "auto"         # 1、2 或 [1, 2]
+environment = "adiabatic"  # "frozen"、"adiabatic" 或 "free_energy"
+model_2d = "rph"           # "rph"（默认）或 "plane"
+anchor = "none"            # "none" 或 "skeleton"
+
+[rate.subspace_correction.path]
+source = "mep"             # 默认从细化鞍点出发的 IRC；也可选 "centroid"、"instanton" 等
+step = 10.0                # 裸原子单位：bohr * sqrt(m_e)
+
+[rate.subspace_correction.quantum]
+truncation_kt = 30.0
+truncation_min = 0.0       # 低温强高频横模下设为约 6 倍横模量子（单位 Eh）
+dense_limit = 8000
+```
+
+`enabled = true` 会在伞抽样开始前自动启用 `output.centroid_path = true`，并自动继承主任务的温度、珠子数、
+质量、PES 与输出目录。仅调整子空间数值参数后，可用 `pyrpmd run subspace.inp --stage subspace` 单独重跑子空间阶段，
+或用 `pyrpmd subspace-correct correct.toml` 对已有速率目录做独立后处理。`[rate.subspace_correction.*]`
+中的所有有量纲数值均使用裸原子单位（不支持单位字符串）。完整参数与单位速查表、有效性门禁及低温收敛指南见
+[子空间速率修正](subspace-correction.md)。

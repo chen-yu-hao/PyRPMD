@@ -18,7 +18,7 @@ from ..input import rate_pmf_options, rate_pmf_stage
 from ..io import fingerprint as _fingerprint
 from ..parallel import root_call, run_tasks
 from ..validation import checked_integer
-from .fes import run_fes
+from .fes import sample_umbrellas
 from .rate_analysis import _aggregate
 from .rate_constraints import (
     _normal,
@@ -46,8 +46,54 @@ from .rate_recrossing import _child_task, _child_tasks, _dispatch_children, _par
 from .sampling import validate_andersen_schedule
 
 
+def _record_sampling_failure(output, directory, sampler, error):
+    """Mark the rate PMF incomplete when any biased history failed."""
+    from ..io import write_report_json
+    from .biased_sampling import history_failures
+
+    failures = history_failures(directory)
+    if not failures:
+        return []
+    write_report_json(Path(output) / "rate_pmf.json", {
+        "schema_version": 2,
+        "sampler": sampler,
+        "ready": False,
+        "status": "sampling_incomplete",
+        "failure_reason": "biased_history_failed",
+        "curve_role": None,
+        "free_energy_barrier_hartree": None,
+        "k_qtst_au": None,
+        "k_qtst_cm3_s": None,
+        "error": {"type": type(error).__name__, "message": str(error)},
+        "failed_histories": failures,
+        "partial_history_policy": (
+            "A failed history makes the method incomplete. Completed histories "
+            "are not selected or combined into a PMF unless a formally specified, "
+            "unbiased restart/replacement protocol exists."
+        ),
+        "warnings": [
+            "One or more biased histories failed; inspect each failure record "
+            "(state, minimum pair distance, CV, bias state, propagation counters, checkpoint).",
+        ],
+    })
+    return failures
+
+
+def _parent_propagation(parents):
+    return [dict(p.get("propagation", {})) for p in parents]
+
+
 def run_rate(config, system, output, executor=None):
+    if config.get("rate", {}).get("auto"):
+        from .auto_rate import run_auto_rate
+
+        return run_auto_rate(config, system, output, executor=executor)
+    from ..input_subspace import normalize_rate_subspace
+    from .rate_subspace import finish_rate
     from . import validate_bond_constraint_workflow
+
+    config = copy.deepcopy(config)
+    normalize_rate_subspace(config)
     validate_bond_constraint_workflow(system, "rate")
     validate_andersen_schedule(config, "rate")
     if any(system.pbc) or system.fixed_atoms:
@@ -57,31 +103,44 @@ def run_rate(config, system, output, executor=None):
     pmf_options = rate_pmf_options(config)
     stage = rate_pmf_stage(config, system)
     sampling_config = stage if stage is not None else config
-    if pmf_options["source"] is None and pmf_options["method"] == "mbar":
+    if config.get("output", {}).get("centroid_path") and sampling_config is not config:
+        # Analysis-only switch (excluded from stream fingerprints): accumulate
+        # aligned ring-polymer centroid moments in every umbrella window.
         sampling_config = copy.deepcopy(sampling_config)
-        # The rate backend performs the one paired endpoint bootstrap. The
-        # intermediate FES only saves samples, overlap and a preliminary curve.
-        sampling_config["analysis"]["bootstrap"] = 0
+        sampling_config.setdefault("output", {})["centroid_path"] = True
     if stage is not None:
         from ..io import write_json
         root_call(write_json, Path(output) / "input" / "pmf-resolved.json", sampling_config)
     sampled = None
     if pmf_options["source"] is None:
         sampler = pmf_options.get("sampler", "umbrella")
-        if sampler == "umbrella":
-            sampled = run_fes(sampling_config, system, Path(output) / "umbrella",
-                              executor=executor, return_data=True)
-        else:
-            from ..analysis.fes_result import FESResult
-            from .metadynamics import run_metadynamics
-            from .opes import run_opes
+        directory = Path(output) / ("umbrella" if sampler == "umbrella" else "pmf")
+        try:
+            if sampler == "umbrella":
+                sampled = sample_umbrellas(sampling_config, system, directory,
+                                           executor=executor)
+            else:
+                from ..analysis.fes_result import FESResult
+                from .metadynamics import run_metadynamics
+                from .opes import run_opes
 
-            worker = {"metadynamics": run_metadynamics, "opes": run_opes}[sampler]
-            sampled = worker(sampling_config, system, Path(output) / "pmf",
-                             executor=executor, return_data=True)
-            sampled["rate_surface"] = root_call(FESResult.read, Path(output) / "pmf")
+                worker = {"metadynamics": run_metadynamics, "opes": run_opes}[sampler]
+                sampled = worker(sampling_config, system, directory,
+                                 executor=executor, return_data=True)
+                sampled["rate_surface"] = root_call(FESResult.read, directory)
+        except Exception as error:
+            failures = root_call(_record_sampling_failure, str(output), str(directory),
+                                 sampler, error)
+            if failures:
+                raise RuntimeError(
+                    f"{sampler} PMF sampling is incomplete: {len(failures)} history/histories "
+                    f"failed ({type(error).__name__}: {error}). Completed histories are not "
+                    f"combined into a PMF and no rate is reported. See "
+                    f"{Path(output) / 'rate_pmf.json'} and {directory / 'failures'}."
+                ) from error
+            raise
     pmf, parent_tasks = root_call(
-        _pmf_and_parent_tasks, sampled, config, system, str(output), options
+        _pmf_and_parent_tasks, sampled, config, system, str(output), options, executor
     )
 
     def dispatch(function, tasks):
@@ -91,9 +150,12 @@ def run_rate(config, system, output, executor=None):
             else run_tasks(function, tasks, config.get("parallel", {}))
         )
 
-    if not parent_tasks:
-        return root_call(_aggregate, [], pmf, config, str(output), options)
-    parents = dispatch(_parent_task, parent_tasks)
-    tasks = root_call(_child_tasks, parents, config, system, str(output), options, pmf)
-    children = _dispatch_children(tasks, config, dispatch, child_task=_child_task)
-    return root_call(_aggregate, children, pmf, config, str(output), options)
+    children = []
+    if parent_tasks:
+        parents = dispatch(_parent_task, parent_tasks)
+        # Keep parent counters separate from child recrossing counters.
+        pmf["propagation_parents"] = root_call(_parent_propagation, parents)
+        tasks = root_call(_child_tasks, parents, config, system, str(output), options, pmf)
+        children = _dispatch_children(tasks, config, dispatch, child_task=_child_task)
+    result = root_call(_aggregate, children, pmf, config, str(output), options)
+    return root_call(finish_rate, config, str(output), result)

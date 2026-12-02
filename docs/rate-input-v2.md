@@ -84,11 +84,7 @@ resolved; the dynamics does not divide the force constant by temperature.
 | `force_constant = "0.16 hartree"` | Fixed 0.16 hartree, independent of T |
 | Legacy `stiffness = 0.16` or `kappa = 0.16` | Fixed 0.16 atomic stiffness units, unchanged |
 
-Thus the new teaching template uses `0.00016` at 1000 K to retain the old
-0.16-hartree spring. Copying RPMDrate's coefficient `0.1` would instead give
-100 hartree at 1000 K; it is not an equivalent conversion. The omitted rate
-default retains its old physical strength, `50 k_B T`, rather than silently
-changing to a particular RPMDrate example's value.
+The previous teaching coefficient `0.00016` at 1000 K produced a soft 0.16-hartree spring. The rate tutorial inputs in this repository now use the RPMDrate H + H2 **example** coefficient `force_constant = 0.1`, which resolves to 100 hartree at 1000 K. This is a reproducibility baseline, **not a universal optimum**. The omitted rate default still uses its separate legacy `50 k_B T` strength; specify `force_constant = 0.1` explicitly when comparing tutorials.
 
 For a dimensional CV, supply the corresponding stiffness/K unit, such as
 `hartree/bohr^2/K`; the `1/T` shorthand is limited to dimensionless CVs. Bare
@@ -97,27 +93,44 @@ The existing scalar/diagonal/full `stiffness` forms remain available for multi-C
 FES. The program applies the ring-polymer factor P internally; do not multiply
 the input by the bead count.
 
+**Check the width as well as the spacing.** For the dimensionless rate coordinate
+the harmonic thermal width is
+`sigma_xi = sqrt(k_B T / k) = sqrt(k_B / a)` when using a bare
+`force_constant = a` (`k_B = 3.16681156e-6 hartree/K`). Thus the example
+`a=0.00016` has `sigma_xi ≈ 0.141` and the barrier-region
+`a=0.00032` has `sigma_xi ≈ 0.0995`, versus spacings of 0.05 and
+0.01. These broad windows can violate Gaussian UI's assumption even with
+adequate overlap and a small bootstrap error. For consistency with the RPMDrate H + H2 example, the rate tutorials now use `a=0.1` (`sigma_xi ≈ 0.00563`) with centers spaced by 0.005. This greatly increases the number of windows, computational cost, and potentially the timestep stability requirements. Verify overlap, equilibration, and PMF/rate convergence before using the settings for quantitative work.
+
+`pyrpmd prepare` reports `thermal_sigma_xi` and
+`nearest_center_spacing_xi` for every planned one-dimensional rate umbrella
+window under `umbrella_preparation.window_plan`. The UI workflow additionally
+compares its barrier to the already computed MBAR histogram point estimate,
+emitting an explicit warning for a significant difference or an unsupported
+comparison (see [PMF selection](rate-pmf-selection.md)). Width, spacing and
+that comparison are diagnostics, not proof of physical convergence.
+
 ## Regional and explicit windows
 
 ```toml
 [umbrella]
 coordinate = "xi"
-force_constant = 0.00016
+force_constant = 0.1
 
 [[umbrella.regions]]
 id = "entrance"
 start = 0.0
 stop = 0.8
-spacing = 0.05
+spacing = 0.005
 include_endpoints = "left"
 
 [[umbrella.regions]]
 id = "barrier"
 start = 0.8
 stop = 1.05
-spacing = 0.01
+spacing = 0.005
 include_endpoints = "both"
-force_constant = 0.00032
+force_constant = 0.1
 ```
 
 The first region generates 16 centers from 0 to 0.75; the second generates 26
@@ -136,7 +149,7 @@ windows use explicit records and a positive-definite force matrix.
 [[umbrella.windows]]
 id = "near-saddle"
 center = 0.95
-force_constant = 0.00032
+force_constant = 0.1
 
 [umbrella.windows.sampling]
 production = "40 fs"
@@ -146,8 +159,10 @@ Region/window records inherit common umbrella settings and can override their
 own force constant or sampling budget. `regions` and `windows` are alternative
 sources, not simultaneous layers. Different K values propagate into each
 window's dynamics, saved metadata and UI/MBAR reconstruction. Fixed independent
-windows support heterogeneous K; adaptive and replica-exchange combinations
-that still require a shared K are rejected explicitly.
+windows and AUS support heterogeneous K. With `adapt_stiffness=true`, AUS
+tunes each window independently before freezing production. Replica exchange
+still requires a shared K. Per-window sampling overrides remain unsupported
+in AUS and replica exchange.
 Replica exchange also retains its existing thermostat-clock interface: an
 explicit new Andersen schedule is rejected there, including `schedule="fixed"`.
 The operation-named Andersen examples in this guide target independent windows
@@ -237,3 +252,46 @@ existing resume rules. Keep historical runs on their stored schema and inputs.
 When manually converting old inputs, convert an old physical spring to `k/T`,
 and copy a shared old Andersen clock to both new stage tables if the aim is to
 preserve its old behavior. Do not edit an existing run's saved input in place.
+
+### Updated default window width
+
+New implicit rate umbrella plans use `beta*kappa=500`, giving
+`sigma_xi=1/sqrt(500)=0.04472`. UI remains the estimator default. The explicit research examples now use `force_constant=0.1` in both regions, with 0.005 spacing, to match the RPMDrate H + H2 example convention. This is not a convergence-validated universal recommendation. Existing explicit spring settings and resolved checkpoints
+retain their values. Window narrowing reduces the Gaussian-model error; it
+does not replace sampling or estimator comparisons.
+
+## Optional subspace quantum rate correction
+
+Add `[rate.subspace_correction]` to the same schema-2 `.inp` file
+([`examples/rate/subspace.inp`](../examples/rate/subspace.inp)) to run an exact
+1D/2D subspace quantum rate correction ($C_S = k_{\mathrm{QM}}(H_S)/k_{\mathrm{RPMD}}(H_S)$)
+after recrossing:
+
+```toml
+[rate.subspace_correction]
+enabled = true
+mode = "apply"             # or "factor_only"
+dimension = "auto"         # 1, 2, or [1, 2]
+environment = "adiabatic"  # "frozen", "adiabatic", or "free_energy"
+model_2d = "rph"           # "rph" (default) or "plane"
+anchor = "none"            # "none" or "skeleton"
+
+[rate.subspace_correction.path]
+source = "mep"             # default IRC from refined saddle; or "centroid", "instanton", ...
+step = 10.0                # bare atomic units: bohr * sqrt(m_e)
+
+[rate.subspace_correction.quantum]
+truncation_kt = 30.0
+truncation_min = 0.0       # set to ~6 transverse quanta (Eh) at low T
+dense_limit = 8000
+```
+
+Setting `enabled = true` automatically turns on `output.centroid_path = true`
+before umbrella sampling and inherits temperature, beads, masses, PES and output
+directory from the rate run. Re-run only the subspace postprocessing after tuning
+subspace controls with `pyrpmd run subspace.inp --stage subspace`, or postprocess
+an existing saved run with `pyrpmd subspace-correct correct.toml`. All
+dimensional numbers in `[rate.subspace_correction.*]` use bare atomic units
+(unit strings are rejected). See [Subspace rate correction](subspace-correction.md)
+for the complete parameter/unit reference, validity gates and low-temperature
+convergence rules.

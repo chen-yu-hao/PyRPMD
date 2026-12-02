@@ -29,20 +29,26 @@ root_doc = "index"
 include_patterns = [
     "index.md", "manual/*.md", "enhanced-sampling.md", "replica-exchange.md", "opes.md", "mlcolvar.md", "finite-temperature-string.md",
     "rate-pmf-selection.md",
+    "convergence.md", "development/*.md",
     "data-archive-plan.md",
     "plumed.md", "committor.md", "transition-interface-sampling.md", "transition-state-search.md", "rate-postprocessing.md",
     "general-coordinate-rates.md", "rate-studies.md", "instanton.md", "low-temperature.md", "vtst.md",
     "tunnelling-phase-projection.md",
     "rate-input-v2.md",
+    "automatic-rate.md",
+    "rpmdrate-import.md",
     "rate_precision.md",
-    "quantum-statistics.md", "performance-dynamics.md", "batched-dynamics.md",
+    "quantum-statistics.md", "quantum-correction.md", "subspace-correction.md", "subspace-transfer-theory.md", "subspace-instanton-anchor.md",
+    "performance-dynamics.md", "batched-dynamics.md",
     "batched-ml-potentials.md",
     "mace-second-derivatives.md",
+    "jaxpip-gpu-rate.md",
     "t19-performance.md",
     "tempering.md",
     "builtin-native-potentials.md",
     "torch-materials-workflows.md",
     "pimd-engine-convergence.md",
+    "native-ensembles.md",
     "implementation-review-2026-11-03.md",
     "excited-state-interface.md",
     "rpc-mts.md", "mixed-sampling.md", "trpmd-spectroscopy.md", "propagation-stack.md", "auxiliary-operators.md", "condensed-phase-nqe.md",
@@ -53,6 +59,8 @@ include_patterns = [
     "molecular-nonadiabatic.md", "nonadiabatic-performance.md",
     "tier2-*.md", "qcmd.md",
     "andersen-sampling.md", "trajectory-export.md", "bond-constraints.md", "distribution.md",
+    # Chinese warm-start chapter; the English text lives in checkpoints.md.
+    "warm-start.md",
     "portable-persistence.md",
     "literature-validation.md", "publication-readiness.md",
     "validation/tier1-2026-10-31/README.md",
@@ -86,7 +94,7 @@ html_context = {
     "doc_path": "docs",
     # English-only extension guides return to the Chinese contents rather than
     # claiming a translation at a nonexistent same-name page.
-    "bilingual_pages": ["index", "genindex", "search", "enhanced-sampling", "replica-exchange", "rate-pmf-selection", "rate-input-v2"] + [
+    "bilingual_pages": ["index", "genindex", "search", "enhanced-sampling", "replica-exchange", "rate-pmf-selection", "rate-input-v2", "subspace-correction"] + [
         "manual/" + path.stem
         for path in sorted((ROOT / "docs" / "manual").glob("*.md"))
         if (ROOT / "docs" / "zh" / "manual" / path.name).is_file()

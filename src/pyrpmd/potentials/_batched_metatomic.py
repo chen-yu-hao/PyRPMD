@@ -30,11 +30,12 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
 
     def __init__(self, symbols, model, *, device="cpu", dtype="float64", cell=None,
                  pbc=None, charge=0, multiplicity=1, virial=False,
-                 check_consistency=True):
+                 check_consistency=True, max_batch_frames=None):
         self._setup(
             symbols, "metatomic", device=device, dtype=dtype, cell=cell, pbc=pbc,
             charge=charge, multiplicity=multiplicity, virial=virial,
             length_factor=1.0 / BOHR_ANGSTROM, energy_factor=EV_HARTREE,
+            max_batch_frames=max_batch_frames,
         )
         if not isinstance(check_consistency, bool):
             raise ValueError("check_consistency must be a boolean")
@@ -91,25 +92,51 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
 
         requests = self.model.requested_neighbor_lists()
         self._neighbors = []
+        self._neighbor_components = None
+        self._neighbor_properties = None
+        self._neighbor_sample_names = (
+            "first_atom", "second_atom", "cell_shift_a", "cell_shift_b", "cell_shift_c",
+        )
         if requests:
             try:
-                NeighborList = importlib.import_module("vesin.metatomic").NeighborList
-                importlib.import_module("vesin_torch")
-                # No cross-frame Verlet state: changing batch order or batch size
-                # must not alter the set of interactions used for a frame.
+                importlib.import_module("vesin.metatomic")
+                NeighborList = importlib.import_module("vesin_torch").NeighborList
+                # Stateless O(N + E) cell-list topology per frame: changing batch
+                # order or batch size never alters the interactions of any frame,
+                # and displacement vectors are differentiated across the whole
+                # batch in one PyTorch autograd graph without per-pair host syncs.
                 self._neighbors = [
-                    NeighborList(
-                        request, length_unit="angstrom", torchscript=True,
-                        check_consistency=check_consistency, skin=0.0,
-                    ) for request in requests
+                    (
+                        request,
+                        NeighborList(
+                            cutoff=float(request.engine_cutoff("angstrom")),
+                            full_list=bool(request.full_list),
+                            algorithm="cell_list",
+                            skin=0.0,
+                        ),
+                    )
+                    for request in requests
                 ]
             except (ImportError, AttributeError, OSError) as exc:
                 raise BackendUnavailableError(
                     "metatomic neighbor lists require vesin and vesin-torch; "
                     "install 'pyrpmd[metatomic]'"
                 ) from exc
+            self._neighbor_components = [
+                self._mts.Labels(
+                    ["xyz"],
+                    self._torch.tensor(
+                        [[0], [1], [2]], dtype=self._torch.int32, device=self.device,
+                    ),
+                )
+            ]
+            self._neighbor_properties = self._mts.Labels(
+                ["distance"],
+                self._torch.zeros((1, 1), dtype=self._torch.int32, device=self.device),
+            )
         self.metadata = dict(
             self.metadata, neighbor_device=str(self.device),
+            neighbor_backend="vesin-cell-list" if requests else "none",
             force_consistent_energy=True, check_consistency=check_consistency,
         )
 
@@ -141,6 +168,121 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
             )
         return inputs
 
+    def _neighbor_topologies_on_current_stream(self, raw_coordinates, unstrained_cell, pbc):
+        torch = self._torch
+        frames = raw_coordinates.shape[0]
+        topologies = []
+        for request, calculator in self._neighbors:
+            pairs_list = []
+            shifts_list = []
+            counts = []
+            for frame in range(frames):
+                pairs, shifts = calculator.compute(
+                    raw_coordinates[frame], unstrained_cell, periodic=pbc,
+                    quantities="PS", copy=False,
+                )
+                count = int(pairs.shape[0])
+                counts.append(count)
+                if count:
+                    # Copy out of Vesin's reused internal buffers immediately.
+                    pairs_list.append(pairs.clone())
+                    shifts_list.append(shifts.clone())
+            if pairs_list:
+                all_pairs = torch.cat(pairs_list, dim=0)
+                all_shifts = torch.cat(shifts_list, dim=0)
+                counts_gpu = torch.tensor(counts, dtype=torch.long, device=self.device)
+            else:
+                all_pairs = all_shifts = counts_gpu = None
+            topologies.append((request, all_pairs, all_shifts, counts, counts_gpu))
+        return topologies
+
+    def _neighbor_topologies(self, raw_coordinates, unstrained_cell, pbc):
+        torch = self._torch
+        if self.device.type == "cuda":
+            caller = torch.cuda.current_stream(self.device)
+            default = torch.cuda.default_stream(self.device)
+            if caller != default:
+                # Vesin launches CUDA topology kernels on the legacy default
+                # stream. Order topology inputs and buffer copies on default
+                # while keeping autograd and model evaluation on caller.
+                default.wait_stream(caller)
+                raw_coordinates.record_stream(default)
+                unstrained_cell.record_stream(default)
+                pbc.record_stream(default)
+                try:
+                    with torch.cuda.stream(default):
+                        topologies = self._neighbor_topologies_on_current_stream(
+                            raw_coordinates, unstrained_cell, pbc,
+                        )
+                finally:
+                    caller.wait_stream(default)
+                for _, all_pairs, all_shifts, _, counts_gpu in topologies:
+                    if all_pairs is not None:
+                        all_pairs.record_stream(caller)
+                        all_shifts.record_stream(caller)
+                        counts_gpu.record_stream(caller)
+                return topologies
+        return self._neighbor_topologies_on_current_stream(
+            raw_coordinates, unstrained_cell, pbc,
+        )
+
+    def _attach_neighbor_lists(self, systems, coordinates, strained_cells,
+                               unstrained_cell, topologies):
+        torch, mts = self._torch, self._mts
+        frames, atoms, _ = coordinates.shape
+        flat_coords = coordinates.reshape(frames * atoms, 3)
+        empty_ps = None
+        empty_d = None
+        for request, all_pairs, all_shifts, counts, counts_gpu in topologies:
+            if all_pairs is not None:
+                all_ps = torch.cat(
+                    (all_pairs.to(dtype=torch.int32), all_shifts.to(dtype=torch.int32)),
+                    dim=1,
+                )
+                frame_ids = torch.repeat_interleave(
+                    torch.arange(frames, device=self.device), counts_gpu,
+                )
+                flat_ij = all_pairs.to(dtype=torch.long) + (frame_ids * atoms).unsqueeze(1)
+                shifts_float = all_shifts.to(dtype=self.dtype)
+                if strained_cells is None:
+                    shift_vectors = shifts_float @ unstrained_cell
+                else:
+                    shift_vectors = torch.bmm(
+                        shifts_float.unsqueeze(1),
+                        strained_cells.index_select(0, frame_ids),
+                    ).squeeze(1)
+                all_vectors = (
+                    flat_coords.index_select(0, flat_ij[:, 1])
+                    - flat_coords.index_select(0, flat_ij[:, 0])
+                    + shift_vectors
+                ).unsqueeze(-1)
+                ps_chunks = torch.split(all_ps, counts, dim=0)
+                d_chunks = torch.split(all_vectors, counts, dim=0)
+                for system, ps_chunk, d_chunk in zip(systems, ps_chunks, d_chunks):
+                    block = mts.TensorBlock(
+                        values=d_chunk,
+                        samples=mts.Labels(
+                            self._neighbor_sample_names, ps_chunk, assume_unique=True,
+                        ),
+                        components=self._neighbor_components,
+                        properties=self._neighbor_properties,
+                    )
+                    system.add_neighbor_list(request, block)
+            else:
+                if empty_ps is None:
+                    empty_ps = torch.empty((0, 5), dtype=torch.int32, device=self.device)
+                    empty_d = flat_coords[:0].unsqueeze(-1)
+                for system in systems:
+                    block = mts.TensorBlock(
+                        values=empty_d,
+                        samples=mts.Labels(
+                            self._neighbor_sample_names, empty_ps, assume_unique=True,
+                        ),
+                        components=self._neighbor_components,
+                        properties=self._neighbor_properties,
+                    )
+                    system.add_neighbor_list(request, block)
+
     def _evaluate_tensor(self, positions):
         from ..torch_backend import TensorPESResult
 
@@ -157,27 +299,41 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
             pbc = self._pbc_tensor()
             # metatomic represents nonperiodic directions by zero lattice rows.
             # Coordinates stay unwrapped, including in partially periodic cells.
-            cell = cell * pbc[:, None]
-            cells = cell.expand(frames, 3, 3)
+            unstrained_cell = (cell * pbc[:, None]).detach()
+            topologies = (
+                self._neighbor_topologies(coordinates.detach().contiguous(), unstrained_cell, pbc)
+                if self._neighbors else ()
+            )
             strain = None
+            strained_cells = None
             if self._compute_virial:
                 strain = torch.eye(3, dtype=self.dtype, device=self.device).expand(
                     frames, 3, 3,
                 ).clone().requires_grad_(True)
                 coordinates = torch.bmm(coordinates, strain.transpose(-1, -2))
-                cells = torch.bmm(cells, strain.transpose(-1, -2))
-            systems = [
-                self._mta.System(
-                    types=self._types, positions=coordinates[i], cell=cells[i], pbc=pbc,
-                ) for i in range(frames)
-            ]
+                strained_cells = torch.bmm(
+                    unstrained_cell.expand(frames, 3, 3), strain.transpose(-1, -2),
+                )
+                systems = [
+                    self._mta.System(
+                        types=self._types, positions=coordinates[i],
+                        cell=strained_cells[i], pbc=pbc,
+                    ) for i in range(frames)
+                ]
+            else:
+                systems = [
+                    self._mta.System(
+                        types=self._types, positions=coordinates[i],
+                        cell=unstrained_cell, pbc=pbc,
+                    ) for i in range(frames)
+                ]
             for system in systems:
                 for name, value in self._inputs.items():
                     system.add_data(name, value)
-            for calculator in self._neighbors:
-                # One calculator is reused for every frame, so retain independent
-                # neighbor storage until the shared backward pass has completed.
-                calculator.add_neighbor_list(systems, copy=True)
+            if topologies:
+                self._attach_neighbor_lists(
+                    systems, coordinates, strained_cells, unstrained_cell, topologies,
+                )
             outputs = self.model(
                 systems=systems, options=self._options,
                 check_consistency=self.check_consistency,
@@ -211,5 +367,7 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
             super().close()
             self.model = None
             self._neighbors.clear()
+            self._neighbor_components = None
+            self._neighbor_properties = None
             self._inputs.clear()
             self._types = None

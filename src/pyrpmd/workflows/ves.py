@@ -14,6 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
+from ..warm_start import initial_ring
 
 from ..analysis.fes_result import FESResult, estimate_fes_uncertainty, write_fes_result
 from ..analysis.frozen_bias import frozen_bias_fes
@@ -88,7 +89,7 @@ def resolve_ves(config, system):
                  "rate", "recrossing", "collision", "outcomes"):
         if config.get(name):
             raise ValueError("VES does not combine " + name + " controls")
-    if set(config.get("reaction", {})) - {"electronic_weight"}:
+    if set(config.get("reaction", {})) - {"electronic_weight", "electronic", "electronic_weight_model"}:
         raise ValueError("VES does not use reaction controls")
     table = config.get("ves", {})
     if not isinstance(table, Mapping):
@@ -121,7 +122,7 @@ def resolve_ves(config, system):
     }
     # The core owns basis allocation, centroid, target and optimizer checks.
     bias = VESBias(cv, config["beta"], bounds, **kwargs)
-    initial = np.repeat(system.geometry[None], config["beads"], axis=0)
+    initial = initial_ring(config, system)
     bias.energy_force(initial)
     # A tensor target requires a regular D-dimensional CV density. Normalize
     # Jacobian rows so the rank decision is independent of each CV's unit.
@@ -374,7 +375,7 @@ def _sample_replica(task):
             threads=config.get("parallel", {}).get("threads_per_rank", 1), **loop_options(config))
         bias = _new_bias(cv, options, config["beta"], None if saved is None else saved["bias_state"])
         if saved is None:
-            state = State(np.repeat(system.geometry[None], config["beads"], axis=0), dynamics.sample_momenta())
+            state = State(initial_ring(config, system), dynamics.sample_momenta())
             runtime = SamplingRuntime(state, operator_checkpoint=True)
         else:
             dynamics.load_operator_state_dict(saved["operator_state"])
@@ -487,7 +488,7 @@ def _analyze(streams, config, system, output, return_data):
         "estimator": options["method"], "measure": "cv_density", "beta": config["beta"],
         "dimension": cv.dimension, "units": list(cv.units), "energy_unit": "hartree",
         "status": "finite_time_estimate" if all(stream["complete"] for stream in streams) else "partial_finite_time_estimate",
-        "converged": False, "physical_converged": False,
+        "converged": False,
         "target": options["bias_kwargs"]["target"], "bias_factor": options["bias_kwargs"]["bias_factor"],
         "basis": "tensor_product_legendre_without_constant", "orders": list(biases[0].basis.orders),
         "ranges_au": options["ranges"].tolist(), "replicas": len(streams),

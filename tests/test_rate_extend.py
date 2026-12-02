@@ -92,19 +92,21 @@ def read_json(path):
     return json.loads(Path(path).read_text())
 
 
-def file_hashes(directory):
+def file_hashes(directory, *, include_progress=True):
     directory = Path(directory)
     return {
         path.relative_to(directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in sorted(directory.rglob("*"))
         if path.is_file() and path.suffix not in (".lock", ".tmp")
+        and (include_progress or path.relative_to(directory).as_posix()
+             not in {"progress.json", "run.log.jsonl"})
     }
 
 
 def immutable_original(directory):
     return {
         name: digest for name, digest in file_hashes(directory).items()
-        if name != "results/summary.json"
+        if name not in {"results/summary.json", "progress.json", "run.log.jsonl"}
         and not name.startswith("umbrella/checkpoints/")
         and not name.startswith("extensions/")
         and name != "results/extensions.json"
@@ -225,7 +227,7 @@ def test_worker_restores_local_plugin_imports_after_root_preparation_broadcast(
         raise ReachedWorkerDispatch()
 
     monkeypatch.setattr(rate_extend, "root_call", broadcast_only)
-    monkeypatch.setattr(fes, "run_fes", sample)
+    monkeypatch.setattr(fes, "sample_umbrellas", sample)
     previous_modules = set(sys.modules)
     try:
         with pytest.raises(ReachedWorkerDispatch):
@@ -276,9 +278,10 @@ def test_mbar_extension_matches_continuous_supported_pmf_and_recrossing(tmp_path
                                          "reference": reference}, result)
 
 
-def test_same_budget_and_ordinary_resume_are_read_only(saved_run):
+def test_same_budget_and_ordinary_resume_leave_scientific_artifacts_unchanged(saved_run):
     result = extend_run(saved_run, production_steps=LONG)
-    before = file_hashes(saved_run)
+    before = file_hashes(saved_run, include_progress=False)
+    attempt = read_json(saved_run / "progress.json")["run_id"]
     with (
         patch.object(Dynamics, "step", side_effect=AssertionError("propagated an idempotent request")),
         patch.object(Dynamics, "propagate_block", side_effect=AssertionError("propagated an idempotent request")),
@@ -286,7 +289,10 @@ def test_same_budget_and_ordinary_resume_are_read_only(saved_run):
         repeated = extend_run(saved_run, production_steps=LONG)
         resumed = resume_run(saved_run)
     assert repeated == resumed == result
-    assert file_hashes(saved_run) == before
+    assert file_hashes(saved_run, include_progress=False) == before
+    status = read_json(saved_run / "progress.json")
+    assert status["run_id"] != attempt and status["status"] == "completed"
+    assert status["percent"] == 100
 
 
 def test_direct_original_resume_cannot_silently_use_an_extended_budget(saved_run, baseline):
@@ -509,7 +515,9 @@ def test_missing_committed_generation_artifact_is_not_rebuilt_or_replaced_by_old
 
 
 def test_new_unsupported_pmf_withholds_previous_rate_and_launches_no_children(saved_run, baseline, tmp_path):
-    reconstruct = fes.reconstruct_fes
+    from pyrpmd.analysis import fes as rate_analysis
+
+    reconstruct = rate_analysis.reconstruct_fes
 
     def disconnected_analysis(*args, **kwargs):
         data = reconstruct(*args, **kwargs)
@@ -521,7 +529,7 @@ def test_new_unsupported_pmf_withholds_previous_rate_and_launches_no_children(sa
 
     before = immutable_original(saved_run)
     with (
-        patch.object(fes, "reconstruct_fes", side_effect=disconnected_analysis),
+        patch.object(rate_analysis, "reconstruct_fes", side_effect=disconnected_analysis),
         patch.object(rate, "_parent_task", side_effect=AssertionError("sampled unsupported surface")),
         patch.object(rate, "_child_task", side_effect=AssertionError("launched unsupported children")),
     ):

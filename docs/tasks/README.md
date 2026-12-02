@@ -4,6 +4,13 @@ orphan: true
 
 # 独立 agent 任务卡（第四轮：对标评审后续）
 
+> **第五轮（2026-11-04）：** 新卡 T47–T52、规则 G16–G19、被退回卡片的重做条件与新的分工见
+> [第五轮任务卡](round-5.md)。第五轮第 1 波只做整合、性能和接入，不开始新的方法卡。
+
+> **C32 验证战役（2026-11-06）：** 在一台 32 核机器上用 8 个 agent、60 小时完成的按工作流测试计划
+> （车道 L0–L7、规则 C1–C14、启动器 `tools/campaign_launch.py`）见 [campaign-c32/README.md](campaign-c32/README.md)。
+> 战役只测试冻结的提交，不修改 `src/`、`native/`。
+
 更新日期：2026-11-03。基线：`main@ceee59c`（第三轮集成 #91）。
 
 本目录把 2026-11-03 对标评审（PyRPMD 与 i-PI、NQCDynamics.jl、RPMDrate/Caracal、
@@ -14,6 +21,9 @@ SHARC/Newton-X、LAMMPS/CP2K/Tinker-HP、PLUMED/infretis、TorchSim 的比较）
 
 **用法：** 交给 agent 时，同时提供本页（通用规则）和对应的卡片文件。agent 必须先完整阅读
 两者再动手。
+
+> "原生路径替换"专项任务卡（NP0–NP8，让整条轨迹尽量留在 C++）见
+> [native-path/README.md](native-path/README.md)，同样遵守本页的 G1–G15。
 
 ## 通用执行规则
 
@@ -41,7 +51,7 @@ SHARC/Newton-X、LAMMPS/CP2K/Tinker-HP、PLUMED/infretis、TorchSim 的比较）
     CPU 确定性路径上“中断后续算”必须与“不中断”逐位一致。
   - 新输入在产生任何副作用（创建输出目录、启动外部程序、计算 PES、消耗 RNG）之前完成严格校验。
   - 内部一律使用原子单位，输入输出处显式标注单位。
-  - 结果默认 `physical_converged=false`；失败、未判定的样本要保留并单独统计，不能丢弃。
+  - 结果必须保留失败和未判定的样本并单独统计，不能丢弃；收敛证据由各工作流的专用诊断提供。
 - **G6 测试。** 新增单元测试，并至少加一个端到端（CLI 或公开 API）测试。
   `python -m pytest -q -m "not campaign"` 必须全部通过；耗时长的验证标记为 `campaign`；
   可选依赖缺失时跳过而不是失败；不写依赖时序的测试（见 T21 的教训）。

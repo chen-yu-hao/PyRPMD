@@ -86,9 +86,9 @@ DISPATCH_SHA = "7934c1d7f695ce43337d11171cbad8c46ff95311490b755bf4191a56e00c0da3
 ALARM = ROOT/"benchmarks/h3/p256_complete_analysis.py"
 ALARM_SHA = "67e4e3eb1b7a7cc875fd14c74829c71be265a8171c516b7b10af5dca461d7b7e"
 INSPECTOR = ROOT/"benchmarks/h3/quantum_sampling_scheduler.py"
-INSPECTOR_SHA = "1fa4d02c5a9ed5884e81fd0de1203cec47570d9a514a512d636524583e59ed98"
+INSPECTOR_SHA = "046cc16b9e3a628aab5f41c61c764a4ef101e92999436c9b1e39de99e826bc99"
 DRIVER = ROOT/"benchmarks/h3/quantum_sampling_campaign.py"
-DRIVER_SHA = "29a70de601253ba2262fd1be3a65e65d4bc7cef26652cbe2ff2d30ccccf9df50"
+DRIVER_SHA = "5f511466ed6e200f1ecbadc4c665e0292bb392a3e0d0098761961e8d258b86b8"
 SEEDS = (211017, 211019, 211021, 211023, 211027, 211031, 211033, 211039)
 THREAD_VARIABLES = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS")
 AUTH_SCHEMA = "pyrpmd.h3.isolated300k-root-adoption.v1"
@@ -954,7 +954,7 @@ def run(adoption_path):
                     "campaign_directory": str(context["campaign"]), "protocol": prior["protocol"], "schedule": prior["schedule"],
                     "source_sha256": prior["source_sha256"], "model_sha256": prior["model_sha256"], "seeds": rows,
                     "prior_complete100000_archive": registration["archive"], "prior_snapshot_sha256": registration["prior_snapshot"]["sha256"],
-                    "physical_converged": False}
+                    }
                 completion = {"schema": COMPLETE_SCHEMA, "created_utc": now(), "production": 300000,
                     "requested_seeds": list(SEEDS), "completed_seeds": list(SEEDS), "all_owned_workers_drained": True,
                     "source_guards_unchanged": True, "prior_prefix_and_state_files_unchanged": True,
@@ -962,7 +962,7 @@ def run(adoption_path):
                     "attempt": identity(attempt/"plan.json"), "archive_ancestry": registration["archive"],
                     "worker_results": [dispatch["results"][seed]["worker_result"] for seed in SEEDS],
                     "snapshot": snapshot, "counts": counts, "scientific_analysis_performed": False,
-                    "physical_converged": False, "literature_reproduced": False, "automatic_extension": False}
+                     "literature_reproduced": False, "automatic_extension": False}
                 check(); write_new(context["campaign"]/"stage-300000.json", completion)
                 result.update(complete=True, global_completion=identity(context["campaign"]/"stage-300000.json"),
                     all_owned_workers_drained=True, all8_fixed_work_and_prefix_checks_passed=True,

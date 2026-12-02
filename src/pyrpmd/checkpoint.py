@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 
 import numpy as np
 
@@ -22,6 +23,20 @@ from . import __version__
 SCHEMA = "pyrpmd.checkpoint"
 SCHEMA_VERSION = 2
 ENVELOPE = "_pyrpmd_checkpoint"
+
+
+def _replace_checkpoint(temporary, path):
+    """Publish a checkpoint after transient Windows sharing conflicts clear."""
+    delays = (0.005, 0.01, 0.02, 0.04, 0.08)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(temporary, path)
+            return
+        except OSError as error:
+            if (os.name != "nt" or getattr(error, "winerror", None) not in (5, 32, 33)
+                    or attempt == len(delays)):
+                raise
+            time.sleep(delays[attempt])
 
 
 class CheckpointError(ValueError):
@@ -80,7 +95,7 @@ def _atomic_savez(path, kind, arrays, *, compress):
             writer(stream, **payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        _replace_checkpoint(temporary, path)
         if os.name == "posix":
             directory = os.open(path.parent, os.O_RDONLY)
             try:
@@ -131,10 +146,11 @@ def _payload_format(archive, names, *, legacy=False):
         return None
     if not isinstance(payload_format, str) or not payload_format:
         raise CheckpointError("Checkpoint payload format must be a nonempty string")
-    # PyRPMD's current workflow payloads are v1. User-defined kinds own their
-    # own version policy and can be checked with expected_kind instead.
+    # Only dRPMD parent checkpoints have a known v2 payload; all other
+    # future PyRPMD workflow versions must still fail closed.
     match = re.search(r"\.v(\d+)$", payload_format) if payload_format.startswith("PyRPMD.") else None
-    if match and int(match.group(1)) != 1:
+    if (match and int(match.group(1)) != 1
+            and payload_format != "PyRPMD.drpmd.parent-checkpoint.v2"):
         label = "legacy payload" if legacy else "checkpoint payload"
         raise CheckpointError(f"Unsupported {label} format: {payload_format}")
     return payload_format

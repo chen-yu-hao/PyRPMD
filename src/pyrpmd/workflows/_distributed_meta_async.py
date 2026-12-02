@@ -3,24 +3,21 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from pathlib import Path
-
 import numpy as np
-
-from . import _shared_metadynamics_serial as _serial
-for _name, _value in vars(_serial).items():
-    if not _name.startswith("__"):
-        globals()[_name] = _value
-
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..shared_metadynamics import AsynchronousMetadynamicsBias
-from ..walker_exchange import (
-    AsyncWalkerStore, allgather_centers, ensure_manifest, make_record, mpi_world,
-    read_committed_records, validate_record)
-
-MPI_KIND = "PyRPMD.shared-metadynamics.mpi.v1"
-ASYNC_KIND = "PyRPMD.shared-metadynamics.async-walker.v1"
+from ..bias import CompositeBias
+from ..checkpoint import atomic_savez
+from ..dynamics import Dynamics, State
+from ..potentials import make_potential
+from ..propagation import loop_options
+from ..units import parse_quantity
+from ..walker_exchange import AsyncWalkerStore, make_record
+from .common import _fingerprint
+from .metadynamics import resolve_metadynamics, resolve_walls
+from .shared_metadynamics import ASYNC_KIND, validate_shared
+from ..warm_start import initial_ring
+from .biased_sampling import supersede_failure
+from ._walker_failures import walker_failure_path, record_async_checkpoint_failure
 
 from ._distributed_meta_async_io import (
     _async_identity, _async_path, _collect_async, _new_async_bias,
@@ -30,12 +27,13 @@ def _run_async(config, system, output, *, return_data=False):
     cv, _, options = resolve_metadynamics(config, system)
     checked = copy.deepcopy(config)
     checked["parallel"] = {}
-    walkers = _serial.validate_shared(checked, options)
+    walkers = validate_shared(checked, options)
     walker = _async_identity(config)
     checkpoint = _async_path(output, walker)
     restored = (_read_async_walker(config, system, output, walker, cv, options)
                 if checkpoint.exists() else None)
     provider = make_potential(config["potential"], system)
+    dynamics = None
     try:
         dynamics = Dynamics(
             provider, system.masses, config["beta"], config["beads"],
@@ -46,7 +44,7 @@ def _run_async(config, system, output, *, return_data=False):
             fixed_atoms=system.fixed_atoms, fixed_positions=system.geometry,
             **loop_options(config))
         if restored is None:
-            state = State(np.repeat(system.geometry[None], config["beads"], axis=0),
+            state = State(initial_ring(config, system),
                           dynamics.sample_momenta())
             bias, elapsed = _new_async_bias(cv, config, options), 0
             saved = {"samples": [], "sample_steps": [], "sample_bias": [],
@@ -164,6 +162,9 @@ def _run_async(config, system, output, *, return_data=False):
             save()
         # The last finishing process performs aggregate analysis. Earlier
         # finishers return an honest pending status without waiting for peers.
+        supersede_failure(
+            walker_failure_path(output, "metadynamics", "async-files", walker),
+            checkpoint=checkpoint, elapsed_steps=elapsed)
         if all(_async_path(output, index).exists() for index in range(walkers)):
             streams = [_read_async_walker(
                 config, system, output, index, cv, options) for index in range(walkers)]
@@ -173,8 +174,13 @@ def _run_async(config, system, output, *, return_data=False):
                     config, system, output, cv, options, return_data=return_data)
         return {"task": "metadynamics", "status": "walker_complete_pending_merge",
                 "walkers_mode": "async-files", "walker": walker,
-                "checkpoint": str(checkpoint), "physical_converged": False,
+                "checkpoint": str(checkpoint),
                 "converged": False}
+    except Exception as error:
+        record_async_checkpoint_failure(
+            output, "metadynamics", walker, dynamics, cv, error,
+            options=options, checkpoint=checkpoint)
+        raise
     finally:
         if hasattr(provider, "close"):
             provider.close()

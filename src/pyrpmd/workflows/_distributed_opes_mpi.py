@@ -3,22 +3,19 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from pathlib import Path
-
 import numpy as np
-
-from . import _opes_serial as _serial
-for _name, _value in vars(_serial).items():
-    if not _name.startswith("__"):
-        globals()[_name] = _value
-
-from ..analysis.fes_result import FESResult, write_fes_result
-from ..checkpoint import load_checkpoint
-from ..opes import SharedOPESBias
-from ..walker_exchange import (
-    AsyncWalkerStore, allgather_centers, ensure_manifest, make_record, mpi_world,
-    read_committed_records, validate_record)
+from ..checkpoint import atomic_savez, load_checkpoint
+from ..dynamics import Dynamics, State
+from ..parallel import make_task_potential
+from ..propagation import loop_options
+from ..walker_exchange import allgather_centers, mpi_world
+from .common import fingerprint_matches
+from .sampling import checkpoint_cv_config
+from .opes import resolve_opes, _distributed_fes_sampler as fes_sampler
+from ..warm_start import initial_ring
+from .biased_sampling import supersede_failure
+from ._walker_failures import record_walker_failure, walker_failure_path
 
 MPI_KIND = "PyRPMD.shared-opes.mpi.v1"
 ASYNC_KIND = "PyRPMD.shared-opes.async-walker.v1"
@@ -130,7 +127,7 @@ def _run_mpi(config, system, output, *, return_data=False):
             threads=config.get("parallel", {}).get("threads_per_rank", 1),
             **loop_options(config))
         if restored is None:
-            state = State(np.repeat(system.geometry[None], config["beads"], axis=0),
+            state = State(initial_ring(config, system),
                           dynamics.sample_momenta())
             bias = _new_shared_bias(cv, options, config["beta"], walkers)
             elapsed = 0
@@ -211,8 +208,15 @@ def _run_mpi(config, system, output, *, return_data=False):
                 if old_operator is not None:
                     dynamics.load_operator_state_dict(old_operator)
                 save()
-                raise RuntimeError("MPI OPES walker failed: " + "; ".join(
+                failure = RuntimeError("MPI OPES walker failed: " + "; ".join(
                     error for error in errors if error is not None))
+                record_walker_failure(
+                    output, "opes", "mpi-sync", rank, dynamics, cv, failure,
+                    state=state, elapsed=elapsed,
+                    samples=[row[rank] for row in saved["samples"]] if rank == 0 else [],
+                    options=options, checkpoint=checkpoint,
+                    bias_state=lambda: {"kernel_count": len(bias.state_dict()["centers"])})
+                raise failure
             if record:
                 values = np.asarray(comm.allgather(value), dtype=np.float64)
                 observations = np.asarray(comm.allgather(observed), dtype=np.float64)
@@ -230,6 +234,11 @@ def _run_mpi(config, system, output, *, return_data=False):
             if elapsed % config.get("output", {}).get("checkpoint_steps", 1000) == 0:
                 save()
         save()
+        _root_collective(
+            comm, lambda: [supersede_failure(
+                walker_failure_path(output, "opes", "mpi-sync", index),
+                checkpoint=checkpoint, elapsed_steps=elapsed) for index in range(walkers)],
+            "opes failure recovery record")
         return _root_collective(
             comm, lambda: _analyze_shared(
                 bias, saved["samples"], config, system, output, options,
@@ -253,3 +262,5 @@ def reanalyze_mpi(config, system, output, cv, options, *, return_data=False):
         mode="mpi-sync", checkpoint_files=[_mpi_path(output)],
         complete=restored["elapsed"] == options["neq"] + options["nprod"],
         return_data=return_data)
+
+

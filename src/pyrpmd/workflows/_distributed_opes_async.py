@@ -3,22 +3,17 @@ from __future__ import annotations
 
 import copy
 import json
-import os
 from pathlib import Path
-
 import numpy as np
-
-from . import _opes_serial as _serial
-for _name, _value in vars(_serial).items():
-    if not _name.startswith("__"):
-        globals()[_name] = _value
-
-from ..analysis.fes_result import FESResult, write_fes_result
-from ..checkpoint import load_checkpoint
-from ..opes import SharedOPESBias
-from ..walker_exchange import (
-    AsyncWalkerStore, allgather_centers, ensure_manifest, make_record, mpi_world,
-    read_committed_records, validate_record)
+from ..checkpoint import atomic_savez
+from ..dynamics import Dynamics, State
+from ..parallel import make_task_potential
+from ..propagation import loop_options
+from ..walker_exchange import AsyncWalkerStore, make_record
+from .opes import resolve_opes, _distributed_fes_sampler as fes_sampler
+from ..warm_start import initial_ring
+from .biased_sampling import supersede_failure
+from ._walker_failures import walker_failure_path, record_async_checkpoint_failure
 
 MPI_KIND = "PyRPMD.shared-opes.mpi.v1"
 ASYNC_KIND = "PyRPMD.shared-opes.async-walker.v1"
@@ -38,6 +33,7 @@ def _run_async(config, system, output, *, return_data=False):
     restored = (_read_async(config, system, output, walker, cv, options)
                 if checkpoint.exists() else None)
     provider = make_task_potential(config["potential"], system)
+    dynamics = None
     try:
         dynamics = Dynamics(
             provider, system.masses, config["beta"], config["beads"],
@@ -47,7 +43,7 @@ def _run_async(config, system, output, *, return_data=False):
             threads=config.get("parallel", {}).get("threads_per_rank", 1),
             **loop_options(config))
         if restored is None:
-            state = State(np.repeat(system.geometry[None], config["beads"], axis=0),
+            state = State(initial_ring(config, system),
                           dynamics.sample_momenta())
             bias = _new_shared_bias(cv, options, config["beta"], walkers)
             elapsed = 0
@@ -161,6 +157,9 @@ def _run_async(config, system, output, *, return_data=False):
                     save()
             bias.merge_records(exchange.poll().records)
             save()
+        supersede_failure(
+            walker_failure_path(output, "opes", "async-files", walker),
+            checkpoint=checkpoint, elapsed_steps=elapsed)
         if all(_async_path(output, index).exists() for index in range(walkers)):
             streams = [_read_async(config, system, output, index, cv, options)
                        for index in range(walkers)]
@@ -170,8 +169,12 @@ def _run_async(config, system, output, *, return_data=False):
                     config, system, output, cv, options, return_data=return_data)
         return {"task": "opes", "status": "walker_complete_pending_merge",
                 "walkers_mode": "async-files", "walker": walker,
-                "checkpoint": str(checkpoint), "converged": False,
-                "physical_converged": False}
+                "checkpoint": str(checkpoint), "converged": False}
+    except Exception as error:
+        record_async_checkpoint_failure(
+            output, "opes", walker, dynamics, cv, error,
+            options=options, checkpoint=checkpoint)
+        raise
     finally:
         if hasattr(provider, "close"):
             provider.close()
