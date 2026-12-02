@@ -196,16 +196,76 @@ class OPESBias:
     def _kernel(self, values, centers, *, gradient=False, sigmas=None):
         if not self.adaptive_sigma:
             return self._fixed_kernel(values, centers, gradient=gradient)
-        sigmas = self._sigmas if sigmas is None else sigmas
+        sigmas = self._sigmas if sigmas is None else np.asarray(sigmas, float)
         if np.shape(sigmas) != np.shape(centers):
             raise ValueError("adaptive OPES kernel widths must match centers")
-        logs = np.empty(values.shape[:-1] + (len(centers),))
-        scores = np.empty(logs.shape + (self.cv.dimension,)) if gradient else None
-        for index, (center, width) in enumerate(zip(centers, sigmas)):
-            local, derivative = self._fixed_kernel(values, center[None], gradient=gradient, sigma=width)
-            logs[..., index] = local[..., 0]
-            if gradient:
-                scores[..., index, :] = derivative[..., 0, :]
+        if len(centers) == 0:
+            logs = np.zeros(values.shape[:-1] + (0,))
+            scores = np.empty(logs.shape + (self.cv.dimension,)) if gradient else None
+            return logs, scores
+        with np.errstate(over="ignore"):
+            delta = values[..., None, :] - centers
+        logs = np.zeros(delta.shape[:-1])
+        scores = np.empty_like(delta) if gradient else None
+        for j, period in enumerate(self.periods):
+            s = sigmas[:, j]
+            if period is None:
+                d = delta[..., j]
+                with np.errstate(over="ignore"):
+                    logs += -0.5 * (d / s)**2 - np.log(np.sqrt(2 * np.pi) * s)
+                if gradient:
+                    scores[..., j] = -d / s**2
+                continue
+            d = np.remainder(values[..., None, j], period) - np.remainder(centers[:, j], period)
+            d = np.where(d > period / 2, d - period, np.where(d < -period / 2, d + period, d))
+            ratios = s / period
+            mask_uniform = ratios >= 2
+            if np.any(mask_uniform):
+                logs[..., mask_uniform] -= np.log(period)
+                if gradient:
+                    scores[..., mask_uniform, j] = 0.0
+            mask_poisson = (ratios >= 0.2) & ~mask_uniform
+            if np.any(mask_poisson):
+                r_sub = ratios[mask_poisson]
+                d_sub = d[..., mask_poisson]
+                counts = np.maximum(
+                    1, np.ceil(np.sqrt(72.0) / (2 * np.pi * r_sub)).astype(np.int64))
+                max_count = int(counts.max())
+                modes = np.arange(1, max_count + 1, dtype=float)
+                active = modes <= counts[:, None]
+                coeff = np.where(
+                    active, np.exp(-0.5 * (2 * np.pi * r_sub[:, None] * modes)**2), 0.0)
+                phase = d_sub[..., None] * (2 * np.pi / period) * modes
+                numerator = 1 + 2 * np.sum(coeff * np.cos(phase), axis=-1)
+                logs[..., mask_poisson] += np.log(numerator) - np.log(period)
+                if gradient:
+                    scores[..., mask_poisson, j] = (
+                        -2 * (2 * np.pi / period)
+                        * np.sum(coeff * modes * np.sin(phase), axis=-1) / numerator
+                    )
+            mask_images = ratios < 0.2
+            if np.any(mask_images):
+                r_sub = ratios[mask_images]
+                s_sub = s[mask_images]
+                d_sub = d[..., mask_images]
+                counts = np.ceil(8.5 * r_sub).astype(np.int64) + 1
+                max_count = int(counts.max())
+                offsets = np.arange(-max_count, max_count + 1)
+                valid_images = np.abs(offsets) <= counts[:, None]
+                shifts = d_sub[..., None] + offsets * period
+                with np.errstate(over="ignore"):
+                    image_logs = np.where(
+                        valid_images, -0.5 * (shifts / s_sub[:, None])**2, -np.inf)
+                combined = logsumexp(image_logs, axis=-1)
+                logs[..., mask_images] += combined - np.log(np.sqrt(2 * np.pi) * s_sub)
+                if gradient:
+                    with np.errstate(invalid="ignore", over="ignore"):
+                        weights = np.exp(image_logs - combined[..., None])
+                        products = np.zeros_like(shifts)
+                        np.multiply(
+                            weights, -shifts / s_sub[:, None]**2,
+                            out=products, where=weights > 0)
+                    scores[..., mask_images, j] = np.sum(products, axis=-1)
         return logs, scores
 
     def _adapt(self, center, weights):

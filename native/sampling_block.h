@@ -103,9 +103,13 @@ static PyObject* advance_sampling(PyObject*,PyObject* args) {
         auto* states_obj=PyDict_GetItemString(spec,"energy_states");
         if(states_obj && states_obj!=Py_None)
             energy_states=std::make_unique<Buffer>(states_obj,product(product(steps,2*S),sizeof(double)),"d",true);
+        std::unique_ptr<Buffer> final_potential;
+        auto* final_pot_obj=PyDict_GetItemString(spec,"final_potential_energies");
+        if(final_pot_obj && final_pot_obj!=Py_None)
+            final_potential=std::make_unique<Buffer>(final_pot_obj,product(2,sizeof(double)),"d",true);
         const Buffer* buffers[]={&q,&p,&noise,&decay,&amplitude,&mask,&records,
-                                 step_energies.get(),energy_states.get()};
-        for(int i=0;i<9;++i)for(int j=i+1;j<9;++j)
+                                 step_energies.get(),energy_states.get(),final_potential.get()};
+        for(int i=0;i<10;++i)for(int j=i+1;j<10;++j)
             if(buffers[i]&&buffers[j]&&overlap(*buffers[i],*buffers[j]))
                 throw std::invalid_argument("native sampling buffers must not overlap");
 
@@ -147,6 +151,8 @@ static PyObject* advance_sampling(PyObject*,PyObject* args) {
         std::string failure;
         Py_ssize_t completed=0,written=0;
         double bias_energy=0.;
+        double last_pot_energy=std::numeric_limits<double>::quiet_NaN();
+        double last_bias_energy=0.;
         const double* shared_point=nullptr;
         auto evaluate=[&](const double* x){
             shared_point=nullptr;
@@ -231,10 +237,18 @@ static PyObject* advance_sampling(PyObject*,PyObject* args) {
                         std::copy(tq,tq+S,snapshot);
                         std::copy(tp,tp+S,snapshot+S);
                     }
+                    if(final_potential){
+                        last_pot_energy=numpy_sum(pes.energies.data(),static_cast<Py_ssize_t>(pes.energies.size()));
+                        last_bias_energy=bias_energy;
+                    }
                     std::swap(cq,tq);std::swap(cp,tp);
                     ++completed;if(observed[step])++written;clock=next_clock;
                     force_valid=bool(reuse_forces);
                 } catch(const std::exception& e){failure=e.what();break;}
+            }
+            if(final_potential && completed){
+                final_potential->doubles()[0]=last_pot_energy;
+                final_potential->doubles()[1]=last_bias_energy;
             }
             if(cq!=q.doubles()){std::copy(cq,cq+S,q.doubles());std::copy(cp,cp+S,p.doubles());}
         }
