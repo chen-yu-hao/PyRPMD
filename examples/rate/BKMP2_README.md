@@ -18,6 +18,11 @@ pyrpmd analyze runs/bkmp2-pilot
 pyrpmd validate examples/rate/bkmp2_production.inp --check-pes
 pyrpmd run examples/rate/bkmp2_production.inp --output runs/bkmp2-production
 pyrpmd analyze runs/bkmp2-production
+# Or use the automatic AUS + recrossing controller (beta):
+pyrpmd validate examples/rate/bkmp2_auto.inp --check-pes
+pyrpmd run examples/rate/bkmp2_auto.inp --output runs/bkmp2-auto
+pyrpmd status runs/bkmp2-auto
+pyrpmd report runs/bkmp2-auto
 ```
 
 No BKMP2 source or binary is redistributed here. The build downloads an
