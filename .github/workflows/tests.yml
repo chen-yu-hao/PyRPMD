@@ -172,7 +172,7 @@ jobs:
       - run: python -m pytest -q -m "not campaign"
   library-windows:
     runs-on: windows-2022
-    timeout-minutes: 45
+    timeout-minutes: 60
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'

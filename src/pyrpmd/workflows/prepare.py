@@ -523,7 +523,12 @@ def prepare_rate(config, system, potential=None, numerical=False):
         if len(candidates) == 2 and _same_channel(
             fragments[0], fragments[1], system.symbols, bonds[0], bonds[1], system.masses,
         ):
-            candidates = candidates[:1]
+            candidates = [
+                min(
+                    candidates,
+                    key=lambda c: (c["fragments"], c["forming_bonds"], c["breaking_bonds"]),
+                )
+            ]
             diagnostics.append(
                 "Permutation-equivalent forward/reverse reactant identities: canonical direction selected."
             )

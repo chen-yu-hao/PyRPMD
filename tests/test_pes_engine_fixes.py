@@ -326,15 +326,34 @@ def test_propagation_error_propagates_across_process_pool_executor(
 # ===========================================================================
 
 
-def test_prepare_rejects_non_pip_permutation_on_toy_exchange():
+def test_prepare_rejects_non_pip_permutation_on_toy_exchange(monkeypatch):
     spec = JobSpec.from_file(EXAMPLES / "automatic.inp")
     config, system = spec.resolve()
     prepared = prepare_rate(config, system, numerical=True)
     assert prepared["ready"] is True
+    assert prepared["reaction"]["fragments"] == [[0], [1, 2]]
     assert "equivalent_paths" not in prepared["reaction"]
     assert any(
         "excluded" in line.lower() and "[0, 2, 1]" in line and "permutation invariance" in line.lower()
         for line in prepared["diagnostics"]
+    )
+    # Canonical direction selection must be invariant to LAPACK eigh eigenvector sign.
+    orig_eigh = np.linalg.eigh
+
+    def flipped_eigh(a, *args, **kwargs):
+        vals, vecs = orig_eigh(a, *args, **kwargs)
+        return vals, -vecs
+
+    monkeypatch.setattr(np.linalg, "eigh", flipped_eigh)
+    prepared_flipped = prepare_rate(copy.deepcopy(config), system, numerical=True)
+    assert prepared_flipped["ready"] is True
+    assert prepared_flipped["reaction"]["fragments"] == prepared["reaction"]["fragments"]
+    assert prepared_flipped["reaction"]["forming_bonds"] == prepared["reaction"]["forming_bonds"]
+    assert prepared_flipped["reaction"]["breaking_bonds"] == prepared["reaction"]["breaking_bonds"]
+    assert "equivalent_paths" not in prepared_flipped["reaction"]
+    assert any(
+        "excluded" in line.lower() and "[0, 2, 1]" in line and "permutation invariance" in line.lower()
+        for line in prepared_flipped["diagnostics"]
     )
 
 
