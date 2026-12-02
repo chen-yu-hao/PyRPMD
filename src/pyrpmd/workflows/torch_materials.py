@@ -274,12 +274,15 @@ def _runtime(device, options):
 
 
 def _engines(potential, config, system, options):
-    from ..torch_backend import TorchDynamics
+    from ..torch_backend import TorchDynamics, TorchPES, TorchRPCTerm, TorchSplitPotential
     seed = checked_integer(config.get("seed", 0), "seed", 0)
     seeds = [int(np.random.SeedSequence([seed, 1306, stream]).generate_state(1, dtype=np.uint64)[0])
              for stream in (0, 1)]
+    if isinstance(potential, TorchPES):
+        potential = TorchSplitPotential([TorchRPCTerm(potential, config["beads"])])
     common = dict(potential=potential, masses=system.masses, beta=config["beta"],
-                  nbeads=config["beads"], normal_mode_layout=options["normal_mode_layout"])
+                  nbeads=config["beads"], normal_mode_layout=options["normal_mode_layout"],
+                  reuse_endpoint_forces=True)
     sampler = TorchDynamics(**common, dt=options["sample_dt"], integrator="cayley-bcocb",
                             thermostat="pile-l", gamma_centroid=options["gamma_centroid"], seed=seeds[0])
     production = TorchDynamics(**common, dt=options["production_dt"],
@@ -287,12 +290,9 @@ def _engines(potential, config, system, options):
     return sampler, production
 
 
-def tensor_observables(state, dynamics):
-    """Quantum estimators and reduced transport records, all still on device."""
+def _tensor_observables_from_result(q, p, result, dynamics):
     import torch
-    q, p = state.q, state.p
     beads, atoms = q.shape[1:3]
-    result = dynamics.potential.evaluate_tensor(q)
     mass = dynamics._mass
     offsets = q - q.mean(dim=1, keepdim=True)
     dq = q - torch.roll(q, -1, dims=1)
@@ -307,24 +307,58 @@ def tensor_observables(state, dynamics):
                 observables=values, radii_gyration_squared=radii)
 
 
-def _record(state, dynamics, writers):
+def tensor_observables(state, dynamics):
+    """Quantum estimators and reduced transport records, all still on device."""
+    cached = state._get_pes_cache(
+        potential=dynamics.potential, bias=None, require_bias_match=False
+    )
+    if cached is not None and cached["physical"] is not None:
+        result = cached["physical"]
+    else:
+        result = dynamics.potential.evaluate_tensor(state.q)
+        if not dynamics.potential.slow and dynamics.bias is None:
+            cloned = dynamics._clone_result(result)
+            state._set_pes_cache(
+                potential=dynamics.potential,
+                bias=None,
+                physical=cloned,
+                fast_physical=cloned,
+                fast_total=cloned,
+                slow=None,
+            )
+    return _tensor_observables_from_result(state.q, state.p, result, dynamics)
+
+
+def _pack_observables(values):
     import torch
+    names = tuple(values)
+    shapes = {name: value.shape[1:] for name, value in values.items()}
+    packed = torch.cat([values[name].flatten(start_dim=1) for name in names], dim=1)
+    return names, shapes, packed
+
+
+def _write_packed_frames(steps, packed_np, names, shapes, writers):
+    if not np.isfinite(packed_np).all():
+        raise FloatingPointError("nonfinite Torch materials observable")
+    for frame_idx, step_value in enumerate(steps):
+        frame = packed_np[frame_idx]
+        start = 0
+        records = {"sample_steps": np.full(len(writers), step_value, dtype=np.int64)}
+        for name in names:
+            size = int(np.prod(shapes[name]))
+            records[name] = frame[:, start:start + size].reshape(len(writers), *shapes[name])
+            start += size
+        for replica, writer in enumerate(writers):
+            writer.append({name: value[replica] for name, value in records.items()})
+
+
+def _record(state, dynamics, writers):
     values = tensor_observables(state, dynamics)
     # One transfer of the reduced batch per observation, not B*P transfers of
     # atomic positions/forces. Full q,p stay on the selected device.
-    names = tuple(values)
-    shapes = {name: value.shape[1:] for name, value in values.items()}
-    packed = torch.cat([values[name].flatten(start_dim=1) for name in names], dim=1).detach().cpu().numpy()
-    if not np.isfinite(packed).all():
-        raise FloatingPointError("nonfinite Torch materials observable")
-    start = 0
-    records = {"sample_steps": np.full(len(writers), state.step, dtype=np.int64)}
-    for name in names:
-        size = int(np.prod(shapes[name]))
-        records[name] = packed[:, start:start + size].reshape(len(writers), *shapes[name])
-        start += size
-    for replica, writer in enumerate(writers):
-        writer.append({name: value[replica] for name, value in records.items()})
+    names, shapes, packed = _pack_observables(values)
+    packed_np = packed.detach().cpu().numpy()[None]
+    _write_packed_frames((state.step,), packed_np, names, shapes, writers)
 
 
 def _save(config, system, output, state, sampler, production, started, writers, runtime, sources):
@@ -391,13 +425,40 @@ def _run_batch(config, system, output, options, *, saved=None, materialize=False
                        (state.step // options["checkpoint_steps"] + 1) * options["checkpoint_steps"])
             if equilibrating:
                 stop = min(stop, options["neq"])
+                engine.propagate(state, stop - state.step)
+                state.time = _time(state.step, options)  # Independent of block partition.
             else:
-                next_sample = options["neq"] + ((state.step - options["neq"]) // options["interval"] + 1) * options["interval"]
-                stop = min(stop, next_sample)
-            engine.propagate(state, stop - state.step)
-            state.time = _time(state.step, options)  # Independent of block partition.
-            if started and (state.step - options["neq"]) % options["interval"] == 0:
-                _record(state, sampler, writers)
+                max_span = 256 * options["interval"]
+                stop = min(stop, state.step + max_span)
+                block_start = state.step
+                steps = stop - block_start
+                interval = options["interval"]
+                first_offset = interval - ((block_start - options["neq"]) % interval)
+                observe_offsets = set(range(first_offset, steps + 1, interval)) if started else set()
+                buffered_steps = []
+                buffered_tensors = []
+                meta = [None, None]
+
+                def _observe_step(local_step, q_now, p_now, phys_res, _tot_res):
+                    if local_step not in observe_offsets:
+                        return None
+                    vals = _tensor_observables_from_result(q_now, p_now, phys_res, sampler)
+                    names, shapes, packed = _pack_observables(vals)
+                    meta[0], meta[1] = names, shapes
+                    buffered_steps.append(block_start + local_step)
+                    buffered_tensors.append(packed)
+                    return torch.isfinite(packed).all()
+
+                if observe_offsets:
+                    engine._step_observer = _observe_step
+                try:
+                    engine.propagate(state, steps)
+                finally:
+                    engine._step_observer = None
+                state.time = _time(state.step, options)  # Independent of block partition.
+                if buffered_tensors:
+                    packed_np = torch.stack(buffered_tensors, dim=0).detach().cpu().numpy()
+                    _write_packed_frames(buffered_steps, packed_np, meta[0], meta[1], writers)
             if state.step == total or state.step % options["checkpoint_steps"] == 0:
                 commit()
         return _read_batch(config, system, output, options, analysis=True, materialize=materialize)

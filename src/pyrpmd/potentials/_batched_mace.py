@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from importlib.metadata import version
+import math
 from pathlib import Path
 
 import numpy as np
@@ -11,6 +12,11 @@ from ..system import _Z
 from ._batched_ml_base import _TensorBatchPotential, _optional
 from .base import PotentialError
 from .python import BOHR_ANGSTROM, EV_HARTREE
+
+
+_BATCHED_NL_MAX_ATOMS = 1024
+_BATCHED_NL_MAX_SHIFTS = 27
+_BATCHED_NL_MAX_PAIRS = 1_048_576
 
 
 class MACEBatchedPotential(_TensorBatchPotential):
@@ -73,6 +79,12 @@ class MACEBatchedPotential(_TensorBatchPotential):
         self._neighbors = neighbors.NeighborList(self.cutoff, full_list=True, sorted=True,
                                                 algorithm="cell_list", skin=0.0)
         self._batch_cache = {}
+        self._nl_cache_cell = None
+        self._nl_cache_pbc = None
+        self._nl_cache_natoms = -1
+        self._nl_plan = None
+        self._eye_cache = None
+        self._force_neighbor_backend = "auto"
         self.metadata.update(
             model_version=version("mace-torch"),
             head=self.head,
@@ -96,9 +108,319 @@ class MACEBatchedPotential(_TensorBatchPotential):
             self._batch_cache[frames] = template
         return dict(template)
 
+    def _eye_mask(self, atoms):
+        if self._eye_cache is None or self._eye_cache.shape[-1] != atoms:
+            self._eye_cache = self.torch.eye(
+                atoms, dtype=self.torch.bool, device=self.device
+            ).unsqueeze(0)
+        return self._eye_cache
+
+    def _resolve_batched_nl(self, cell, flags):
+        atoms = len(self.symbols)
+        if (self._nl_plan is not None
+                and self._nl_cache_cell is cell
+                and self._nl_cache_pbc is flags
+                and self._nl_cache_natoms == atoms):
+            return self._nl_plan
+        torch = self.torch
+        pbc_flags = tuple(bool(x) for x in self.pbc)
+        if atoms > _BATCHED_NL_MAX_ATOMS:
+            plan = {"eligible": False}
+        elif not any(pbc_flags):
+            plan = {"eligible": True, "mode": "non_pbc"}
+        elif self.cell is None:
+            plan = {"eligible": False}
+        else:
+            cell_ang = np.asarray(self.cell, dtype=np.float64) / self.length_factor
+            det = float(np.linalg.det(cell_ang))
+            if not np.isfinite(det) or abs(det) <= 1e-12:
+                plan = {"eligible": False}
+            else:
+                inv_cell_np = np.linalg.inv(cell_ang)
+                col_norms = np.linalg.norm(inv_cell_np, axis=0)
+                # Cauchy-Schwarz exact sufficient shift bound for centered
+                # minimum-image fractional differences in [-0.5, 0.5] on any
+                # triclinic cell (with 1e-5 margin for float32 rounding).
+                bounds = tuple(
+                    int(math.floor(self.cutoff * col_norms[d] + 0.5 + 1e-5))
+                    if pbc_flags[d] else 0
+                    for d in range(3)
+                )
+                num_shifts = (2 * bounds[0] + 1) * (2 * bounds[1] + 1) * (2 * bounds[2] + 1)
+                if num_shifts > _BATCHED_NL_MAX_SHIFTS:
+                    plan = {"eligible": False}
+                elif num_shifts > 1 and atoms * atoms * num_shifts > _BATCHED_NL_MAX_PAIRS:
+                    plan = {"eligible": False}
+                else:
+                    diag = np.diag(cell_ang)
+                    is_ortho = bool(np.allclose(cell_ang - np.diag(diag), 0.0, atol=1e-14))
+                    inv_cell = torch.tensor(inv_cell_np, dtype=self.dtype, device=self.device)
+                    cell_scale = float(np.max(np.linalg.norm(cell_ang, axis=1)))
+                    if num_shifts == 1:
+                        plan = {
+                            "eligible": True,
+                            "mode": "pbc_mic",
+                            "is_ortho": is_ortho,
+                            "inv_cell": inv_cell,
+                            "pbc_flags": pbc_flags,
+                            "cell_scale": cell_scale,
+                        }
+                        if is_ortho:
+                            inv_l_np = np.array(
+                                [1.0 / diag[d] if pbc_flags[d] else 0.0 for d in range(3)],
+                                dtype=np.float64,
+                            )
+                            plan["diag_L"] = torch.tensor(diag, dtype=self.dtype, device=self.device)
+                            plan["inv_L"] = torch.tensor(inv_l_np, dtype=self.dtype, device=self.device)
+                            plan["diag_L_f32"] = torch.tensor(diag, dtype=torch.float32, device=self.device)
+                            plan["inv_L_f32"] = torch.tensor(inv_l_np, dtype=torch.float32, device=self.device)
+                        else:
+                            plan["cell_f32"] = cell.to(dtype=torch.float32)
+                            plan["inv_cell_f32"] = torch.tensor(inv_cell_np, dtype=torch.float32, device=self.device)
+                    else:
+                        k_grid_np = np.array(
+                            [(sx, sy, sz)
+                             for sx in range(-bounds[0], bounds[0] + 1)
+                             for sy in range(-bounds[1], bounds[1] + 1)
+                             for sz in range(-bounds[2], bounds[2] + 1)],
+                            dtype=np.int64,
+                        )
+                        zero_k_idx = int(np.where((k_grid_np == 0).all(axis=1))[0][0])
+                        k_grid = torch.tensor(k_grid_np, dtype=torch.int64, device=self.device)
+                        k_cart = k_grid.to(dtype=self.dtype) @ cell
+                        plan = {
+                            "eligible": True,
+                            "mode": "pbc_multi",
+                            "inv_cell": inv_cell,
+                            "k_grid": k_grid,
+                            "k_cart": k_cart,
+                            "zero_k_idx": zero_k_idx,
+                        }
+        self._nl_cache_cell = cell
+        self._nl_cache_pbc = flags
+        self._nl_cache_natoms = atoms
+        self._nl_plan = plan
+        return plan
+
+    def _should_use_batched_nl(self, plan):
+        mode = self._force_neighbor_backend
+        if mode == "vesin":
+            return False
+        if mode == "batched":
+            return bool(plan["eligible"])
+        return self.device.type == "cuda" and bool(plan["eligible"])
+
+    def _batched_neighbors(self, positions, cell, flags, plan):
+        """Vectorized device-resident batched neighbor list (exact vs vesin)."""
+        torch = self.torch
+        frames, atoms, _ = positions.shape
+        dtype, device = self.dtype, self.device
+        cutoff = self.cutoff
+        cutoff_sq = cutoff * cutoff
+        mode = plan["mode"]
+
+        with torch.no_grad():
+            if mode == "non_pbc":
+                if atoms <= 1:
+                    empty_idx = torch.empty((2, 0), dtype=torch.long, device=device)
+                    empty_s = torch.empty((0, 3), dtype=dtype, device=device)
+                    return empty_idx, empty_s, empty_s.clone()
+                eye = self._eye_mask(atoms)
+                chunk_b = max(1, min(frames, _BATCHED_NL_MAX_PAIRS // (atoms * atoms)))
+                edge_chunks = []
+                for start in range(0, frames, chunk_b):
+                    pos = positions[start:start + chunk_b]
+                    if atoms <= 128:
+                        diff = pos[:, None, :, :] - pos[:, :, None, :]
+                        mask = ((diff * diff).sum(dim=-1) < cutoff_sq) & (~eye)
+                    else:
+                        dist = torch.cdist(pos, pos, compute_mode="donot_use_mm_for_euclid_dist")
+                        mask = (dist < cutoff) & (~eye)
+                    idx = torch.nonzero(mask)
+                    offset = (idx[:, 0] + start) * atoms
+                    edge_chunks.append(torch.stack((offset + idx[:, 1], offset + idx[:, 2]), dim=0))
+                edge_index = (edge_chunks[0] if len(edge_chunks) == 1
+                              else torch.cat(edge_chunks, dim=1)).contiguous()
+                zeros = torch.zeros((edge_index.shape[1], 3), dtype=dtype, device=device)
+                return edge_index, zeros, zeros.clone()
+
+            if mode == "pbc_mic":
+                if atoms <= 1:
+                    empty_idx = torch.empty((2, 0), dtype=torch.long, device=device)
+                    empty_s = torch.empty((0, 3), dtype=dtype, device=device)
+                    return empty_idx, empty_s, empty_s.clone()
+                eye = self._eye_mask(atoms)
+                pbc_flags = plan["pbc_flags"]
+                use_f32_screen = (dtype == torch.float64 and atoms >= 128)
+                screen_dtype = torch.float32 if use_f32_screen else dtype
+                cutoff_coarse = (cutoff + max(1e-3, 1e-3 * plan["cell_scale"])
+                                 if use_f32_screen else cutoff)
+                cutoff_coarse_sq = cutoff_coarse * cutoff_coarse
+                edge_chunks, shift_chunks = [], []
+                if plan["is_ortho"]:
+                    diag_l, inv_l = plan["diag_L"], plan["inv_L"]
+                    scaled = positions * inv_l
+                    wrap_int = torch.where(flags, torch.floor(scaled), torch.zeros_like(scaled)).to(torch.int64)
+                    wrapped_pos = positions - wrap_int.to(dtype=dtype) * diag_l
+                    wp_screen = wrapped_pos.to(dtype=screen_dtype) if use_f32_screen else wrapped_pos
+                    diag_s = plan["diag_L_f32"] if use_f32_screen else diag_l
+                    inv_s = plan["inv_L_f32"] if use_f32_screen else inv_l
+                    # Per-axis scalar accumulation uses only 2 [C,N,N] buffers
+                    # (~2 MiB/frame at N=512 FP32), enabling large frame chunks.
+                    max_scalar_pairs = _BATCHED_NL_MAX_PAIRS * (8 if screen_dtype == torch.float32 else 4)
+                    chunk_b = max(1, min(frames, max_scalar_pairs // (atoms * atoms)))
+                    for start in range(0, frames, chunk_b):
+                        wp = wp_screen[start:start + chunk_b]
+                        c_frames = wp.shape[0]
+                        dist2 = torch.zeros((c_frames, atoms, atoms), dtype=screen_dtype, device=device)
+                        for axis in range(3):
+                            coord = wp[:, :, axis]
+                            delta = coord[:, None, :] - coord[:, :, None]
+                            if pbc_flags[axis]:
+                                delta.sub_(torch.round(delta * inv_s[axis]) * diag_s[axis])
+                            dist2.addcmul_(delta, delta)
+                        mask = (dist2 < cutoff_coarse_sq) & (~eye)
+                        idx = torch.nonzero(mask)
+                        global_b = idx[:, 0] + start
+                        i_idx, j_idx = idx[:, 1], idx[:, 2]
+                        # Compute exact shifts (and exact FP64 cutoff check when screened)
+                        # on only the sparse surviving edges (~0.5-2% of N^2).
+                        diff_e = wrapped_pos[global_b, j_idx] - wrapped_pos[global_b, i_idx]
+                        mic_raw = -torch.round(diff_e * inv_l)
+                        mic_e = torch.where(flags, mic_raw, torch.zeros_like(mic_raw))
+                        if use_f32_screen:
+                            dr_e = diff_e + mic_e * diag_l
+                            keep = (dr_e * dr_e).sum(dim=-1) < cutoff_sq
+                            global_b = global_b[keep]
+                            i_idx = i_idx[keep]
+                            j_idx = j_idx[keep]
+                            mic_e = mic_e[keep]
+                        offset = global_b * atoms
+                        edge_chunks.append(torch.stack((offset + i_idx, offset + j_idx), dim=0))
+                        shift_int = mic_e.to(torch.int64) + wrap_int[global_b, i_idx] - wrap_int[global_b, j_idx]
+                        shift_chunks.append(shift_int.to(dtype=dtype))
+                else:
+                    inv_cell = plan["inv_cell"]
+                    frac = positions @ inv_cell
+                    wrap_int = torch.where(flags, torch.floor(frac), torch.zeros_like(frac)).to(torch.int64)
+                    wrap_f = wrap_int.to(dtype=dtype)
+                    wrapped_frac = frac - wrap_f
+                    wrapped_pos = positions - wrap_f @ cell
+                    wf_screen = wrapped_frac.to(dtype=screen_dtype) if use_f32_screen else wrapped_frac
+                    wp_screen = wrapped_pos.to(dtype=screen_dtype) if use_f32_screen else wrapped_pos
+                    cell_s = plan["cell_f32"] if use_f32_screen else cell
+                    max_pairs = _BATCHED_NL_MAX_PAIRS * (2 if screen_dtype == torch.float32 else 1)
+                    chunk_b = max(1, min(frames, max_pairs // (atoms * atoms)))
+                    for start in range(0, frames, chunk_b):
+                        wf = wf_screen[start:start + chunk_b]
+                        wp = wp_screen[start:start + chunk_b]
+                        df = wf[:, None, :, :] - wf[:, :, None, :]
+                        mic_raw = -torch.round(df)
+                        mic_shift = torch.where(flags, mic_raw, torch.zeros_like(mic_raw))
+                        dr = (wp[:, None, :, :] - wp[:, :, None, :]) + mic_shift @ cell_s
+                        mask = ((dr * dr).sum(dim=-1) < cutoff_coarse_sq) & (~eye)
+                        idx = torch.nonzero(mask)
+                        global_b = idx[:, 0] + start
+                        i_idx, j_idx = idx[:, 1], idx[:, 2]
+                        if use_f32_screen:
+                            df_e = wrapped_frac[global_b, j_idx] - wrapped_frac[global_b, i_idx]
+                            mic_e = torch.where(flags, -torch.round(df_e), torch.zeros_like(df_e))
+                            dr_e = (wrapped_pos[global_b, j_idx] - wrapped_pos[global_b, i_idx]) + mic_e @ cell
+                            keep = (dr_e * dr_e).sum(dim=-1) < cutoff_sq
+                            global_b = global_b[keep]
+                            i_idx = i_idx[keep]
+                            j_idx = j_idx[keep]
+                            mic_int = mic_e[keep].to(torch.int64)
+                        else:
+                            mic_int = mic_shift[idx[:, 0], i_idx, j_idx].to(torch.int64)
+                        offset = global_b * atoms
+                        edge_chunks.append(torch.stack((offset + i_idx, offset + j_idx), dim=0))
+                        shift_int = mic_int + wrap_int[global_b, i_idx] - wrap_int[global_b, j_idx]
+                        shift_chunks.append(shift_int.to(dtype=dtype))
+                edge_index = (edge_chunks[0] if len(edge_chunks) == 1
+                              else torch.cat(edge_chunks, dim=1)).contiguous()
+                unit_shifts = (shift_chunks[0] if len(shift_chunks) == 1
+                               else torch.cat(shift_chunks, dim=0)).contiguous()
+                shifts = (unit_shifts @ cell).contiguous()
+                return edge_index, unit_shifts, shifts
+
+            # mode == "pbc_multi": exact multi-image periodic search (includes self-images).
+            inv_cell = plan["inv_cell"]
+            k_grid = plan["k_grid"]
+            k_cart = plan["k_cart"]
+            zero_k_idx = plan["zero_k_idx"]
+            num_shifts = k_grid.shape[0]
+            frac = positions @ inv_cell
+            wrap_int = torch.where(flags, torch.floor(frac), torch.zeros_like(frac)).to(torch.int64)
+            wrap_f = wrap_int.to(dtype=dtype)
+            wrapped_frac = frac - wrap_f
+            wrapped_pos = positions - wrap_f @ cell
+            chunk_b = max(1, min(frames, _BATCHED_NL_MAX_PAIRS // max(1, atoms * atoms * num_shifts)))
+            diag_idx = torch.arange(atoms, device=device)
+            edge_chunks, shift_chunks = [], []
+            for start in range(0, frames, chunk_b):
+                wf = wrapped_frac[start:start + chunk_b]
+                wp = wrapped_pos[start:start + chunk_b]
+                df = wf[:, None, :, :] - wf[:, :, None, :]
+                mic_raw = -torch.round(df)
+                mic_shift = torch.where(flags, mic_raw, torch.zeros_like(mic_raw))
+                dr_base = (wp[:, None, :, :] - wp[:, :, None, :]) + mic_shift @ cell
+                dr_all = dr_base[:, :, :, None, :] + k_cart[None, None, None, :, :]
+                mask = (dr_all * dr_all).sum(dim=-1) < cutoff_sq
+                mask[:, diag_idx, diag_idx, zero_k_idx] = False
+                idx = torch.nonzero(mask)
+                global_b = idx[:, 0] + start
+                offset = global_b * atoms
+                edge_chunks.append(torch.stack((offset + idx[:, 1], offset + idx[:, 2]), dim=0))
+                shift_int = (
+                    mic_shift[idx[:, 0], idx[:, 1], idx[:, 2]].to(torch.int64)
+                    + k_grid[idx[:, 3]]
+                    + wrap_int[global_b, idx[:, 1]]
+                    - wrap_int[global_b, idx[:, 2]]
+                )
+                shift_chunks.append(shift_int.to(dtype=dtype))
+            edge_index = (edge_chunks[0] if len(edge_chunks) == 1
+                          else torch.cat(edge_chunks, dim=1)).contiguous()
+            unit_shifts = (shift_chunks[0] if len(shift_chunks) == 1
+                           else torch.cat(shift_chunks, dim=0)).contiguous()
+            shifts = (unit_shifts @ cell).contiguous()
+            return edge_index, unit_shifts, shifts
+
+    def _vesin_neighbors(self, positions, cell, flags):
+        torch = self.torch
+        frames, atoms = positions.shape[:2]
+        indices, shifts = [], []
+        # Vesin's native cell list is O(N + E), supports triclinic/partial PBC
+        # and runs on CPU or CUDA without moving coordinates to the host.
+        for frame in range(frames):
+            pairs, shift = self._neighbors.compute(positions[frame], cell, flags,
+                                                   quantities="PS", copy=False)
+            # Own data before Vesin reuses its buffers. Adding the offset also
+            # copies both index columns in one operation. The final cat makes
+            # edge_index contiguous; shifts go directly to the model dtype.
+            indices.append((pairs + frame * atoms).T)
+            shifts.append(shift.to(dtype=self.dtype, copy=True))
+        unit_shifts = torch.cat(shifts)
+        return torch.cat(indices, dim=1).contiguous(), unit_shifts, unit_shifts @ cell
+
     def _graph(self, q):
         """Build one disconnected graph with owned neighbor tensors."""
         torch = self.torch
+        cell, flags = self._cell_tensor(), self._pbc_tensor()
+        plan = self._resolve_batched_nl(cell, flags)
+        if self._should_use_batched_nl(plan):
+            # Native PyTorch tensor neighbor list runs directly on the caller's
+            # current CUDA stream with zero per-frame Python loops or stream bounces.
+            positions = (q.detach() / self.length_factor).contiguous()
+            edge_index, unit_shifts, shifts = self._batched_neighbors(positions, cell, flags, plan)
+            frames = len(q)
+            graph = self._template(frames)
+            graph.update(positions=positions.reshape(-1, 3),
+                         edge_index=edge_index,
+                         unit_shifts=unit_shifts, shifts=shifts,
+                         cell=cell.expand(frames, 3, 3).reshape(-1, 3),
+                         pbc=flags.expand(frames, 3))
+            return graph
         if self.device.type == "cuda":
             caller = torch.cuda.current_stream(self.device)
             default = torch.cuda.default_stream(self.device)
@@ -121,27 +443,14 @@ class MACEBatchedPotential(_TensorBatchPotential):
         return self._graph_on_current_stream(q)
 
     def _graph_on_current_stream(self, q):
-        torch, frames, atoms = self.torch, len(q), len(self.symbols)
+        frames = len(q)
         positions = (q.detach() / self.length_factor).contiguous()
         cell, flags = self._cell_tensor(), self._pbc_tensor()
-        indices, shifts = [], []
-        # Vesin's native cell list is O(N + E), supports triclinic/partial PBC
-        # and runs on CPU or CUDA without moving coordinates to the host.
-        # Its API is per-system; only topology assembly loops over systems.
-        # Inference and force/strain differentiation below are one whole batch.
-        for frame in range(frames):
-            pairs, shift = self._neighbors.compute(positions[frame], cell, flags,
-                                                   quantities="PS", copy=False)
-            # Own data before Vesin reuses its buffers. Adding the offset also
-            # copies both index columns in one operation. The final cat makes
-            # edge_index contiguous; shifts go directly to the model dtype.
-            indices.append((pairs + frame * atoms).T)
-            shifts.append(shift.to(dtype=self.dtype, copy=True))
-        unit_shifts = torch.cat(shifts)
+        edge_index, unit_shifts, shifts = self._vesin_neighbors(positions, cell, flags)
         graph = self._template(frames)
         graph.update(positions=positions.reshape(-1, 3),
-                     edge_index=torch.cat(indices, dim=1),
-                     unit_shifts=unit_shifts, shifts=unit_shifts @ cell,
+                     edge_index=edge_index,
+                     unit_shifts=unit_shifts, shifts=shifts,
                      cell=cell.expand(frames, 3, 3).reshape(-1, 3),
                      pbc=flags.expand(frames, 3))
         return graph
@@ -262,7 +571,10 @@ class MACEBatchedPotential(_TensorBatchPotential):
 
     def _reset_engine(self):
         self._batch_cache.clear()
+        self._nl_cache_cell = self._nl_cache_pbc = self._nl_plan = self._eye_cache = None
+        self._nl_cache_natoms = -1
 
     def close(self):
         super().close()
+        self._nl_cache_cell = self._nl_cache_pbc = self._nl_plan = self._eye_cache = None
         self.model = self._neighbors = None
