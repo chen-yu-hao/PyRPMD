@@ -267,48 +267,58 @@ def sample_window(task):
         provider.close()
 
 
+def _window_batch_key(task):
+    cfg = task["config"]
+    samp = cfg.get("sampling", {})
+    analysis = cfg.get("analysis", {})
+    return (
+        cfg.get("task"),
+        cfg.get("seed", 0),
+        cfg.get("beta"),
+        cfg.get("beads"),
+        cfg.get("dt_au"),
+        cfg.get("dynamics", {}).get("integrator", "cayley-bcb"),
+        samp.get("thermostat", "andersen"),
+        samp.get("device"),
+        samp.get("normal_mode_layout", "rfft"),
+        samp.get("equilibration_steps"),
+        task.get("production_steps", samp.get("production_steps")),
+        samp.get("sample_interval", samp.get("interval_steps", 1)),
+        samp.get("andersen_interval", 10),
+        samp.get("andersen_schedule"),
+        cfg.get("output", {}).get("checkpoint_steps", 1000),
+        analysis.get("measure"),
+        analysis.get("flux_axis"),
+        json.dumps(cfg.get("warm_start"), sort_keys=True, default=str),
+        json.dumps(task["specs"], sort_keys=True),
+        json.dumps(cfg.get("potential"), sort_keys=True, default=str),
+    )
+
+
+def _systems_match(a, b):
+    if (a.symbols != b.symbols
+            or a.fixed_atoms != b.fixed_atoms
+            or not np.array_equal(a.masses, b.masses)
+            or not np.array_equal(a.geometry, b.geometry)
+            or not np.array_equal(a.pbc, b.pbc)):
+        return False
+    if (a.cell is None) != (b.cell is None):
+        return False
+    if a.cell is not None and not np.array_equal(a.cell, b.cell):
+        return False
+    return True
+
+
 def _can_batch_windows(tasks):
     if len(tasks) <= 1:
         return False
     first = tasks[0]
-    cfg0, sys0 = first["config"], first["system"]
-    samp0 = cfg0.get("sampling", {})
-    if samp0.get("thermostat", "andersen") != "andersen":
+    if first["config"].get("sampling", {}).get("thermostat", "andersen") != "andersen":
         return False
-    key0 = (
-        cfg0.get("beta"), cfg0.get("beads"), cfg0.get("dt_au"),
-        cfg0.get("dynamics", {}).get("integrator", "cayley-bcb"),
-        samp0.get("device"), samp0.get("normal_mode_layout", "rfft"),
-        samp0.get("equilibration_steps"),
-        first.get("production_steps", samp0.get("production_steps")),
-        samp0.get("sample_interval", samp0.get("interval_steps", 1)),
-        samp0.get("andersen_interval", 10),
-        samp0.get("andersen_schedule"),
-        cfg0.get("output", {}).get("checkpoint_steps", 1000),
-        json.dumps(first["specs"], sort_keys=True),
-        json.dumps(cfg0.get("potential"), sort_keys=True, default=str),
-    )
+    key0 = _window_batch_key(first)
+    sys0 = first["system"]
     for task in tasks[1:]:
-        cfg, sys_i = task["config"], task["system"]
-        samp = cfg.get("sampling", {})
-        if (sys_i.symbols != sys0.symbols
-                or not np.array_equal(sys_i.masses, sys0.masses)
-                or sys_i.fixed_atoms != sys0.fixed_atoms):
-            return False
-        key = (
-            cfg.get("beta"), cfg.get("beads"), cfg.get("dt_au"),
-            cfg.get("dynamics", {}).get("integrator", "cayley-bcb"),
-            samp.get("device"), samp.get("normal_mode_layout", "rfft"),
-            samp.get("equilibration_steps"),
-            task.get("production_steps", samp.get("production_steps")),
-            samp.get("sample_interval", samp.get("interval_steps", 1)),
-            samp.get("andersen_interval", 10),
-            samp.get("andersen_schedule"),
-            cfg.get("output", {}).get("checkpoint_steps", 1000),
-            json.dumps(task["specs"], sort_keys=True),
-            json.dumps(cfg.get("potential"), sort_keys=True, default=str),
-        )
-        if key != key0:
+        if not _systems_match(task["system"], sys0) or _window_batch_key(task) != key0:
             return False
     return True
 
@@ -566,14 +576,22 @@ def _surface_engine(task, *, seed, warmup_frames=None):
 
 @torch.no_grad()
 def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=None):
-    q, p = state.q, state.p
+    q, p = state.q.clone(), state.p.clone()
     mass = engine._masses[None, :, None]
     dt = engine.dt
     if cached_grad is not None:
         g0 = cached_grad
     else:
         _, g0 = surface.evaluate_centroid(q.mean(dim=1))
-    force = engine.potential.evaluate_tensor(q).forces if cached_force is None else cached_force
+    if cached_force is None:
+        res0 = engine.potential.evaluate_tensor(q)
+        force = res0.forces
+        if not (torch.isfinite(res0.energy).all() & torch.isfinite(force).all()).item():
+            raise FloatingPointError("nonfinite GPU constrained parent PES force")
+    else:
+        force = cached_force
+    if not (torch.isfinite(q).all() & torch.isfinite(p).all() & torch.isfinite(g0).all()).item():
+        raise FloatingPointError("nonfinite GPU constrained parent state")
     p = p + 0.5 * dt * force
     q, p = engine._free(q, p)
     free = q.clone()
@@ -582,6 +600,9 @@ def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=
     for _ in range(50):
         value, grad = surface.evaluate_centroid(q.mean(dim=1))
         derivative = (direction * grad).sum(dim=(1, 2))
+        if not (torch.isfinite(value).all() & torch.isfinite(grad).all()
+                & torch.isfinite(derivative).all() & (torch.abs(derivative) > 1e-30).all()).item():
+            raise FloatingPointError("nonfinite GPU centroid RATTLE derivative or residual")
         delta = -value / derivative
         lam = lam + delta
         q = free + lam[:, None, None, None] * direction[:, None]
@@ -590,12 +611,19 @@ def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=
     else:
         raise RuntimeError("GPU centroid RATTLE failed to converge")
     p = p + lam[:, None, None, None] / dt * g0[:, None]
-    force = engine.potential.evaluate_tensor(q).forces
+    res = engine.potential.evaluate_tensor(q)
+    force = res.forces
     p = p + 0.5 * dt * force
     _, gradient = surface.evaluate_centroid(q.mean(dim=1))
     z = (gradient.square() / mass).sum(dim=(1, 2))
+    if not (torch.isfinite(res.energy).all() & torch.isfinite(force).all()
+            & torch.isfinite(gradient).all() & torch.isfinite(z).all()
+            & (z > 1e-30).all() & torch.isfinite(q).all() & torch.isfinite(p).all()).item():
+        raise FloatingPointError("nonfinite GPU constrained parent state")
     velocity = (gradient * p.mean(dim=1) / mass).sum(dim=(1, 2))
     p = p - (velocity / z)[:, None, None, None] * gradient[:, None]
+    if not torch.isfinite(p).all().item():
+        raise FloatingPointError("nonfinite GPU constrained parent momentum")
     state.q.copy_(q)
     state.p.copy_(p)
     state.step += 1
@@ -667,19 +695,29 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
             obs_q.append(q[0].clone())
 
     ok_valid, ok_conv = torch.stack((valid, converged)).cpu().tolist()
-    if not ok_conv:
-        # Roll back block and retry with 50-iteration scalar Newton solver.
-        obs_q = []
-        f_cur, g_cur = cached_force, cached_grad
-        for local_step in range(1, steps + 1):
-            _, f_cur, g_cur = _constrained_step(
-                state, engine, surface, cached_force=f_cur, cached_grad=g_cur
-            )
-            if local_step in observe_offsets:
-                obs_q.append(state.q[0].clone())
-        return obs_q, f_cur, g_cur
     if not ok_valid:
         raise FloatingPointError("nonfinite GPU constrained parent state; block rolled back")
+    if not ok_conv:
+        # Roll back block and retry with 50-iteration scalar Newton solver atomically.
+        orig_q, orig_p = state.q.clone(), state.p.clone()
+        orig_step, orig_time = state.step, state.time
+        obs_q = []
+        f_cur, g_cur = cached_force, cached_grad
+        try:
+            for local_step in range(1, steps + 1):
+                _, f_cur, g_cur = _constrained_step(
+                    state, engine, surface, cached_force=f_cur, cached_grad=g_cur
+                )
+                if local_step in observe_offsets:
+                    obs_q.append(state.q[0].clone())
+        except BaseException:
+            state.q.copy_(orig_q)
+            state.p.copy_(orig_p)
+            state.step = orig_step
+            state.time = orig_time
+            state.invalidate_cache()
+            raise
+        return obs_q, f_cur, g_cur
 
     state.q.copy_(q)
     state.p.copy_(p)

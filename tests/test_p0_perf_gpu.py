@@ -413,6 +413,129 @@ def test_gpu_rate_sample_window_batch_and_child_pes_efficiency(tmp_path, monkeyp
         assert res["energy_drift"] < 1e-4
 
 
+def test_constrained_block_and_step_atomic_rollback_on_nan():
+    from pyrpmd.workflows.rate_constraints import project_positions, rate_coordinate
+
+    sys = _h3_system()
+    cfg = _h3_rate_config({"provider": "harmonic", "params": {"k": 0.02}})
+    surface = rate_coordinate(cfg, sys).dividing_surface(0.9)
+    t_surface = TorchRateSurface(surface)
+    q_proj = project_positions(np.repeat(sys.geometry[None], 4, axis=0), surface, sys.masses)
+
+    class _NaNOnCallPES(torch.nn.Module):
+        metadata = {"batch_independent": True}
+
+        def __init__(self, fail_call):
+            super().__init__()
+            self.fail_call = fail_call
+            self.calls = 0
+
+        def forward(self, q):
+            self.calls += 1
+            e = 0.01 * q.square().sum(dim=(1, 2))
+            f = -0.02 * q
+            if self.calls == self.fail_call:
+                return e * float("nan"), f * float("nan")
+            return e, f
+
+    # 1. Mid-block NaN in _constrained_block raises FloatingPointError (not RATTLE RuntimeError)
+    #    and leaves state completely untouched.
+    nan_mod = _NaNOnCallPES(fail_call=3)
+    dyn = TorchDynamics(TorchPES(nan_mod), sys.masses, beta=5.0, nbeads=4, dt=0.004, integrator="cayley-bcb")
+    q0 = torch.tensor(q_proj[None], dtype=torch.float64)
+    p0 = dyn.sample_momenta(1)
+    _, g0 = t_surface.evaluate_centroid(q0.mean(dim=1))
+    mass = dyn._masses[None, :, None]
+    z0 = (g0.square() / mass).sum(dim=(1, 2))
+    v0 = (g0 * p0.mean(dim=1) / mass).sum(dim=(1, 2))
+    p0 = p0 - (v0 / z0)[:, None, None, None] * g0[:, None]
+    state = TorchState(q0, p0, step=7, time=0.028)
+    orig_q, orig_p = state.q.clone(), state.p.clone()
+    with pytest.raises(FloatingPointError):
+        gpu_rate._constrained_block(state, dyn, t_surface, 4)
+    assert torch.equal(state.q, orig_q) and torch.equal(state.p, orig_p)
+    assert state.step == 7 and state.time == 0.028
+
+    # 2. Post-RATTLE PES NaN on the final step of _constrained_step raises FloatingPointError
+    #    and never silently mutates state.
+    nan_step_mod = _NaNOnCallPES(fail_call=2)
+    dyn2 = TorchDynamics(TorchPES(nan_step_mod), sys.masses, beta=5.0, nbeads=4, dt=0.004, integrator="cayley-bcb")
+    state2 = TorchState(q0, p0, step=2, time=0.008)
+    orig_q2, orig_p2 = state2.q.clone(), state2.p.clone()
+    with pytest.raises(FloatingPointError):
+        gpu_rate._constrained_step(state2, dyn2, t_surface)
+    assert torch.equal(state2.q, orig_q2) and torch.equal(state2.p, orig_p2)
+    assert state2.step == 2 and state2.time == 0.008
+
+    # 3. Non-convergent RATTLE inside _constrained_block's scalar retry path rolls back
+    #    earlier steps atomically.
+    class _StuckSurface:
+        def __init__(self, inner, fail_after_calls):
+            self.inner = inner
+            self.fail_after = fail_after_calls
+            self.calls = 0
+
+        def _evaluate_centroid_with_valid(self, centroid):
+            val, grad, ok = self.inner._evaluate_centroid_with_valid(centroid)
+            return torch.full_like(val, 1e-6), grad, ok  # Constant 1e-6 residual (>1e-10) forces ok_conv=False with ok_valid=True
+
+        def evaluate_centroid(self, centroid):
+            self.calls += 1
+            val, grad = self.inner.evaluate_centroid(centroid)
+            if self.calls > self.fail_after:
+                return torch.full_like(val, 1e-6), grad  # Constant 1e-6 residual stalls Newton on step 2 without blowing up q
+            return val, grad
+
+    good_dyn = TorchDynamics(TorchPES(_CountingHarmonic(0.02)), sys.masses, beta=5.0, nbeads=4, dt=0.004, integrator="cayley-bcb")
+    state3 = TorchState(q0, p0, step=5, time=0.02)
+    orig_q3, orig_p3 = state3.q.clone(), state3.p.clone()
+    # Allow step 1 to converge (~5 calls), then stall RATTLE on step 2.
+    stuck = _StuckSurface(t_surface, fail_after_calls=8)
+    with pytest.raises(RuntimeError, match="RATTLE failed to converge"):
+        gpu_rate._constrained_block(state3, good_dyn, stuck, 3)
+    assert torch.equal(state3.q, orig_q3) and torch.equal(state3.p, orig_p3)
+    assert state3.step == 5 and state3.time == 0.02
+
+
+def test_can_batch_windows_rejects_heterogeneous_configs_and_systems(tmp_path, monkeypatch):
+    sys = _h3_system()
+    cfg = _h3_rate_config({"provider": "harmonic", "params": {"k": 0.02}}, neq=4, nprod=12, interval=2)
+    from pyrpmd.workflows.fes import resolve_window_plan
+    _, specs, _ = resolve_window_plan(cfg, sys)
+
+    base = {
+        "config": cfg, "system": sys, "specs": specs,
+        "window": 0, "replica": 0, "center": [0.5], "stiffness": [[8.0]],
+        "output": str(tmp_path / "base"),
+    }
+    peer = {**base, "window": 1, "center": [0.7]}
+    assert gpu_rate._can_batch_windows([base, peer]) is True
+
+    # Each differing scientific/initialization/system field must disable batching.
+    variants = [
+        {**peer, "config": {**cfg, "seed": 999}},
+        {**peer, "config": {**cfg, "analysis": {"measure": "cv_density"}}},
+        {**peer, "config": {**cfg, "analysis": {**cfg["analysis"], "flux_axis": 0}}},
+        {**peer, "config": {**cfg, "warm_start": {"source": "prev"}}},
+        {**peer, "system": System(sys.symbols, sys.masses, sys.geometry, cell=np.eye(3) * 10.0, pbc=[False] * 3)},
+        {**peer, "system": System(sys.symbols, sys.masses, sys.geometry, cell=np.eye(3) * 10.0, pbc=[True] * 3)},
+        {**peer, "system": System(sys.symbols, sys.masses, sys.geometry + 0.1)},
+    ]
+    for variant in variants:
+        assert gpu_rate._can_batch_windows([base, variant]) is False
+
+    # Confirm sample_window_batch falls back safely for different seeds and matches sample_window.
+    monkeypatch.setattr(gpu_rate, "make_potential", lambda _s, _sys: TorchPotential(_CountingHarmonic(0.02), device="cpu"))
+    t0 = {**base, "output": str(tmp_path / "het_batch")}
+    t1 = {**peer, "config": {**cfg, "seed": 999}, "output": str(tmp_path / "het_batch")}
+    bat = gpu_rate.sample_window_batch([t0, t1])
+    seq = [gpu_rate.sample_window({**t0, "output": str(tmp_path / "het_seq")}),
+           gpu_rate.sample_window({**t1, "output": str(tmp_path / "het_seq")})]
+    for expected, actual in zip(seq, bat):
+        np.testing.assert_allclose(actual["samples"], expected["samples"], rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(actual["energies"], expected["energies"], rtol=1e-14, atol=1e-14)
+
+
 # ---------------------------------------------------------------------------
 # Deliverable 2: torch_materials PES reuse & TorchState cache invalidation
 # ---------------------------------------------------------------------------
