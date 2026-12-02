@@ -138,6 +138,7 @@ Electronic propagation performance <nonadiabatic-performance>
 Potentials and plugins <manual/potentials>
 Built-in native potentials <builtin-native-potentials>
 Batched ML potentials <batched-ml-potentials>
+MACE analytic Hessians and HVP <mace-second-derivatives>
 PES generation <manual/pes-generation>
 JaxPIP fitting and native execution <manual/jaxpip-generation>
 JAX DLPack and Torch GPU rates <jaxpip-gpu-rate>
