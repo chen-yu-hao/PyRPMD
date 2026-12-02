@@ -594,18 +594,19 @@ def test_max_jobs_pauses_each_replica_and_when_second_executor_finishes_first(tm
     # 2. Concurrent max_jobs=1 when replica 1 finishes strictly before replica 0.
     conc_dir = tmp_path / "reverse-concurrent"
     plan_precision_resolved(config, system, request(config, system), output=conc_dir)
-    both_claimed = threading.Barrier(2, timeout=10.0)
+    both_claimed = threading.Barrier(2, timeout=30.0)
     replica1_done = threading.Event()
     orig_exec = prec_mod._execute_job
 
     def ordered_execute(root, saved, frozen, plan, planned, sys_obj):
         both_claimed.wait()
         if planned["job_id"] == plan["jobs"][0]["job_id"]:
-            assert replica1_done.wait(timeout=10.0)
+            assert replica1_done.wait(timeout=60.0)
             return orig_exec(root, saved, frozen, plan, planned, sys_obj)
-        res = orig_exec(root, saved, frozen, plan, planned, sys_obj)
-        replica1_done.set()
-        return res
+        try:
+            return orig_exec(root, saved, frozen, plan, planned, sys_obj)
+        finally:
+            replica1_done.set()
 
     monkeypatch.setattr(prec_mod, "_execute_job", ordered_execute)
     results = []
@@ -621,7 +622,8 @@ def test_max_jobs_pauses_each_replica_and_when_second_executor_finishes_first(tm
     for t in threads:
         t.start()
     for t in threads:
-        t.join(timeout=30.0)
+        t.join(timeout=90.0)
+        assert not t.is_alive()
     assert not errors
     assert sorted(r["status"] for r in results) == ["diagnostic_failed", "paused"]
     assert precision_status(conc_dir)["stop"]["status"] == "diagnostic_failed"

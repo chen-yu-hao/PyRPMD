@@ -604,14 +604,29 @@ def test_torch_materials_rejects_host_only_cabi_without_creating_output(tmp_path
         run(job, output=out_dir)
     assert not out_dir.exists()
 
-    # 2. CUDA sampling.device passes structural check without loading the library,
-    #    and fails fast at numerical check / run when the library is host-only.
+    # 2. CUDA sampling.device passes structural check without loading the library
+    #    (readiness reflects CUDA resource availability per #168), and fails fast
+    #    at numerical check / run when CUDA is available and the library is host-only.
     job["sampling"]["device"] = "cuda:0"
-    assert prepare(job, numerical=False)["ready"] is True
-    if torch.cuda.is_available():
-        job["output"]["directory"] = str(out_dir)
+    job["output"]["directory"] = str(out_dir)
+    cuda_available = bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
+    prepared = prepare(job, numerical=False)
+    assert "pes_check" not in prepared
+    assert prepared["materials_preparation"]["engine"] == "torch"
+    assert prepared["materials_preparation"]["device"] == "cuda:0"
+    assert prepared["resources"]["available"] is cuda_available
+    assert prepared["resources"]["checks"]["torch"]["available"] is cuda_available
+    assert prepared["ready"] is cuda_available
+    assert not out_dir.exists()
+    if cuda_available:
         with pytest.raises((PotentialError, ValueError)):
             prepare(job, numerical=True)
+        assert not out_dir.exists()
+    else:
+        checked = prepare(job, numerical=True)
+        assert checked["ready"] is False
+        assert checked["resources"]["available"] is False
+        assert "pes_check" not in checked
         assert not out_dir.exists()
 
 

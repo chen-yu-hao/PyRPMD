@@ -310,13 +310,40 @@ def test_unavailable_cuda_is_rejected_by_numerical_prepare_without_output(tmp_pa
     raw = job()
     raw["sampling"]["device"] = "cuda"
     raw["output"]["directory"] = str(tmp_path / "not-created")
-    assert prepare(raw, numerical=False)["ready"]  # Structural inspection is hardware-independent.
+    cuda_available = bool(torch.cuda.is_available() and torch.cuda.device_count() > 0)
+    structural = prepare(raw, numerical=False)
+    assert "pes_check" not in structural
+    assert structural["materials_preparation"]["device"] == "cuda"
+    assert structural["resources"]["available"] is cuda_available
+    assert structural["ready"] is cuda_available
+    assert not (tmp_path / "not-created").exists()
+
+    # When the resource probe detects CUDA is unavailable, both structural and
+    # numerical prepare report ready=False and skip numerical PES evaluation.
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "is_available", lambda: False)
+        unready_structural = prepare(raw, numerical=False)
+        assert unready_structural["ready"] is False
+        assert unready_structural["resources"]["available"] is False
+        assert unready_structural["resources"]["checks"]["torch"]["available"] is False
+        assert "pes_check" not in unready_structural
+        unready_numerical = prepare(raw, numerical=True)
+        assert unready_numerical["ready"] is False
+        assert unready_numerical["resources"]["available"] is False
+        assert "pes_check" not in unready_numerical
+        assert not (tmp_path / "not-created").exists()
+
+    # If the resource probe reports CUDA available but device allocation fails
+    # during numerical preparation, fail fast with no CPU fallback and no output.
     empty = torch.empty
     def unavailable(*args, **kwargs):
         if str(kwargs.get("device", "")).startswith("cuda"):
             raise RuntimeError("unavailable CUDA test fixture")
         return empty(*args, **kwargs)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
     monkeypatch.setattr(torch, "empty", unavailable)
+    assert prepare(raw, numerical=False)["ready"] is True
     with pytest.raises(BackendUnavailableError, match="no device fallback"):
         prepare(raw, numerical=True)
     assert not (tmp_path / "not-created").exists()
