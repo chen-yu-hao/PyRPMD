@@ -145,14 +145,21 @@ def _parse_builtin_quantity(value, dimension, *, allow_array=False):
     if isinstance(value, (bool, np.bool_)):
         raise ValueError("Boolean is not a physical quantity")
     if isinstance(value, (int, float, np.integer, np.floating)):
-        return float(value)
+        result = float(value)
+        if not np.isfinite(result):
+            raise ValueError("Physical quantities must be finite")
+        return result
     if isinstance(value, (tuple, list)):
         if (
             len(value) == 2
             and isinstance(value[1], str)
             and not isinstance(value[0], (str, tuple, list, np.ndarray))
         ):
-            return parse_quantity(value, dimension)
+            try:
+                return parse_quantity(value, dimension)
+            except ValueError:
+                if not allow_array:
+                    raise
         if allow_array:
             return [
                 _parse_builtin_quantity(item, dimension, allow_array=True)
@@ -160,6 +167,8 @@ def _parse_builtin_quantity(value, dimension, *, allow_array=False):
             ]
     if allow_array and isinstance(value, np.ndarray):
         if value.dtype.kind in "iuf":
+            if not np.isfinite(value).all():
+                raise ValueError("Physical quantities must be finite")
             return value
         if value.dtype.kind in "SUO":
             return np.asarray(

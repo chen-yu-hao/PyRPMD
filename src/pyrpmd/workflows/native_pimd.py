@@ -145,7 +145,9 @@ def resolve_native_pimd(config, system):
             raise ValueError("mixed middle NPT requires isotropic BZP; flexible/SCR maps retain their legacy splitting")
     spec = config.get("potential", {})
     if not isinstance(spec, Mapping):
-        _native_potential(spec)
+        resolved_native = _native_potential(spec)
+        if any(system.pbc) and not isinstance(resolved_native, (dict, NativePeriodicPES)):
+            raise ValueError("molecular native PES bindings do not carry cell/virial data")
     else:
         kind = spec.get("provider", spec.get("type", "builtin"))
         if kind not in ("builtin", "free", "harmonic", "periodic_cosine", "cabi", "native", "native_periodic"):

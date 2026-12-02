@@ -214,7 +214,11 @@ class System:
             if callable(getattr(atoms, "get_pbc", None))
             else getattr(atoms, "pbc", (False, False, False))
         )
-        pbc = tuple(bool(flag) for flag in np.asarray(raw_pbc, dtype=bool))
+        pbc_arr = np.asarray(raw_pbc, dtype=bool)
+        if pbc_arr.ndim == 0:
+            pbc = (bool(pbc_arr),) * 3
+        else:
+            pbc = tuple(bool(flag) for flag in pbc_arr)
         raw_cell = (
             atoms.get_cell()
             if callable(getattr(atoms, "get_cell", None))

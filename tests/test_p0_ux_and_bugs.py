@@ -376,6 +376,51 @@ def test_bug5_harmonic_top_level_k_center_and_builtin_unit_strings(tmp_path):
     with pytest.raises(InputError, match="only for harmonic"):
         JobSpec.from_mapping(_base_pimd_job({"provider": "free", "k": 0.2})).resolve()
 
+    # 2-element mixed numeric + quantity-string list falls back to elementwise parsing
+    mixed_k = make_potential({"provider": "harmonic", "k": [[0.5, "1 eV/angstrom^2", 0.25]]})
+    np.testing.assert_allclose(mixed_k.k, [[0.5, expected_k, 0.25]], rtol=1e-12)
+    mixed_2 = make_potential({"provider": "harmonic", "k": [0.5, "1 eV/angstrom^2"]})
+    np.testing.assert_allclose(mixed_2.k, [0.5, expected_k], rtol=1e-12)
+
+    # Nonfinite bare floats/arrays fail at validate_periodic_spec preflight
+    for bad_k in (float("nan"), float("inf"), [0.5, float("nan")], np.array([0.5, np.inf])):
+        with pytest.raises(PotentialError, match="finite"):
+            validate_periodic_spec({"provider": "harmonic", "k": bad_k})
+
+
+def test_verifier_edge_case_live_periodic_native_pimd_rejects_molecular_native_binding():
+    class _FakeMolecularNative(Potential):
+        metadata = {"provider": "cabi", "periodic": True, "supports_pbc": True}
+
+        def evaluate(self, x):
+            return PESResult(np.zeros(len(x)), np.zeros_like(x))
+
+        def bind_system(self, system):
+            pass
+
+        def native_binding(self):
+            return object()
+
+    from pyrpmd.potentials import _LivePotentialSpec
+
+    cell = np.eye(3) * 10.0
+    pbc_sys = System(["H"], [1836.0], np.zeros((1, 3)), cell=cell, pbc=(True, True, True))
+    config = {
+        "task": "pimd",
+        "beads": 4,
+        "dt_au": 1.0,
+        "potential": _LivePotentialSpec(_FakeMolecularNative()),
+        "sampling": {
+            "engine": "native",
+            "thermostat": "pile-l",
+            "equilibration_steps": 0,
+            "production_steps": 4,
+            "sample_interval": 1,
+        },
+    }
+    with pytest.raises(ValueError, match="molecular native PES bindings do not carry cell/virial data"):
+        resolve_native_pimd(config, pbc_sys)
+
 
 def test_bug5_bare_float_harmonic_retains_historical_scientific_identity():
     # Exact historical fixture from tests/test_torch_materials_input.py
@@ -825,6 +870,23 @@ def test_p1_system_from_ase_and_potentials_from_ase(monkeypatch):
 
     with pytest.raises(ValueError, match="calculator"):
         from_ase(mol)
+
+    # 4. Scalar pbc=True / pbc=False on ASE-like objects expands cleanly to 3-tuple
+    scalar_false = _FakeAtoms(["H"], positions=[[0.0, 0.0, 0.0]], masses=[1.007825], pbc=False)
+    sys_sf = System.from_ase(scalar_false)
+    assert sys_sf.pbc == (False, False, False)
+    assert sys_sf.cell is None
+
+    scalar_true = _FakeAtoms(
+        ["H"],
+        positions=[[0.0, 0.0, 0.0]],
+        masses=[1.007825],
+        cell=np.eye(3) * 4.0,
+        pbc=True,
+    )
+    sys_st = System.from_ase(scalar_true)
+    assert sys_st.pbc == (True, True, True)
+    np.testing.assert_allclose(sys_st.cell, np.eye(3) * 4.0 * ANGSTROM_TO_AU)
 
 
 # ---------------------------------------------------------------------------
