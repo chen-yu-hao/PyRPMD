@@ -21,9 +21,9 @@ from scipy.integrate import solve_ivp
 
 from .adiabatic import AdiabaticRPSHDynamics
 from .dynamics import CayleyIntegrator, State, _state_clock
-from .nonadiabatic import _positive_integer, validate_diabatic_result
+from .nonadiabatic import _is_self_validating_diabatic, _is_stateless_diabatic, _positive_integer, validate_diabatic_result
 from .potentials.base import PotentialError
-from .rp_mash import _positive_scalar
+from .rp_mash import _YOSHIDA_C1, _YOSHIDA_C2, _YOSHIDA_W0, _YOSHIDA_W1, _positive_scalar
 from .surface_hopping import _surface
 
 
@@ -196,7 +196,8 @@ class MultistateMASHDynamics:
     """
     def __init__(self, potential, masses, beta, nbeads, dt, nstates, *, seed=0,
                  rtol=1e-9, atol=1e-11, max_step=None, max_events=64,
-                 gap_tolerance=1e-10, native=False, threads=1):
+                 gap_tolerance=1e-10, native=False, threads=1,
+                 integrator="adaptive-dop853"):
         if callable(getattr(potential, "bare_potential", None)):
             raise ValueError("multistate MASH requires a complete diabatic potential including scalar nuclear terms; "
                              "a separate bare_potential (such as a Newns-Anderson provider) requires IESH "
@@ -208,6 +209,8 @@ class MultistateMASHDynamics:
             raise ValueError("multistate MASH currently supports P=1 only")
         if native is not False:
             raise ValueError("multistate MASH uses the CPU adaptive reference solver; native must be False")
+        if integrator not in ("adaptive-dop853", "symplectic"):
+            raise ValueError("integrator must be 'adaptive-dop853' or 'symplectic'")
         self._validator = CayleyIntegrator(masses, beta, nbeads, dt, native=False, threads=threads)
         self.masses = self._validator.masses
         self.beta, self.nbeads = self._validator.beta, self._validator.nbeads
@@ -220,11 +223,14 @@ class MultistateMASHDynamics:
         self.gap_tolerance = _positive_scalar(gap_tolerance, "gap_tolerance")
         self.potential = potential
         self.rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
-        self.integrator_name, self.native = "adaptive-dop853", False
+        self.integrator_name, self.native = integrator, False
         self.last_hops, self.last_hop = (), None
         self._parameters = (self.beta, self.dt, self.nbeads, self.nstates, self.rtol, self.atol,
                             self.max_step, self.max_events, self.gap_tolerance, self.integrator_name,
                             self.native, self.alpha, self.observable_offset)
+        self._fsal_state = None
+        self._can_fsal = _is_stateless_diabatic(self.potential)
+        self._prefer_yoshida = False
 
     def _check_parameters(self):
         if ((self.beta, self.dt, self.nbeads, self.nstates, self.rtol, self.atol,
@@ -238,15 +244,20 @@ class MultistateMASHDynamics:
         cache = getattr(self, "_frame_cache", None)
         if cache is not None and np.array_equal(q, cache[0]):
             return cache[1]
-        raw = self.potential.evaluate(q)
-        fields = raw[:2] if isinstance(raw, (tuple, list)) else (
-            getattr(raw, "matrix", None), getattr(raw, "gradients", None))
-        for name, value in zip(("diabatic matrix", "diabatic gradients"), fields):
-            _reject_boolean_entries(value, name, PotentialError)
-        result = validate_diabatic_result(raw, q.shape, self.nstates)
-        if np.any(result.matrix.imag != 0.) or np.any(result.gradients.imag != 0.):
+        if _is_self_validating_diabatic(self.potential, self.nstates):
+            result = self.potential.evaluate(q)
+        else:
+            raw = self.potential.evaluate(q)
+            fields = raw[:2] if isinstance(raw, (tuple, list)) else (
+                getattr(raw, "matrix", None), getattr(raw, "gradients", None))
+            for name, value in zip(("diabatic matrix", "diabatic gradients"), fields):
+                _reject_boolean_entries(value, name, PotentialError)
+            result = validate_diabatic_result(raw, q.shape, self.nstates)
+        if (np.iscomplexobj(result.matrix) and np.any(result.matrix.imag != 0.)
+                or np.iscomplexobj(result.gradients) and np.any(result.gradients.imag != 0.)):
             raise PotentialError("multistate MASH requires real symmetric matrices; complex SOC is unsupported")
-        matrix, gradients = result.matrix[0].real, result.gradients[0].real
+        matrix = result.matrix[0].real if np.iscomplexobj(result.matrix) else result.matrix[0]
+        gradients = result.gradients[0].real if np.iscomplexobj(result.gradients) else result.gradients[0]
         energies, vectors = np.linalg.eigh(matrix)
         if np.any(np.diff(energies) <= self.gap_tolerance):
             raise PotentialError("multistate MASH requires nondegenerate adiabatic gaps above gap_tolerance")
@@ -452,6 +463,162 @@ class MultistateMASHDynamics:
         return updated, MultistateMASHHop(float(event_time), source, target, bool(accepted),
                                          not accepted, gap, energy_error)
 
+    def _try_yoshida_step(self, trial, m0, g0, e0, u0, f0, e_tot0, margin0, pop0, other):
+        active = trial.active_surface
+        c0 = trial.coefficients
+        dt = self.dt
+        inv_m = 1.0 / self.masses[None, :, None]
+
+        p = trial.p + (_YOSHIDA_C1 * dt) * f0
+        c = u0 @ (np.exp((-1j * _YOSHIDA_C1 * dt) * e0) * (u0.T @ c0))
+        q = trial.q + (_YOSHIDA_W1 * dt) * (p * inv_m)
+        ma, ga, ea, ua = self._frame(q)
+        uaa = ua[:, active]
+        fa = -np.einsum("i,ijac,j->ac", uaa, ga, uaa)[None]
+        pop_a = np.abs(ua.T @ c) ** 2
+        margin_a = float(pop_a[active] - np.max(pop_a[other]))
+        if margin_a <= 1e-4:
+            return None
+
+        p += (_YOSHIDA_C2 * dt) * fa
+        c = ua @ (np.exp((-1j * _YOSHIDA_C2 * dt) * ea) * (ua.T @ c))
+        q = q + (_YOSHIDA_W0 * dt) * (p * inv_m)
+        mb, gb, eb, ub = self._frame(q)
+        uab = ub[:, active]
+        fb = -np.einsum("i,ijac,j->ac", uab, gb, uab)[None]
+        pop_b = np.abs(ub.T @ c) ** 2
+        margin_b = float(pop_b[active] - np.max(pop_b[other]))
+        if margin_b <= 1e-4:
+            return None
+
+        p += (_YOSHIDA_C2 * dt) * fb
+        c = ub @ (np.exp((-1j * _YOSHIDA_C2 * dt) * eb) * (ub.T @ c))
+        q = q + (_YOSHIDA_W1 * dt) * (p * inv_m)
+        m1, g1, e1, u1 = self._frame(q)
+        ua1 = u1[:, active]
+        f1 = -np.einsum("i,ijac,j->ac", ua1, g1, ua1)[None]
+        p += (_YOSHIDA_C1 * dt) * f1
+        c = u1 @ (np.exp((-1j * _YOSHIDA_C1 * dt) * e1) * (u1.T @ c))
+        if not (np.isfinite(q).all() and np.isfinite(p).all() and np.isfinite(c).all()):
+            return None
+
+        pop1 = np.abs(u1.T @ c) ** 2
+        margin1 = float(pop1[active] - np.max(pop1[other]))
+        dpop = max(
+            float(np.max(np.abs(pop_a - pop0))),
+            float(np.max(np.abs(pop_b - pop_a))),
+            float(np.max(np.abs(pop1 - pop_b))),
+            float(np.max(np.abs(pop1 - pop0))),
+        )
+        if min(margin0, margin_a, margin_b, margin1) <= max(1e-4, 2.5 * dpop):
+            return None
+
+        e_tot1 = float(e1[active] + np.sum(p ** 2 * (0.5 * inv_m)))
+        tol_e = self.atol + self.rtol * max(1.0, abs(e_tot0))
+        if not np.isfinite(e_tot1) or abs(e_tot1 - e_tot0) > tol_e:
+            return None
+
+        c_strang2 = u1 @ (np.exp((-0.5j * dt) * e1) * (u1.T @ (u0 @ (np.exp((-0.5j * dt) * e0) * (u0.T @ c0)))))
+        diff_c = float(np.linalg.norm(c - c_strang2))
+        dphase = _YOSHIDA_W1 * dt * max(
+            float(e0[-1] - e0[0]), float(ea[-1] - ea[0]),
+            float(eb[-1] - eb[0]), float(e1[-1] - e1[0]),
+        )
+        tol_c = 0.25 * (self.atol + self.rtol)
+        if dphase > 0.5 or diff_c > 1e-3 or diff_c * max(dphase * dphase, diff_c ** (2.0 / 3.0)) > 0.1 * tol_c:
+            return None
+        df_max = max(
+            float(np.max(np.abs(fa - f0))),
+            float(np.max(np.abs(fb - fa))),
+            float(np.max(np.abs(f1 - fb))),
+            float(np.max(np.abs(f1 - f0))),
+        )
+        f_scale = max(float(np.max(np.abs(f0))), float(np.max(np.abs(f1))), 1e-30)
+        rel2 = min(1.0, (df_max / f_scale) ** 2 + dphase * dphase)
+        tol_p = self.atol + self.rtol * max(float(np.max(np.abs(trial.p))), float(np.max(np.abs(p))))
+        tol_q = self.atol + self.rtol * max(float(np.max(np.abs(trial.q))), float(np.max(np.abs(q))))
+        if (dt / 6.0) * df_max * rel2 > 0.1 * tol_p:
+            return None
+        if (dt * dt / 12.0) * (df_max / float(np.min(self.masses))) * rel2 > 0.1 * tol_q:
+            return None
+        return q, p, c, (m1, g1, e1, u1), (active, f0, m0)
+
+    def _try_symplectic_step(self, trial, prev_derivs):
+        if self.integrator_name != "symplectic" and self.dt > 4.0 * self.max_step + 1e-15:
+            return None
+        active = trial.active_surface
+        m0, g0, e0, u0 = self._frame(trial.q)
+        c0 = trial.coefficients
+        pop0 = np.abs(u0.T @ c0) ** 2
+        other = np.arange(self.nstates) != active
+        margin0 = float(pop0[active] - np.max(pop0[other]))
+        if margin0 <= 1e-4:
+            return None
+        ua0 = u0[:, active]
+        f0 = -np.einsum("i,ijac,j->ac", ua0, g0, ua0)[None]
+        e_tot0 = float(e0[active] + np.sum(trial.p ** 2 / (2.0 * self.masses[None, :, None])))
+
+        if self._prefer_yoshida and self.integrator_name != "symplectic":
+            y4 = self._try_yoshida_step(trial, m0, g0, e0, u0, f0, e_tot0, margin0, pop0, other)
+            if y4 is not None:
+                return y4
+            self._prefer_yoshida = False
+            return None
+
+        p_half = trial.p + 0.5 * self.dt * f0
+        q1 = trial.q + self.dt * (p_half / self.masses[None, :, None])
+        m1, g1, e1, u1 = self._frame(q1)
+        ua1 = u1[:, active]
+        f1 = -np.einsum("i,ijac,j->ac", ua1, g1, ua1)[None]
+        p1 = p_half + 0.5 * self.dt * f1
+
+        c_mid = u0 @ (np.exp((-0.5j * self.dt) * e0) * (u0.T @ c0))
+        c1 = u1 @ (np.exp((-0.5j * self.dt) * e1) * (u1.T @ c_mid))
+        em, um = np.linalg.eigh(0.5 * (m0 + m1))
+        c_trap = um @ (np.exp((-1j * self.dt) * em) * (um.T @ c0))
+        if not (np.isfinite(q1).all() and np.isfinite(p1).all() and np.isfinite(c1).all()):
+            return None
+
+        pop_m0 = np.abs(u0.T @ c_mid) ** 2
+        pop_m1 = np.abs(u1.T @ c_mid) ** 2
+        pop1 = np.abs(u1.T @ c1) ** 2
+        min_margin = min(
+            margin0,
+            float(pop_m0[active] - np.max(pop_m0[other])),
+            float(pop_m1[active] - np.max(pop_m1[other])),
+            float(pop1[active] - np.max(pop1[other])),
+        )
+        dpop = float(np.max(np.abs(pop1 - pop0)))
+        if min_margin <= max(1e-4, 2.0 * dpop):
+            return None
+
+        if self.integrator_name != "symplectic":
+            e_tot1 = float(e1[active] + np.sum(p1 ** 2 / (2.0 * self.masses[None, :, None])))
+            tol_e = self.atol + self.rtol * max(1.0, abs(e_tot0))
+            df = f1 - f0
+            err_q = (self.dt * self.dt / 12.0) * float(np.max(np.abs(df / self.masses[None, :, None])))
+            tol_q = self.atol + self.rtol * max(float(np.max(np.abs(trial.q))), float(np.max(np.abs(q1))))
+            err_c_comm = float(np.linalg.norm(c1 - c_trap))
+            tol_c = 0.25 * (self.atol + self.rtol)
+            if prev_derivs is not None and prev_derivs[0] == active:
+                f_prev, m_prev = prev_derivs[1], prev_derivs[2]
+                err_p = (self.dt / 12.0) * float(np.max(np.abs(f1 - 2.0 * f0 + f_prev)))
+                err_m = (self.dt / 6.0) * float(np.linalg.norm(m1 - 2.0 * m0 + m_prev))
+            else:
+                err_p = (self.dt / 6.0) * float(np.max(np.abs(df)))
+                dm = self.dt * float(np.linalg.norm(m1 - m0))
+                err_m = dm * dm
+            tol_p = self.atol + self.rtol * max(float(np.max(np.abs(trial.p))), float(np.max(np.abs(p1))))
+            if (abs(e_tot1 - e_tot0) > tol_e or err_q > tol_q or err_c_comm > tol_c
+                    or err_p > tol_p or err_m > tol_c):
+                if min_margin > max(1e-4, 2.5 * dpop):
+                    y4 = self._try_yoshida_step(trial, m0, g0, e0, u0, f0, e_tot0, margin0, pop0, other)
+                    if y4 is not None:
+                        self._prefer_yoshida = True
+                        return y4
+                return None
+        return q1, p1, c1, (m1, g1, e1, u1), (active, f0, m0)
+
     def step(self, state):
         """Advance atomically: a failed integration leaves state and RNG intact."""
         self._frame_cache = None
@@ -461,52 +628,91 @@ class MultistateMASHDynamics:
             del self._frame_cache
 
     def _advance(self, state):
-        self._check(state)
-        trial = state.copy()
-        y = np.concatenate((trial.q.ravel(), trial.p.ravel(), trial.coefficients.real,
-                            trial.coefficients.imag))
-        elapsed, hops = 0.0, []
-        while elapsed < self.dt:
-            active = trial.active_surface
-            targets = [index for index in range(self.nstates) if index != active]
-            events = []
-            for target in targets:
-                def event(time, value, target=target):
-                    return self._event_value(value, active, target)
-                event.terminal, event.direction = True, -1.0
-                events.append(event)
-            solution = solve_ivp(lambda time, value: self._rhs(time, value, active),
-                                 (elapsed, self.dt), y, method="DOP853", rtol=self.rtol,
-                                 atol=self.atol, max_step=self.max_step, events=events)
-            if not solution.success or not np.isfinite(solution.y[:, -1]).all():
-                raise ValueError("multistate MASH integration failed: " + solution.message)
-            y = solution.y[:, -1].copy()
-            elapsed = float(solution.t[-1])
-            found = [index for index, times in enumerate(solution.t_events) if times.size]
-            if not found:
-                break
-            if len(hops) >= self.max_events:
-                raise ValueError("too many multistate MASH events; reduce dt or inspect a grazing crossing")
-            target = targets[found[0]]
-            q, p, coefficients = self._unpack(y)
-            population = np.abs(self._frame(q)[3].T @ coefficients) ** 2
-            if np.count_nonzero(np.abs(population - population[active]) <= 64.0 * np.finfo(float).eps) > 2:
-                raise ValueError("simultaneous multistate MASH boundaries are ambiguous")
-            updated, hop = self._impulse(q, p, coefficients, active, target, state.time + elapsed)
-            p[:] = updated
-            if hop.accepted:
-                trial.active_surface = target
-            hops.append(hop)
-        q, p, coefficients = self._unpack(y)
-        trial.q[:], trial.p[:], trial.coefficients[:] = q, p, coefficients
-        trial.step += 1
-        trial.time += self.dt
-        self._check(trial)
+        can_fsal = (
+            self._can_fsal
+            and _is_stateless_diabatic(self.potential)
+            and type(self)._frame is MultistateMASHDynamics._frame
+            and "_frame" not in self.__dict__
+        )
+        prev_derivs = None
+        try:
+            if can_fsal and self._fsal_state is not None:
+                fs = self._fsal_state
+                if (fs[0] == id(self.potential)
+                        and isinstance(state, MultistateMASHState)
+                        and isinstance(state.q, np.ndarray)
+                        and fs[1].shape == state.q.shape
+                        and np.array_equal(state.q, fs[1])):
+                    self._frame_cache = (fs[1], fs[2])
+                    prev_derivs = fs[3]
+            self._check(state)
+            trial = state.copy()
+            try:
+                symp = self._try_symplectic_step(trial, prev_derivs)
+            except PotentialError:
+                if self.integrator_name == "symplectic":
+                    raise
+                self._prefer_yoshida = False
+                symp = None
+            if symp is not None:
+                q, p, coefficients, end_frame, next_derivs = symp
+                hops = []
+                self._frame_cache = (q.copy(), end_frame)
+            else:
+                y = np.concatenate((trial.q.ravel(), trial.p.ravel(), trial.coefficients.real,
+                                    trial.coefficients.imag))
+                elapsed, hops = 0.0, []
+                while elapsed < self.dt:
+                    active = trial.active_surface
+                    targets = [index for index in range(self.nstates) if index != active]
+                    events = []
+                    for target in targets:
+                        def event(time, value, target=target):
+                            return self._event_value(value, active, target)
+                        event.terminal, event.direction = True, -1.0
+                        events.append(event)
+                    solution = solve_ivp(lambda time, value: self._rhs(time, value, active),
+                                         (elapsed, self.dt), y, method="DOP853", rtol=self.rtol,
+                                         atol=self.atol, max_step=self.max_step, events=events)
+                    if not solution.success or not np.isfinite(solution.y[:, -1]).all():
+                        raise ValueError("multistate MASH integration failed: " + solution.message)
+                    y = solution.y[:, -1].copy()
+                    elapsed = float(solution.t[-1])
+                    found = [index for index, times in enumerate(solution.t_events) if times.size]
+                    if not found:
+                        break
+                    if len(hops) >= self.max_events:
+                        raise ValueError("too many multistate MASH events; reduce dt or inspect a grazing crossing")
+                    target = targets[found[0]]
+                    q, p, coefficients = self._unpack(y)
+                    population = np.abs(self._frame(q)[3].T @ coefficients) ** 2
+                    if np.count_nonzero(np.abs(population - population[active]) <= 64.0 * np.finfo(float).eps) > 2:
+                        raise ValueError("simultaneous multistate MASH boundaries are ambiguous")
+                    updated, hop = self._impulse(q, p, coefficients, active, target, state.time + elapsed)
+                    p[:] = updated
+                    if hop.accepted:
+                        trial.active_surface = target
+                    hops.append(hop)
+                q, p, coefficients = self._unpack(y)
+                next_derivs = None
+            trial.q[:], trial.p[:], trial.coefficients[:] = q, p, coefficients
+            trial.step += 1
+            trial.time += self.dt
+            self._check(trial)
+            end_cache = self._frame_cache
+        except BaseException:
+            self._fsal_state = None
+            raise
         state.q[:], state.p[:], state.coefficients[:] = trial.q, trial.p, trial.coefficients
         state.step, state.time = trial.step, trial.time
         state.active_surface, state.sampling = trial.active_surface, trial.sampling
         self.last_hops = tuple(hops)
         self.last_hop = hops[-1] if hops else None
+        if (can_fsal and end_cache is not None
+                and end_cache[0].shape == state.q.shape and np.array_equal(state.q, end_cache[0])):
+            self._fsal_state = (id(self.potential), state.q.copy(), end_cache[1], next_derivs)
+        else:
+            self._fsal_state = None
         return state
 
     def attempt_hop(self, state, target):

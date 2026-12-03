@@ -25,7 +25,7 @@ from ..rp_mash_ba import RPMASHBAState
 from ..spin_mapping import SMNRPMDState, W_RADIUS
 from ..surface_hopping import RPSHState
 from ..system import System
-from .nonadiabatic import _streams
+from .nonadiabatic import _atomic_savez_fast, _streams
 
 
 _KIND = "PyRPMD.extended_nonadiabatic_trajectory.v1"
@@ -113,7 +113,8 @@ def _append(history, dynamics, state, method):
         history[key].append(np.array(value, copy=True))
 
 
-def _save(path, config, identity, index, state, streams, history):
+def _save(path, config, identity, index, state, streams, history, *,
+          sync_file=True, sync_dir=True):
     metadata = {"format": _KIND, "physics_fingerprint": identity, "trajectory": int(index),
                 "method": config["method"], "state_class": type(state).__name__,
                 **_execution_metadata(config),
@@ -125,7 +126,7 @@ def _save(path, config, identity, index, state, streams, history):
     for key in _state_names(config["method"]):
         value = getattr(state, key)
         arrays[key] = np.asarray(value, dtype=np.int64) if key == "active_surface" else np.asarray(value)
-    atomic_savez(path, kind=_KIND, **arrays)
+    _atomic_savez_fast(path, kind=_KIND, sync_file=sync_file, sync_dir=sync_dir, **arrays)
 
 
 def _typed(value, shape, dtype, label):
@@ -294,6 +295,8 @@ def _trajectory(task):
     try:
         dynamics = _driver(config, system, streams[2])
         identity = fingerprint(scientific_config(config), system)
+        target = config["ensemble"]["steps"]
+        stride, block = config["ensemble"]["sample_stride"], config["dynamics"]["block_steps"]
         if path.exists():
             if not config.get("resume", False):
                 raise ValueError("existing trajectory requires resume")
@@ -302,15 +305,17 @@ def _trajectory(task):
             state = _initialize(config, system, dynamics, streams)
             history = {key: [] for key in _history_names(config["method"])}
             _append(history, dynamics, state, config["method"])
-            _save(path, config, identity, index, state, streams, history)
-        target = config["ensemble"]["steps"]
-        stride, block = config["ensemble"]["sample_stride"], config["dynamics"]["block_steps"]
+            done = state.step == target
+            _save(path, config, identity, index, state, streams, history,
+                  sync_file=done, sync_dir=done)
         while state.step < target:
             dynamics.step(state)
             if state.step % stride == 0 or state.step == target:
                 _append(history, dynamics, state, config["method"])
             if state.step % block == 0 or state.step == target:
-                _save(path, config, identity, index, state, streams, history)
+                done = state.step == target
+                _save(path, config, identity, index, state, streams, history,
+                      sync_file=done, sync_dir=done)
         if failure.exists():
             failure.unlink()
         return str(path)

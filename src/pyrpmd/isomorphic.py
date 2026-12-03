@@ -139,6 +139,9 @@ not a claim that Ehrenfest propagation preserves the quantum thermal trace.
         self.integrator = CayleyIntegrator(masses, beta, nbeads, dt, native=native,
                                           scheme=integrator, threads=threads)
         self._integrator_signature = integrator_signature(self.integrator)
+        self._fsal_cache = None
+        from .nonadiabatic import _is_stateless_diabatic
+        self._can_fsal = _is_stateless_diabatic(potential)
 
     def _check(self, state):
         if not isinstance(state, IsomorphicEhrenfestState):
@@ -160,31 +163,61 @@ not a claim that Ehrenfest propagation preserves the quantum thermal trace.
                 or self.potential.nbeads != self.integrator.nbeads):
             raise ValueError("isomorphic dynamics parameters are immutable")
 
-    def _potential_step(self, state, duration):
-        result = self.potential.evaluate(state.q)
-        energies, vectors = np.linalg.eigh(result.matrix)
+    def _potential_step(self, state, duration, *, precomputed=None):
+        if precomputed is None:
+            result = self.potential.evaluate(state.q)
+            energies, vectors = np.linalg.eigh(result.matrix)
+        else:
+            result, energies, vectors = precomputed
         ce = vectors.T @ state.amplitudes
         phase = 0.5 * duration * (energies[:, None] - energies[None, :])
         integrated = (duration * np.sinc(phase / np.pi) * np.exp(1j * phase)
                       * ce.conj()[:, None] * ce[None, :])
-        gradient = np.einsum("si,stbac,tj->ijbac", vectors, result.gradients,
-                             vectors, optimize=True)
-        state.p -= self.integrator.nbeads * np.einsum("ij,ijbac->bac", integrated,
-                                                     gradient, optimize=True).real
+        density = (vectors @ integrated.real) @ vectors.T
+        state.p -= self.integrator.nbeads * np.einsum("st,stbac->bac", density, result.gradients)
         state.amplitudes[:] = vectors @ (ce * np.exp(-1j * duration * energies))
+        return result, energies, vectors
 
     def step(self, state):
         self._check(state)
         trial = state.copy()
-        self._potential_step(trial, self.integrator.dt / 2)
-        self.integrator.free_step(trial.q, trial.p)
-        self._potential_step(trial, self.integrator.dt / 2)
-        trial.step += 1
-        trial.time += self.integrator.dt
-        self._check(trial)
+        unpatched_step = (
+            type(self)._potential_step is IsomorphicEhrenfestDynamics._potential_step
+            and "_potential_step" not in self.__dict__
+        )
+        can_cache = (
+            unpatched_step
+            and self._can_fsal
+            and type(self.potential).evaluate is IsomorphicPotential.evaluate
+            and "evaluate" not in self.potential.__dict__
+        )
+        res1 = e1 = u1 = None
+        try:
+            if unpatched_step:
+                cache = self._fsal_cache if can_cache else None
+                if (cache is not None and cache[0] == id(self.potential.potential)
+                        and cache[1].shape == trial.q.shape and np.array_equal(trial.q, cache[1])):
+                    pre0 = (cache[2], cache[3], cache[4])
+                else:
+                    pre0 = None
+                self._potential_step(trial, self.integrator.dt / 2, precomputed=pre0)
+                self.integrator.free_step(trial.q, trial.p)
+                res1, e1, u1 = self._potential_step(trial, self.integrator.dt / 2)
+            else:
+                self._potential_step(trial, self.integrator.dt / 2)
+                self.integrator.free_step(trial.q, trial.p)
+                self._potential_step(trial, self.integrator.dt / 2)
+            trial.step += 1
+            trial.time += self.integrator.dt
+            self._check(trial)
+        except BaseException:
+            self._fsal_cache = None
+            raise
         state.q[:], state.p[:] = trial.q, trial.p
         state.amplitudes[:] = trial.amplitudes
         state.step, state.time = trial.step, trial.time
+        if can_cache and res1 is not None:
+            self._fsal_cache = (id(self.potential.potential), trial.q.copy(), res1, e1, u1)
         return state
 
     def energy(self, state):

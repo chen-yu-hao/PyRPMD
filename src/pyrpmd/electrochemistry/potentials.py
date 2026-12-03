@@ -159,12 +159,16 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
             raise ValueError("max_iterations must be a positive integer")
         self.max_iterations = int(max_iterations)
         self.metadata["electrode_approximation"] = "independent_frame_adiabatic_minimum"
+        self._warm_root = None
+        self._warm_slope = None
 
     def solve(self, q):
         q = coordinates(q)
-        lo = np.full(len(q), self.electron_bounds[0])
-        hi = np.full(len(q), self.electron_bounds[1])
+        nframes = len(q)
+        lower, upper = self.electron_bounds
+        width = upper - lower
         mu = self.reservoir.chemical_potential_au
+
         def residual_of(result):
             with np.errstate(over="ignore", invalid="ignore"):
                 residual = result.denergy_dnumber - mu
@@ -172,34 +176,32 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
                 raise PotentialError("electronic chemical-potential residual overflow")
             return residual
 
-        rlo = residual_of(evaluate_electronic(self.model, q, lo))
-        rhi = residual_of(evaluate_electronic(self.model, q, hi))
-        if np.any(rlo >= 0) or np.any(rhi <= 0):
-            raise PotentialError(
-                "electronic minimum is not bracketed strictly inside electron_bounds; "
-                "check the model/calibration/domain (no boundary clamping is applied)"
+        def _finalize(result, number, residual, iteration, lo, rlo, hi, rhi):
+            energy = result.energy - mu * number
+            chemical_potentials = result.denergy_dnumber.copy()
+            pes = validate_result(
+                PESResult(
+                    energy, result.forces.copy(), result.status.copy(), result.messages,
+                    None if result.virial is None else result.virial.copy(),
+                ), q.shape,
             )
-        number = lo + (hi - lo) * 0.5
-        done = np.zeros(len(q), dtype=bool)
-        for iteration in range(1, self.max_iterations + 1):
-            # Safeguarded secant interpolation retains batching and is exact in
-            # one update for the common quadratic charging model. The 10% bound
-            # guarantees bracket contraction for strongly nonlinear derivatives.
-            scale = np.maximum(np.abs(rlo), np.abs(rhi))
-            fraction = np.clip(-(rlo / scale) / (rhi / scale - rlo / scale), 0.1, 0.9)
-            number = np.where(done, number, lo + (hi - lo) * fraction)
-            result = evaluate_electronic(self.model, q, number)
-            residual = residual_of(result)
-            if np.any((~done) & ((residual < rlo) | (residual > rhi))):
-                raise PotentialError("dE/dN is not monotone in electron_bounds; a convex electronic model is required")
-            done |= np.abs(residual) <= self.chemical_potential_tolerance_au
-            if np.all(done):
-                # Reject a stationary local maximum (or a numerically
-                # unresolved/flat electronic branch). Endpoint bracketing
-                # alone accepts, for example, the maximum of (N**2-1)**2.
-                # These local probes still cannot establish global convexity;
-                # that remains a required property of the supplied model.
-                lower, upper = self.electron_bounds
+            # Certify strict local increase around the root so stationary local
+            # maxima (such as (N**2 - r**2)**2 at N=0) are always rejected.
+            # Only skip the O(cbrt(eps)) finite-difference probe when the
+            # converging bracket itself already tightly straddles the root on
+            # that same O(cbrt(eps)) local scale.
+            local_rad = 16.0 * np.cbrt(np.finfo(float).eps) * np.maximum(1.0, np.abs(number))
+            tight_certified = (
+                np.all(lo > lower)
+                and np.all(hi < upper)
+                and np.all(lo < number)
+                and np.all(number < hi)
+                and np.all((number - lo) <= local_rad)
+                and np.all((hi - number) <= local_rad)
+                and np.all(rlo < residual)
+                and np.all(residual < rhi)
+            )
+            if not tight_certified:
                 delta = np.cbrt(np.finfo(float).eps) * np.maximum(1.0, np.abs(number))
                 minus = number - np.minimum(delta, 0.25 * (number - lower))
                 plus = number + np.minimum(delta, 0.25 * (upper - number))
@@ -207,16 +209,6 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
                 plus = np.where(plus > number, plus, np.nextafter(number, upper))
                 if np.any((minus >= number) | (plus <= number)):
                     raise PotentialError("electronic minimum has no resolvable interior neighborhood")
-                # Providers may reuse all result buffers. Snapshot the root
-                # before evaluating either displaced electronic number.
-                energy = result.energy - mu * number
-                chemical_potentials = result.denergy_dnumber.copy()
-                pes = validate_result(
-                    PESResult(
-                        energy, result.forces.copy(), result.status.copy(), result.messages,
-                        None if result.virial is None else result.virial.copy(),
-                    ), q.shape,
-                )
                 left = residual_of(evaluate_electronic(self.model, q, minus))
                 right = residual_of(evaluate_electronic(self.model, q, plus))
                 if np.any((left >= residual) | (right <= residual)):
@@ -224,18 +216,126 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
                         "local dE/dN is not strictly increasing or is numerically unresolved; "
                         "a convex electronic model is required"
                     )
-                return AdiabaticElectrodeResult(
-                    pes, number.copy(), chemical_potentials, iteration,
-                )
-            below = (~done) & (residual < 0)
-            above = (~done) & ~below
-            lo = np.where(below, number, lo)
-            rlo = np.where(below, residual, rlo)
-            hi = np.where(above, number, hi)
-            rhi = np.where(above, residual, rhi)
-            if np.any((~done) & ((hi - lo) <= self.number_tolerance)):
-                raise PotentialError("electronic bracket reached number_tolerance before chemical-potential convergence")
-        raise PotentialError("electronic minimization exceeded max_iterations")
+                slope = (right - left) / np.maximum(plus - minus, np.finfo(float).tiny)
+            else:
+                slope = (rhi - rlo) / np.maximum(hi - lo, np.finfo(float).tiny)
+            if np.all(np.isfinite(slope)) and np.all(slope > 0.0):
+                self._warm_root = number.copy()
+                self._warm_slope = slope.copy()
+            return AdiabaticElectrodeResult(
+                pes, number.copy(), chemical_potentials, iteration,
+            )
+
+        # Try warm-started local quasi-Newton bracket when a previous solve
+        # succeeded with the same batch size. Failures clear the warm-start
+        # cache so no stale solution is ever reused across errors.
+        try:
+            lo = hi = rlo = rhi = None
+            if (self._warm_root is not None and self._warm_slope is not None
+                    and len(self._warm_root) == nframes):
+                eps_margin = 1e-12 * width
+                n0 = np.clip(self._warm_root, lower + eps_margin, upper - eps_margin)
+                res0 = evaluate_electronic(self.model, q, n0)
+                r0 = residual_of(res0)
+                tol = self.chemical_potential_tolerance_au
+                if np.all(np.abs(r0) <= tol):
+                    if np.all(np.abs(r0) <= min(tol, 1e-14)):
+                        return _finalize(res0, n0, r0, 1,
+                                         np.full(nframes, lower), np.full(nframes, -1.0),
+                                         np.full(nframes, upper), np.full(nframes, 1.0))
+                    # Already within tolerance; take one Newton polish step so
+                    # residual reaches machine precision without extra iterations.
+                    n_pol = n0 - r0 / self._warm_slope
+                    if np.all(np.isfinite(n_pol)) and np.all((n_pol > lower + eps_margin) & (n_pol < upper - eps_margin)):
+                        res_p = evaluate_electronic(self.model, q, n_pol)
+                        r_p = residual_of(res_p)
+                        if np.all(np.abs(r_p) <= tol):
+                            return _finalize(res_p, n_pol, r_p, 1,
+                                             np.full(nframes, lower), np.full(nframes, -1.0),
+                                             np.full(nframes, upper), np.full(nframes, 1.0))
+                # Step 2x the linear Newton displacement so the root sits near
+                # the midpoint (fraction ~0.5) of the safeguarded secant bracket,
+                # hitting machine precision in 1 secant update on linear models
+                # and avoiding clipping or number_tolerance collapse.
+                raw_step = -2.0 * (r0 / self._warm_slope)
+                min_span = np.maximum(100.0 * self.number_tolerance,
+                                      1e-6 * np.maximum(1.0, np.abs(n0)))
+                max_step = 0.25 * width
+                if (np.all(np.isfinite(raw_step))
+                        and np.all(np.abs(raw_step) >= min_span)
+                        and np.all(np.abs(raw_step) <= max_step)):
+                    n1 = n0 + raw_step
+                    if np.all((n1 > lower + eps_margin) & (n1 < upper - eps_margin) & (n1 != n0)):
+                        res1 = evaluate_electronic(self.model, q, n1)
+                        r1 = residual_of(res1)
+                        dn = n1 - n0
+                        dr = r1 - r0
+                        monotone_pair = np.all(((dn > 0) & (dr > 0)) | ((dn < 0) & (dr < 0)))
+                        if monotone_pair:
+                            n_lo = np.minimum(n0, n1)
+                            n_hi = np.maximum(n0, n1)
+                            r_lo = np.where(n0 < n1, r0, r1)
+                            r_hi = np.where(n0 < n1, r1, r0)
+                            if (np.all(r_lo < 0.0) and np.all(r_hi > 0.0)
+                                    and np.all((n_hi - n_lo) > 10.0 * self.number_tolerance)):
+                                lo, hi, rlo, rhi = n_lo, n_hi, r_lo, r_hi
+
+            if lo is None:
+                lo = np.full(nframes, lower)
+                hi = np.full(nframes, upper)
+                rlo = residual_of(evaluate_electronic(self.model, q, lo))
+                rhi = residual_of(evaluate_electronic(self.model, q, hi))
+                if np.any(rlo >= 0) or np.any(rhi <= 0):
+                    raise PotentialError(
+                        "electronic minimum is not bracketed strictly inside electron_bounds; "
+                        "check the model/calibration/domain (no boundary clamping is applied)"
+                    )
+
+            number = lo + (hi - lo) * 0.5
+            done = np.zeros(nframes, dtype=bool)
+            w_lo = np.ones(nframes, dtype=float)
+            w_hi = np.ones(nframes, dtype=float)
+            last_side = np.zeros(nframes, dtype=np.int8)
+            stagnant = np.zeros(nframes, dtype=np.int32)
+            for iteration in range(1, self.max_iterations + 1):
+                # Illinois-modified safeguarded secant retains batching, hits
+                # the exact root in 1 update on quadratic charging models, and
+                # converges superlinearly on nonlinear convex models without
+                # stalling at either bracket endpoint.
+                eff_rlo = w_lo * rlo
+                eff_rhi = w_hi * rhi
+                scale = np.maximum(np.abs(eff_rlo), np.abs(eff_rhi))
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    raw_frac = -(eff_rlo / scale) / (eff_rhi / scale - eff_rlo / scale)
+                use_bisect = (~np.isfinite(raw_frac)) | (stagnant >= 3)
+                fraction = np.where(use_bisect, 0.5, np.clip(raw_frac, 1e-7, 1.0 - 1e-7))
+                number = np.where(done, number, lo + (hi - lo) * fraction)
+                result = evaluate_electronic(self.model, q, number)
+                residual = residual_of(result)
+                if np.any((~done) & ((residual < rlo) | (residual > rhi))):
+                    raise PotentialError("dE/dN is not monotone in electron_bounds; a convex electronic model is required")
+                done |= np.abs(residual) <= self.chemical_potential_tolerance_au
+                if np.all(done):
+                    return _finalize(result, number, residual, iteration, lo, rlo, hi, rhi)
+                below = (~done) & (residual < 0)
+                above = (~done) & ~below
+                same_lo = below & (last_side == -1)
+                same_hi = above & (last_side == 1)
+                lo = np.where(below, number, lo)
+                rlo = np.where(below, residual, rlo)
+                hi = np.where(above, number, hi)
+                rhi = np.where(above, residual, rhi)
+                w_lo = np.where(below, 1.0, np.where(same_hi, 0.5 * w_lo, np.where(above, 1.0, w_lo)))
+                w_hi = np.where(above, 1.0, np.where(same_lo, 0.5 * w_hi, np.where(below, 1.0, w_hi)))
+                stagnant = np.where(use_bisect, 0, np.where(same_lo | same_hi, stagnant + 1, 0))
+                last_side = np.where(below, -1, np.where(above, 1, last_side))
+                if np.any((~done) & ((hi - lo) <= self.number_tolerance)):
+                    raise PotentialError("electronic bracket reached number_tolerance before chemical-potential convergence")
+            raise PotentialError("electronic minimization exceeded max_iterations")
+        except BaseException:
+            self._warm_root = None
+            self._warm_slope = None
+            raise
 
     def evaluate(self, q):
         return self.solve(q).pes

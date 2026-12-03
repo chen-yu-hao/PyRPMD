@@ -96,21 +96,30 @@ class ConstantPotentialDiabaticPotential(Potential):
     No native context from either component describes the combined matrix.
     """
 
-    def __init__(self, matrix_potential, electrode_potential):
+    def __init__(self, matrix_potential, electrode_potential, *, trajectory_batch_safe=None):
         if not isinstance(electrode_potential, AdiabaticElectrodePotential):
             raise TypeError("electrode_potential must be an AdiabaticElectrodePotential")
+        if trajectory_batch_safe is not None and not isinstance(trajectory_batch_safe, (bool, np.bool_)):
+            raise ValueError("trajectory_batch_safe must be a bool or None")
         matrix_metadata = _component_metadata(matrix_potential, "matrix_potential")
         electrode_metadata = _component_metadata(electrode_potential, "electrode_potential")
         # The scalar wrapper intentionally exports conservative metadata, so
         # also inspect explicit flags on its underlying number-dependent model.
-        _component_metadata(electrode_potential.model, "electrode model")
+        model_metadata = _component_metadata(electrode_potential.model, "electrode model")
         self.matrix_potential = matrix_potential
         self.electrode_potential = electrode_potential
+        if trajectory_batch_safe is not None:
+            batch_safe = bool(trajectory_batch_safe)
+        else:
+            batch_safe = not any(
+                meta.get("trajectory_batch_safe") is False
+                for meta in (matrix_metadata, electrode_metadata, model_metadata)
+            )
         self.metadata = {
             "provider": "constant_potential_diabatic",
             "thread_safety": "context_serial", "execution_device": "cpu",
             "requires_atomic_units": True, "derivative": "gradient",
-            "batch_independent": True, "trajectory_batch_safe": False,
+            "batch_independent": True, "trajectory_batch_safe": batch_safe,
             "electrode_approximation": "common_scalar_independent_frame_adiabatic_minimum",
             "constant_potential_matrix_model": "state_independent_charging",
         }

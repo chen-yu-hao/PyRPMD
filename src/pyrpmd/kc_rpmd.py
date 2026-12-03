@@ -11,12 +11,21 @@ import copy
 from dataclasses import dataclass
 
 import numpy as np
-from scipy.special import expit, logsumexp
 
 from ._matrix_path import ScaledProduct, integrator_signature, real_diabatic
 from .dynamics import CayleyIntegrator, State
-from .nonadiabatic import _positive_integer
+from .nonadiabatic import _is_stateless_diabatic, _positive_integer
 from .potentials.base import PotentialError, coordinates
+
+
+def _expit_vec(x):
+    return np.where(x >= 0.0, 1.0 / (1.0 + np.exp(-np.minimum(x, 709.0))),
+                    np.exp(np.maximum(x, -709.0)) / (1.0 + np.exp(np.maximum(x, -709.0))))
+
+
+def _logsumexp_vec(x):
+    m = float(np.max(x))
+    return m + float(np.log(np.sum(np.exp(x - m))))
 
 
 @dataclass(frozen=True)
@@ -120,10 +129,16 @@ coupling to positive.  Sign changes and complex coupling are rejected.
         kink = float(product.matrix[0, 2] + product.matrix[1, 3])
         if not np.isfinite(kink) or kink <= 0:
             raise PotentialError("KC kink weight is numerically unresolved")
-        dlog_kink = np.empty_like(gcommon)
-        for bead in range(self.nbeads):
-            insertion = product.insertion(bead, d_augmented[bead])
-            dlog_kink[bead] = (insertion[0, 2] + insertion[1, 3]) / kink
+        logs = product.prefix_logs[:-1] + product.suffix_logs[1:] - product.log_scale
+        with np.errstate(over="ignore", invalid="ignore"):
+            scales = np.exp(logs) / kink
+            weight_mat = (
+                product.prefix[:-1, 0, :, None] * product.suffix[1:, None, :, 2]
+                + product.prefix[:-1, 1, :, None] * product.suffix[1:, None, :, 3]
+            ) * scales[:, None, None]
+            dlog_kink = np.einsum("bjk,bjkac->bac", weight_mat, d_augmented)
+        if not np.isfinite(dlog_kink).all():
+            raise PotentialError("ill-conditioned matrix-path derivative")
         log_kink = np.log(kink) + product.log_scale + log_scales.sum()
         pure_logs = -tau * diagonal.sum(axis=0)
         pure_gradients = -tau * gdiag
@@ -152,9 +167,9 @@ coupling to positive.  Sign changes and complex coupling are rejected.
         displacement = float(y) - sectors
         argument = 2 * self.b * (np.abs(displacement) - 0.5)
         log_restraint = -np.logaddexp(0, argument)
-        dlog_restraint = -2 * self.b * np.sign(displacement) * expit(argument)
+        dlog_restraint = -2 * self.b * np.sign(displacement) * _expit_vec(argument)
         sector_logs = np.array([pure_logs[0], log_kink + penalty_log, pure_logs[1]]) + log_restraint
-        log_total = float(logsumexp(sector_logs))
+        log_total = _logsumexp_vec(sector_logs)
         weights = np.exp(sector_logs - log_total)
         dlog_total = (weights[0] * pure_gradients[:, 0]
                       + weights[1] * (dlog_kink + dpenalty)
@@ -203,6 +218,8 @@ Energy and all nuclear momenta use PyRPMD's ordinary sum-bead convention.
                                           native=native, scheme=integrator, threads=threads)
         self._integrator_signature = integrator_signature(self.integrator)
         self.auxiliary_mass = nbeads * calibration.auxiliary_mass(beta)
+        self._fsal_cache = None
+        self._can_fsal = _is_stateless_diabatic(potential)
 
     def _check(self, state):
         if not isinstance(state, KCRPMDState):
@@ -222,20 +239,37 @@ Energy and all nuclear momenta use PyRPMD's ordinary sum-bead convention.
         self._check(state)
         trial = state.copy()
         dt = self.integrator.dt
-        before = self.potential.evaluate(trial.q, trial.y)
-        trial.p += 0.5 * dt * before.nuclear_forces
-        trial.p_y += 0.5 * dt * before.auxiliary_force
-        self.integrator.free_step(trial.q, trial.p)
-        trial.y += dt * trial.p_y / self.auxiliary_mass
-        after = self.potential.evaluate(trial.q, trial.y)
-        trial.p += 0.5 * dt * after.nuclear_forces
-        trial.p_y += 0.5 * dt * after.auxiliary_force
-        trial.step += 1
-        trial.time += dt
-        self._check(trial)
+        can_cache = (
+            self._can_fsal
+            and type(self.potential).evaluate is KCRPMDPotential.evaluate
+            and "evaluate" not in self.potential.__dict__
+        )
+        try:
+            cache = self._fsal_cache if can_cache else None
+            if (cache is not None and cache[0] == id(self.potential.potential)
+                    and cache[1].shape == trial.q.shape and cache[2] == float(trial.y)
+                    and np.array_equal(trial.q, cache[1])):
+                before = cache[3]
+            else:
+                before = self.potential.evaluate(trial.q, trial.y)
+            trial.p += 0.5 * dt * before.nuclear_forces
+            trial.p_y += 0.5 * dt * before.auxiliary_force
+            self.integrator.free_step(trial.q, trial.p)
+            trial.y += dt * trial.p_y / self.auxiliary_mass
+            after = self.potential.evaluate(trial.q, trial.y)
+            trial.p += 0.5 * dt * after.nuclear_forces
+            trial.p_y += 0.5 * dt * after.auxiliary_force
+            trial.step += 1
+            trial.time += dt
+            self._check(trial)
+        except BaseException:
+            self._fsal_cache = None
+            raise
         state.q[:], state.p[:] = trial.q, trial.p
         state.y, state.p_y = trial.y, trial.p_y
         state.step, state.time = trial.step, trial.time
+        if can_cache:
+            self._fsal_cache = (id(self.potential.potential), trial.q.copy(), float(trial.y), after)
         return state
 
     def _spring_energy(self, state):

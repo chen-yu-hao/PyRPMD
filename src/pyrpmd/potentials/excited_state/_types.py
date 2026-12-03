@@ -93,6 +93,20 @@ class BackendResult:
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
 
+def _clone_json_mapping(mapping: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in mapping.items():
+        if v is None or isinstance(v, (bool, int, float, str)):
+            out[k] = v
+        elif isinstance(v, dict):
+            out[k] = _clone_json_mapping(v)
+        elif isinstance(v, list) and all(x is None or isinstance(x, (bool, int, float, str)) for x in v):
+            out[k] = list(v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
 @dataclass(frozen=True)
 class ExcitedStateFrameContext:
     """Opaque process-local context returned to ``AdiabaticPythonPotential``."""
@@ -140,7 +154,7 @@ class ExcitedStateFrameContext:
             if tdc.shape != (nstates, nstates) or not np.isfinite(tdc).all():
                 raise ValueError("context time-derivative couplings must be finite [S,S]")
             object.__setattr__(self, "time_derivative_couplings", tdc)
-        object.__setattr__(self, "diagnostics", copy.deepcopy(dict(self.diagnostics)))
+        object.__setattr__(self, "diagnostics", _clone_json_mapping(self.diagnostics))
 
 
 @dataclass(frozen=True)
@@ -163,6 +177,7 @@ class ExcitedStateBackend(ABC):
 
     name = "abstract"
     program_version = "unknown"
+    requires_scratch = True
 
     @abstractmethod
     def calculate(

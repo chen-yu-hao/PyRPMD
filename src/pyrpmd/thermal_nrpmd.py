@@ -25,6 +25,8 @@ from .nonadiabatic import (
     DiabaticResult,
     NRPMDDynamics,
     NRPMDState,
+    _is_self_validating_diabatic,
+    _is_stateless_diabatic,
     _mint,
     _positive_integer,
     validate_diabatic_result,
@@ -100,36 +102,49 @@ class _SplitMatrix:
     mapping: DiabaticResult
     half_boltzmann: np.ndarray
     log_weight_shift: float
+    log_weight_shifts: np.ndarray | None = None
 
 
-def _split_matrix(potential, q, beta, nstates, *, boltzmann=True):
-    result = validate_diabatic_result(potential.evaluate(q), q.shape, nstates)
+def _split_matrix(potential, q, beta, nstates, *, boltzmann=True,
+                  beta_bead=None, need_gradients=True):
+    if _is_self_validating_diabatic(potential, nstates):
+        result = potential.evaluate(q)
+    else:
+        result = validate_diabatic_result(potential.evaluate(q), q.shape, nstates)
     # The 2013 X/P-position projection is a signed distribution for real
     # matrices.  Extending it to SOC requires complex phase reweighting.
-    if np.any(np.imag(result.matrix) != 0) or np.any(np.imag(result.gradients) != 0):
+    if np.iscomplexobj(result.matrix) and np.any(np.imag(result.matrix) != 0):
+        raise PotentialError("thermal NRPMD sampling requires real symmetric matrices; complex phase sampling is not implemented")
+    if np.iscomplexobj(result.gradients) and np.any(np.imag(result.gradients) != 0):
         raise PotentialError("thermal NRPMD sampling requires real symmetric matrices; complex phase sampling is not implemented")
     matrix = np.array(result.matrix.real, dtype=float, copy=True)
-    gradients = np.array(result.gradients.real, dtype=float, copy=True)
     scalar = np.trace(matrix, axis1=1, axis2=2) / nstates
-    scalar_gradient = np.einsum("biiac->bac", gradients) / nstates
-    identity = np.eye(nstates)
-    matrix -= scalar[:, None, None] * identity
-    gradients -= scalar_gradient[:, None, None] * identity[None, :, :, None, None]
+    diag_idx = np.arange(nstates)
+    matrix[:, diag_idx, diag_idx] -= scalar[:, None]
+    if need_gradients:
+        gradients = np.array(result.gradients.real, dtype=float, copy=True)
+        scalar_gradient = np.trace(gradients, axis1=1, axis2=2) / nstates
+        gradients[:, diag_idx, diag_idx] -= scalar_gradient[:, None, :, :]
+        mapping = DiabaticResult(matrix, gradients)
+    else:
+        scalar_gradient = np.empty((0, q.shape[1], 3), dtype=float)
+        mapping = DiabaticResult(matrix, np.empty((0, nstates, nstates, q.shape[1], 3), dtype=float))
     if not boltzmann:
         # Real-time MInt diagonalizes the mapping matrix itself.  Do not
         # duplicate that eigensolve or build unused thermal exponentials.
-        return _SplitMatrix(scalar, scalar_gradient, DiabaticResult(matrix, gradients),
+        return _SplitMatrix(scalar, scalar_gradient, mapping,
                             np.empty((0, nstates, nstates)), 0.0)
     energies, vectors = np.linalg.eigh(matrix)
     # Shift each exponential by its minimum eigenvalue.  The omitted scalar
     # factor enters W twice per bead and is restored in logarithmic form.
     lower = energies[:, 0]
-    beta_bead = beta / len(q)
-    exponential = np.exp(-0.5 * beta_bead * (energies - lower[:, None]))
+    b_bead = beta / len(q) if beta_bead is None else float(beta_bead)
+    exponential = np.exp(-0.5 * b_bead * (energies - lower[:, None]))
     half = (vectors * exponential[:, None, :]) @ vectors.swapaxes(1, 2)
+    shifts = -b_bead * lower
     return _SplitMatrix(
-        scalar, scalar_gradient, DiabaticResult(matrix, gradients), half,
-        float(-beta_bead * lower.sum()),
+        scalar, scalar_gradient, mapping, half,
+        float(shifts.sum()), shifts,
     )
 
 
@@ -209,19 +224,37 @@ class ThermalNRPMDDynamics(NRPMDDynamics):
         self._check(state)
         trial = state.copy()
         half = 0.5 * self.dt
-        first = self._thermal_evaluate(trial.q)
-        trial.p -= half * first.scalar_gradient
-        _mint(trial, first.mapping, half)
-        self.integrator.free_step(trial.q, trial.p)
-        second = self._thermal_evaluate(trial.q)
-        _mint(trial, second.mapping, half)
-        trial.p -= half * second.scalar_gradient
-        trial.step += 1
-        trial.time += self.dt
-        self._check(trial)
+        from .nonadiabatic import _is_stateless_diabatic
+        can_cache = (
+            getattr(self, "_can_fsal", True)
+            and _is_stateless_diabatic(self.potential)
+            and type(self)._thermal_evaluate is ThermalNRPMDDynamics._thermal_evaluate
+            and "_thermal_evaluate" not in self.__dict__
+        )
+        try:
+            cache = getattr(self, "_thermal_fsal_cache", None) if can_cache else None
+            if (cache is not None and cache[0] == id(self.potential)
+                    and cache[1].shape == trial.q.shape and np.array_equal(trial.q, cache[1])):
+                first, eigs0 = cache[2], cache[3]
+            else:
+                first, eigs0 = self._thermal_evaluate(trial.q), None
+            trial.p -= half * first.scalar_gradient
+            _mint(trial, first.mapping, half, eigensystem=eigs0)
+            self.integrator.free_step(trial.q, trial.p)
+            second = self._thermal_evaluate(trial.q)
+            eigs1 = _mint(trial, second.mapping, half)
+            trial.p -= half * second.scalar_gradient
+            trial.step += 1
+            trial.time += self.dt
+            self._check(trial)
+        except BaseException:
+            self._thermal_fsal_cache = None
+            raise
         for key in ("q", "p", "mapping_q", "mapping_p"):
             getattr(state, key)[:] = getattr(trial, key)
         state.step, state.time = trial.step, trial.time
+        if can_cache:
+            self._thermal_fsal_cache = (id(self.potential), trial.q.copy(), second, eigs1)
         return state
 
     def energy(self, state):
@@ -297,6 +330,32 @@ class ThermalEnsemble:
         object.__setattr__(self, "sampling_diagnostics", copy.deepcopy(self.sampling_diagnostics))
 
 
+def _copy_rng_state(value):
+    if isinstance(value, dict):
+        return {k: _copy_rng_state(v) for k, v in value.items()}
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if isinstance(value, list):
+        return [_copy_rng_state(v) for v in value]
+    return value
+
+
+def _bias_correction(bias, q, beta):
+    if bias is None:
+        return 0.0
+    energy, force = bias.energy_force(q)
+    raw_energy, raw_force = np.asarray(energy), np.asarray(force)
+    if (raw_energy.ndim != 0 or raw_energy.dtype.kind not in "fiu"
+            or not np.isfinite(raw_energy)
+            or raw_force.shape != q.shape or raw_force.dtype.kind not in "fiu"
+            or not np.isfinite(raw_force).all()):
+        raise ValueError("static umbrella must return a finite scalar energy and real [P,N,3] force")
+    correction = beta / len(q) * float(raw_energy)
+    if not np.isfinite(correction):
+        raise FloatingPointError("static umbrella statistical weight overflowed")
+    return float(correction)
+
+
 class ThermalNRPMDSampler:
     """Metropolis sampler of the absolute SEO-projected thermal distribution.
 
@@ -327,7 +386,7 @@ class ThermalNRPMDSampler:
         self.sweeps = 0
         self.attempted = {"nuclear": 0, "centroid": 0, "mapping": 0}
         self.accepted = dict.fromkeys(self.attempted, 0)
-        self._split = _split_matrix(potential, self.q, self.beta, self.nstates)
+        self._split = _split_matrix(potential, self.q, self.beta, self.nstates, need_gradients=False)
         for _ in range(100):
             self.x = self.rng.normal(scale=np.sqrt(0.5), size=(len(self.q), self.nstates))
             self.y = self.rng.normal(scale=np.sqrt(0.5), size=self.x.shape)
@@ -359,11 +418,31 @@ class ThermalNRPMDSampler:
 
     def _nuclear_move(self, kind, bead=None):
         q = self.q.copy()
+        nbeads = len(q)
         if bead is None:
             q += self.rng.normal(scale=self.centroid_step, size=q.shape[1:])
         else:
             q[bead] += self.rng.normal(scale=self.nuclear_step, size=q.shape[1:])
-        split = _split_matrix(self.potential, q, self.beta, self.nstates)
+        if (bead is not None and nbeads > 1
+                and self._split.log_weight_shifts is not None
+                and _is_stateless_diabatic(self.potential)
+                and getattr(self.potential, "metadata", {}).get("batch_independent") is not False):
+            single = _split_matrix(
+                self.potential, q[bead:bead + 1], self.beta, self.nstates,
+                beta_bead=self.beta / nbeads, need_gradients=False,
+            )
+            scalar = self._split.scalar.copy()
+            scalar[bead] = single.scalar[0]
+            half = self._split.half_boltzmann.copy()
+            half[bead] = single.half_boltzmann[0]
+            shifts = self._split.log_weight_shifts.copy()
+            shifts[bead] = single.log_weight_shifts[0]
+            split = _SplitMatrix(
+                scalar, self._split.scalar_gradient, self._split.mapping,
+                half, float(shifts.sum()), shifts,
+            )
+        else:
+            split = _split_matrix(self.potential, q, self.beta, self.nstates, need_gradients=False)
         weight = self._sampling_weight(split, q, self.x, self.y)
         if self._accept(weight.log_density - self._weight.log_density, kind):
             self.q, self._split, self._weight = q, split, weight
@@ -371,22 +450,55 @@ class ThermalNRPMDSampler:
     def sweep(self):
         self._check_static_bias()
         before = (self.q, self.x, self.y, self._split, self._weight, self.sweeps,
-                  self.attempted.copy(), self.accepted.copy(), copy.deepcopy(self.rng.bit_generator.state))
+                  self.attempted.copy(), self.accepted.copy(), _copy_rng_state(self.rng.bit_generator.state))
         try:
             self._nuclear_move("centroid")
-            for bead in self.rng.permutation(len(self.q)):
+            nbeads = len(self.q)
+            for bead in self.rng.permutation(nbeads):
                 self._nuclear_move("nuclear", bead)
-            for bead in self.rng.permutation(len(self.q)):
-                x, y = self.x.copy(), self.y.copy()
-                x[bead] = self.rng.normal(scale=np.sqrt(0.5), size=self.nstates)
-                y[bead] = self.rng.normal(scale=np.sqrt(0.5), size=self.nstates)
-                weight = self._sampling_weight(self._split, self.q, x, y)
+            # Precompute q-dependent nuclear/bias terms once for all P mapping moves.
+            dq = self.q - np.roll(self.q, -1, axis=0)
+            spring = 0.5 * (nbeads / self.beta) ** 2 * np.sum(self.masses[None, :, None] * dq**2)
+            nuclear_plus_bias = (self.beta / nbeads * (spring + self._split.scalar.sum())
+                                 + _bias_correction(self._bias, self.q, self.beta))
+            half_b = self._split.half_boltzmann
+            log_shift = self._split.log_weight_shift
+            mx_cur = np.matmul(half_b, self.x[..., None])[..., 0]
+            gauss_cur = float(np.sum(self.x * self.x + self.y * self.y))
+            scale = np.sqrt(0.5)
+            for bead in self.rng.permutation(nbeads):
+                new_xb = self.rng.normal(scale=scale, size=self.nstates)
+                new_yb = self.rng.normal(scale=scale, size=self.nstates)
+                mx_try = mx_cur.copy()
+                mx_try[bead] = half_b[bead] @ new_xb
+                y_try = self.y.copy()
+                y_try[bead] = new_yb
+                prev_y = np.roll(y_try, 1, axis=0)
+                left = np.sum(prev_y * mx_try, axis=1)
+                right = np.sum(y_try * mx_try, axis=1)
+                gaussian_change = float(np.sum(new_xb * new_xb + new_yb * new_yb
+                                               - self.x[bead] * self.x[bead]
+                                               - self.y[bead] * self.y[bead]))
+                if np.any(left == 0) or np.any(right == 0):
+                    weight = ThermalWeight(-math.inf, 0.0, np.full(self.nstates, np.nan), -math.inf)
+                else:
+                    log_abs = float(np.log(np.abs(left)).sum() + np.log(np.abs(right)).sum() + log_shift)
+                    sign = float(np.prod(np.sign(left)) * np.prod(np.sign(right)))
+                    population = np.mean(prev_y * mx_try / left[:, None], axis=0)
+                    log_density = log_abs - (gauss_cur + gaussian_change) - nuclear_plus_bias
+                    if not np.isfinite(log_density) or not np.isfinite(population).all():
+                        raise FloatingPointError("thermal NRPMD statistical weight overflowed")
+                    population.flags.writeable = False
+                    weight = ThermalWeight(float(log_density), sign, population, log_abs)
                 # Independence-Hastings correction cancels the Gaussian
                 # mapping density.  Omitting this term biases thermal states.
-                gaussian_change = np.sum(x[bead]**2 + y[bead]**2 - self.x[bead]**2 - self.y[bead]**2)
                 delta = weight.log_density - self._weight.log_density + gaussian_change
                 if self._accept(delta, "mapping"):
-                    self.x, self.y, self._weight = x, y, weight
+                    x_new = self.x.copy()
+                    x_new[bead] = new_xb
+                    self.x, self.y, self._weight = x_new, y_try, weight
+                    mx_cur = mx_try
+                    gauss_cur += gaussian_change
             self.sweeps += 1
         except BaseException:
             (self.q, self.x, self.y, self._split, self._weight, self.sweeps,

@@ -13,7 +13,10 @@ import numpy as np
 
 from .dynamics import State, _state_clock
 from .potentials.base import PotentialError
-from .rp_mash import MASHHop, RPMASHDynamics, _positive_scalar
+from .rp_mash import (
+    MASHHop, RPMASHDynamics, _YOSHIDA_C1, _YOSHIDA_C2, _YOSHIDA_W0, _YOSHIDA_W1,
+    _positive_scalar, _rodrigues_rotate,
+)
 from .spin_mapping import _spin_kernel, _two_state_index, _unit_vectors
 
 
@@ -77,14 +80,35 @@ class RPMASHBADynamics(RPMASHDynamics):
 
     def __init__(self, potential, masses, beta, nbeads, dt, nstates=2, *, seed=0,
                  rtol=1e-9, atol=1e-11, max_step=None, max_events=64,
-                 gap_tolerance=1e-10, native=False, threads=1):
+                 gap_tolerance=1e-10, native=False, threads=1,
+                 integrator="adaptive-dop853"):
         rtol = _positive_scalar(rtol, "rtol")
         if rtol < 100.0 * np.finfo(float).eps:
             raise ValueError("rtol is below DOP853's double-precision minimum; "
                              "it would be silently increased")
         super().__init__(potential, masses, beta, nbeads, dt, nstates, seed=seed,
                          rtol=rtol, atol=atol, max_step=max_step, max_events=max_events,
-                         gap_tolerance=gap_tolerance, native=native, threads=threads)
+                         gap_tolerance=gap_tolerance, native=native, threads=threads,
+                         integrator=integrator)
+
+    def _can_cache_electronic(self):
+        from .nonadiabatic import _is_stateless_diabatic
+
+        return (
+            self._can_fsal
+            and _is_stateless_diabatic(self.potential)
+            and type(self)._electronic is RPMASHBADynamics._electronic
+            and "_electronic" not in self.__dict__
+        )
+
+    def _electronic_cached(self, q):
+        sc = self._step_eval_cache
+        if sc is not None and sc[0].shape == q.shape and np.array_equal(q, sc[0]):
+            return sc[1]
+        vals = self._electronic(q)
+        if getattr(self, "_in_step", False):
+            self._step_eval_cache = (q.copy(), vals, vals)
+        return vals
 
     def _check_parameters(self):
         super()._check_parameters()
@@ -120,7 +144,7 @@ class RPMASHBADynamics(RPMASHDynamics):
             raise ValueError("active surface is inconsistent with the adiabatic spin hemisphere")
         # Every bead must have a real, nondegenerate PES; a centroid check
         # would miss a degeneracy or invalid provider output on another bead.
-        self._electronic(state.q)
+        self._electronic_cached(state.q)
 
     def initialize(self, nuclear, active_surface=0, *, sampling="population", rng=None):
         """Copy a nuclear parent and importance-sample one adiabatic spin.
@@ -176,13 +200,17 @@ class RPMASHBADynamics(RPMASHDynamics):
 
     def _rhs(self, t, y, active):
         q, p, spin = self._unpack(y)
-        values = self._electronic(q)
+        values = self._electronic_cached(q)
         with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
             spring = ((self.nbeads / self.beta) ** 2 * self.masses[None, :, None]
                       * (2*q - np.roll(q, 1, axis=0) - np.roll(q, -1, axis=0)))
             force = -values[4] - (2 * active - 1) * values[6] - spring
+            omega = self._angular_velocity(values, p)
+            ox, oy, oz = float(omega[0]), float(omega[1]), float(omega[2])
+            sx, sy, sz = float(spin[0]), float(spin[1]), float(spin[2])
+            ds = np.array([oy * sz - oz * sy, oz * sx - ox * sz, ox * sy - oy * sx], dtype=np.float64)
             result = np.concatenate(((p / self.masses[None, :, None]).ravel(),
-                                     force.ravel(), np.cross(self._angular_velocity(values, p), spin)))
+                                     force.ravel(), ds))
         if not np.isfinite(result).all():
             raise ValueError("BA-RP-MASH equations of motion overflow")
         return result
@@ -195,7 +223,7 @@ class RPMASHBADynamics(RPMASHDynamics):
         # In particular, do not change the spin or use an endpoint hop test.
         threshold = 64.0 * np.finfo(float).eps
         if abs(value) <= threshold:
-            omega = self._angular_velocity(self._electronic(q), p)
+            omega = self._angular_velocity(self._electronic_cached(q), p)
             rate = -sign * omega[1] * spin[0]
             if rate >= 0.0:
                 return threshold
@@ -209,7 +237,7 @@ class RPMASHBADynamics(RPMASHDynamics):
         when nuclei have unequal masses; ordinary Euclidean projection
         plus an effective mass generally fails to conserve kinetic energy.
         """
-        values = self._electronic(q)
+        values = self._electronic_cached(q)
         direction = self._nac(values)
         scale = np.max(np.abs(direction))
         if not np.isfinite(scale) or scale == 0.0:
@@ -245,6 +273,156 @@ class RPMASHBADynamics(RPMASHDynamics):
             raise ValueError("BA-RP-MASH momentum rescaling overflow")
         return updated, MASHHop(event_time, source, target, bool(accepted),
                                 not accepted, gap, error)
+
+    def _try_yoshida_step(self, trial, v0, f0, w0, e0, sz0):
+        active = trial.active_surface
+        sign = 2 * active - 1
+        s0 = trial.spin
+        dt = self.dt
+        p_d1, p_d2 = self._get_yoshida_plans()
+
+        def _kick_spin_magnus4(v_cur, p_cur, f_cur, s_cur, h_cur):
+            w_start = self._angular_velocity(v_cur, p_cur)
+            p_next = p_cur + h_cur * f_cur
+            w_end = self._angular_velocity(v_cur, p_next)
+            w_mid = 0.5 * (w_start + w_end)
+            # 4th-order time-reversible Magnus generator on [0, h] for linear omega(t).
+            w_eff = w_mid + (h_cur / 12.0) * np.cross(w_end - w_start, w_mid)
+            return p_next, _rodrigues_rotate(s_cur, w_eff, h_cur), w_eff, w_end
+
+        q = trial.q.copy()
+        h1 = _YOSHIDA_C1 * dt
+        p, s, w0_eff, _ = _kick_spin_magnus4(v0, trial.p, f0, s0, h1)
+        p_d1.free_step(q, p)
+        va = self._electronic_cached(q)
+        fa = -va[4] - sign * va[6]
+        sza = sign * float(s[2])
+        if sza <= 1e-4:
+            return None
+
+        h2 = _YOSHIDA_C2 * dt
+        p, s, wa_eff, _ = _kick_spin_magnus4(va, p, fa, s, h2)
+        p *= -1.0
+        p_d2.free_step(q, p)
+        p *= -1.0
+        vb = self._electronic_cached(q)
+        fb = -vb[4] - sign * vb[6]
+        szb = sign * float(s[2])
+        if szb <= 1e-4:
+            return None
+
+        p, s, wb_eff, _ = _kick_spin_magnus4(vb, p, fb, s, h2)
+        p_d1.free_step(q, p)
+        v1 = self._electronic_cached(q)
+        f1 = -v1[4] - sign * v1[6]
+        p, s, w1_eff, w1 = _kick_spin_magnus4(v1, p, f1, s, h1)
+        if not (np.isfinite(q).all() and np.isfinite(p).all() and np.isfinite(s).all()):
+            return None
+
+        sz1 = sign * float(s[2])
+        dtheta = _YOSHIDA_W1 * dt * max(
+            float(np.linalg.norm(w0_eff)), float(np.linalg.norm(wa_eff)),
+            float(np.linalg.norm(wb_eff)), float(np.linalg.norm(w1_eff)),
+        )
+        if dtheta > 0.35 or min(sz0, sza, szb, sz1) <= max(1e-4, 1.5 * dtheta):
+            return None
+
+        e1 = self._ring_energy(q, p, active, v1)
+        tol_e = self.atol + self.rtol * max(1.0, abs(e0))
+        if not np.isfinite(e1) or abs(e1 - e0) > tol_e:
+            return None
+        s_strang2 = _rodrigues_rotate(_rodrigues_rotate(s0, w0, 0.5 * dt), w1, 0.5 * dt)
+        diff_s = float(np.linalg.norm(s - s_strang2))
+        tol_s = 0.25 * (self.atol + self.rtol)
+        if diff_s > 1e-3 or diff_s * max(dtheta * dtheta, diff_s ** (2.0 / 3.0)) > 0.1 * tol_s:
+            return None
+        df_max = max(
+            float(np.max(np.abs(fa - f0))),
+            float(np.max(np.abs(fb - fa))),
+            float(np.max(np.abs(f1 - fb))),
+            float(np.max(np.abs(f1 - f0))),
+        )
+        f_scale = max(float(np.max(np.abs(f0))), float(np.max(np.abs(f1))), 1e-30)
+        rel2 = min(1.0, (df_max / f_scale) ** 2 + dtheta * dtheta)
+        tol_p = self.atol + self.rtol * max(float(np.max(np.abs(trial.p))), float(np.max(np.abs(p))))
+        tol_q = self.atol + self.rtol * max(float(np.max(np.abs(trial.q))), float(np.max(np.abs(q))))
+        if (dt / 6.0) * df_max * rel2 > 0.1 * tol_p:
+            return None
+        if (dt * dt / 12.0) * (df_max / float(np.min(self.masses))) * rel2 > 0.1 * tol_q:
+            return None
+        return q, p, s, (v1, v1), (active, f0, w0)
+
+    def _try_symplectic_step(self, trial, prev_derivs):
+        if self.integrator_name != "symplectic" and self.dt > 4.0 * self.max_step + 1e-15:
+            return None
+        active = trial.active_surface
+        sign = 2 * active - 1
+        s0 = trial.spin
+        sz0 = sign * float(s0[2])
+        if sz0 <= 1e-4:
+            return None
+        v0 = self._electronic_cached(trial.q)
+        f0 = -v0[4] - sign * v0[6]
+        w0 = self._angular_velocity(v0, trial.p)
+        e0 = self._ring_energy(trial.q, trial.p, active, v0)
+        if not np.isfinite(e0):
+            return None
+
+        if self._prefer_yoshida and self.integrator_name != "symplectic":
+            y4 = self._try_yoshida_step(trial, v0, f0, w0, e0, sz0)
+            if y4 is not None:
+                return y4
+            self._prefer_yoshida = False
+            return None
+
+        q1 = trial.q.copy()
+        p1 = trial.p + 0.5 * self.dt * f0
+        self._free_plan.free_step(q1, p1)
+        v1 = self._electronic_cached(q1)
+        f1 = -v1[4] - sign * v1[6]
+        p1 += 0.5 * self.dt * f1
+        w1 = self._angular_velocity(v1, p1)
+
+        s_mid = _rodrigues_rotate(s0, w0, 0.5 * self.dt)
+        s1 = _rodrigues_rotate(s_mid, w1, 0.5 * self.dt)
+        s_trap = _rodrigues_rotate(s0, 0.5 * (w0 + w1), self.dt)
+        if not (np.isfinite(q1).all() and np.isfinite(p1).all() and np.isfinite(s1).all()):
+            return None
+
+        sz1 = sign * float(s1[2])
+        sz_mid = sign * float(s_mid[2])
+        dtheta = self.dt * max(float(np.linalg.norm(w0)), float(np.linalg.norm(w1)))
+        if sz1 <= 0.0 or sz_mid <= 0.0 or min(sz0, sz1, sz_mid) <= max(1e-4, dtheta):
+            return None
+
+        if self.integrator_name != "symplectic":
+            e1 = self._ring_energy(q1, p1, active, v1)
+            if not np.isfinite(e1):
+                return None
+            tol_e = self.atol + self.rtol * max(1.0, abs(e0))
+            df = f1 - f0
+            err_q = (self.dt * self.dt / 12.0) * float(np.max(np.abs(df / self.masses[None, :, None])))
+            tol_q = self.atol + self.rtol * max(float(np.max(np.abs(trial.q))), float(np.max(np.abs(q1))))
+            err_s_comm = float(np.linalg.norm(s1 - s_trap))
+            tol_s = 0.25 * (self.atol + self.rtol)
+            if prev_derivs is not None and prev_derivs[0] == active:
+                f_prev, w_prev = prev_derivs[1], prev_derivs[2]
+                err_p = (self.dt / 12.0) * float(np.max(np.abs(f1 - 2.0 * f0 + f_prev)))
+                err_w = (self.dt / 12.0) * float(np.linalg.norm(w1 - 2.0 * w0 + w_prev))
+            else:
+                err_p = (self.dt / 6.0) * float(np.max(np.abs(df)))
+                dw = 0.5 * self.dt * float(np.linalg.norm(w1 - w0))
+                err_w = dw * dw
+            tol_p = self.atol + self.rtol * max(float(np.max(np.abs(trial.p))), float(np.max(np.abs(p1))))
+            if (abs(e1 - e0) > tol_e or err_q > tol_q or err_s_comm > tol_s
+                    or err_p > tol_p or err_w > tol_s):
+                if dtheta <= 0.25 and min(sz0, sz1, sz_mid) > max(1e-4, 2.0 * dtheta):
+                    y4 = self._try_yoshida_step(trial, v0, f0, w0, e0, sz0)
+                    if y4 is not None:
+                        self._prefer_yoshida = True
+                        return y4
+                return None
+        return q1, p1, s1, (v1, v1), (active, f0, w0)
 
     def energy(self, state):
         """Finite sum-bead energy; a nonrepresentable result fails explicitly."""
