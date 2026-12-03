@@ -47,10 +47,33 @@ def _independent(metadata, declared=None):
         raise ValueError("a deterministic, batch-independent model must be explicitly declared")
 
 
-def _tensor(value, name, shape, device):
-    if (not isinstance(value, Tensor) or value.dtype != torch.float64
+def _normalize_dtype(dtype):
+    if dtype is None or dtype is torch.float64 or dtype == "float64":
+        return torch.float64
+    if dtype is torch.float32 or dtype == "float32":
+        return torch.float32
+    raise ValueError("dtype must be float64 or float32")
+
+
+def _tensor(value, name, shape, device, dtype=torch.float64):
+    if (not isinstance(value, Tensor) or value.dtype != dtype
             or value.device != device or tuple(value.shape) != tuple(shape)):
-        raise ValueError(f"{name} must be a float64 tensor {tuple(shape)} on {device}")
+        label = "float64" if dtype == torch.float64 else "float32" if dtype == torch.float32 else str(dtype)
+        raise ValueError(f"{name} must be a {label} tensor {tuple(shape)} on {device}")
+
+
+class _CallableTorchModule(torch.nn.Module):
+    """Thin torch.nn.Module wrapper for plain Python callables/lambdas."""
+
+    def __init__(self, fn):
+        super().__init__()
+        self._fn = fn
+        md = getattr(fn, "metadata", None)
+        if isinstance(md, dict):
+            self.metadata = dict(md)
+
+    def forward(self, *args):
+        return self._fn(*args)
 
 
 @dataclass(frozen=True)
@@ -62,7 +85,7 @@ class TensorPESResult:
 
 
 class TorchPES:
-    """Batched torch.nn.Module adapter with no implicit host transfer.
+    """Batched torch.nn.Module or callable adapter with no implicit host transfer.
 
     ``forward(q)`` (or ``forward(q, cell, pbc)`` for a periodic model) must
     return independent-frame energies [F] / [F,1], (energies, forces), or a
@@ -76,24 +99,32 @@ class TorchPES:
     a concurrently training model. Parameters' requires_grad flags are not
     changed; autograd.grad does not populate their .grad fields.
     """
-    def __init__(self, model, *, device="cpu", batch_independent=None,
-                 length_factor=1.0, energy_factor=1.0, cell=None, pbc=None,
-                 periodic=False, virial="none"):
+    def __init__(self, model, *, device="cpu", dtype=torch.float64,
+                 batch_independent=None, length_factor=1.0, energy_factor=1.0,
+                 cell=None, pbc=None, periodic=False, virial="none"):
         if not isinstance(model, torch.nn.Module):
-            raise TypeError("model must be a torch.nn.Module; ASE calculators need an explicit model adapter")
+            if callable(model) and not isinstance(model, type) and not hasattr(model, "calculate"):
+                model = _CallableTorchModule(model)
+            else:
+                raise TypeError("model must be a torch.nn.Module or callable; ASE calculators need an explicit model adapter")
         metadata = getattr(model, "metadata", {}) or {}
         _independent(metadata, batch_independent)
         if not isinstance(periodic, bool):
             raise ValueError("periodic must be a boolean")
         if virial not in ("none", "provided", "autograd", "auto"):
             raise ValueError("virial must be none, provided, autograd, or auto")
+        self.dtype = _normalize_dtype(dtype)
         requested = torch.device(device)
         if requested.type not in ("cpu", "cuda"):
-            raise ValueError("this float64 backend supports CPU and CUDA devices")
+            raise ValueError("this backend supports CPU and CUDA devices")
         # Resolve cuda -> cuda:N once, before entering the hot loop.
         self.device = torch.empty(0, device=requested).device
         self.length_factor = _positive(length_factor, "length_factor")
         self.energy_factor = _positive(energy_factor, "energy_factor")
+        self._is_unit_length = self.length_factor == 1.0
+        self._is_unit_energy = self.energy_factor == 1.0
+        self._force_scale = self.energy_factor / self.length_factor
+        self._is_unit_force = self._force_scale == 1.0
         self.periodic, self.virial_mode = periodic, virial
         flags = torch.as_tensor([False] * 3 if pbc is None else pbc, device=self.device)
         if flags.dtype != torch.bool or flags.shape != (3,):
@@ -101,22 +132,34 @@ class TorchPES:
         self.pbc = flags.detach().clone()
         self.cell = None
         if cell is not None:
-            self.cell = torch.as_tensor(cell, dtype=torch.float64, device=self.device).detach().clone()
-            if (self.cell.shape != (3, 3) or not torch.isfinite(self.cell).all().item()
-                    or torch.linalg.det(self.cell).abs().item() == 0):
+            cell64 = torch.as_tensor(cell, dtype=torch.float64, device=self.device).detach().clone()
+            if (cell64.shape != (3, 3) or not torch.isfinite(cell64).all().item()
+                    or torch.linalg.det(cell64).abs().item() == 0):
                 raise ValueError("cell must be a finite nonsingular [3,3] matrix in bohr")
-            self.cell /= self.length_factor
+            cell64 /= self.length_factor
+            self.cell = cell64.to(dtype=self.dtype)
         if periodic and self.cell is None:
             raise ValueError("periodic=True requires a cell")
         if self.pbc.any().item() and not periodic:
             raise ValueError("periodic boundary flags require periodic=True")
         self._volume = None if self.cell is None else torch.linalg.det(self.cell).abs()
-        self.model = model.to(device=self.device, dtype=torch.float64).eval()
+        self._eye3 = torch.eye(3, dtype=self.dtype, device=self.device)
+        self.model = model.to(device=self.device, dtype=self.dtype).eval()
+        # Capability cache: analytic models skip enable_grad()/requires_grad_/strain.
+        self._analytic_fast_path = None
+        self._detached_no_virial = False
+        if (metadata.get("analytic_forces") is True
+                and self.virial_mode != "autograd"
+                and not (self.virial_mode == "auto" and self.periodic
+                         and not metadata.get("analytic_virial"))):
+            self._analytic_fast_path = True
         self.metadata = {"provider": "torch-tensor", "batch_independent": True,
                          "trajectory_batch_safe": True, "execution_device": str(self.device)}
+        if self.dtype != torch.float64:
+            self.metadata["dtype"] = "float32"
 
     @classmethod
-    def from_provider(cls, provider, *, batch_independent=None):
+    def from_provider(cls, provider, *, batch_independent=None, dtype=None):
         """Adapt an existing optional.TorchPotential once, not once per step.
 
         NumPy factory delegates cannot satisfy this contract and are rejected.
@@ -131,77 +174,124 @@ class TorchPES:
         _independent(metadata, batch_independent)
         if batch_independent is None:
             batch_independent = metadata.get("batch_independent")
+        resolved_dtype = metadata.get("dtype", torch.float64) if dtype is None else dtype
         return cls(provider.model, device=provider.device,
+                   dtype=resolved_dtype,
                    batch_independent=batch_independent,
                    length_factor=provider.length_factor, energy_factor=provider.energy_factor,
                    cell=provider.cell, pbc=provider.pbc, periodic=provider.periodic,
                    virial=provider.virial_mode)
 
+    def _unpack_output(self, out, frames):
+        force = virial = stress = None
+        if isinstance(out, dict):
+            energy = out.get("energy", out.get("energies"))
+            force, virial, stress = out.get("forces"), out.get("virial"), out.get("stress")
+            if virial is not None and stress is not None:
+                raise ValueError("return either virial or stress, not both")
+        elif isinstance(out, (tuple, list)):
+            if len(out) != 2:
+                raise ValueError("model tuple must contain (energy, forces)")
+            energy, force = out
+        else:
+            energy = out
+        if not isinstance(energy, Tensor) or energy.shape not in ((frames,), (frames, 1)):
+            raise ValueError("energy must be a tensor [frames] or [frames,1]")
+        energy = energy.reshape(frames)
+        _tensor(energy, "energy", (frames,), self.device, self.dtype)
+        if stress is not None:
+            _tensor(stress, "stress", (frames, 3, 3), self.device, self.dtype)
+            if self._volume is None:
+                raise ValueError("stress requires a cell")
+            virial = -stress * self._volume
+        return energy, force, virial
+
+    def _finalize_result(self, energy, force, virial, positions_shape, frames):
+        _tensor(force, "forces", positions_shape, self.device, self.dtype)
+        if self.virial_mode == "provided" and virial is None:
+            raise ValueError("virial='provided' requires virial or stress")
+        if self.virial_mode == "none":
+            virial = None
+        if virial is not None:
+            _tensor(virial, "virial", (frames, 3, 3), self.device, self.dtype)
+            virial = virial.detach() if self._is_unit_energy else (virial.detach() * self.energy_factor)
+        out_energy = energy.detach() if self._is_unit_energy else (energy.detach() * self.energy_factor)
+        out_force = force.detach() if self._is_unit_force else (force.detach() * self._force_scale)
+        return TensorPESResult(out_energy, out_force, virial)
+
     def evaluate_tensor(self, positions):
         if not isinstance(positions, Tensor) or positions.ndim != 3 or min(positions.shape) < 1:
             raise ValueError("positions must be a nonempty tensor [frames,atoms,3]")
         frames, atoms, _ = positions.shape
-        _tensor(positions, "positions", (frames, atoms, 3), self.device)
+        _tensor(positions, "positions", (frames, atoms, 3), self.device, self.dtype)
         if torch.is_inference_mode_enabled():
             raise ValueError("use no_grad, not inference_mode: energy-only models need coordinate gradients")
+
+        # Fast path for models known to return analytic forces (and virials when needed):
+        # skips enable_grad(), requires_grad_(True), q/1.0, and unconditional strain matmuls.
+        if self._analytic_fast_path is True:
+            with torch.no_grad():
+                qe = positions.detach() if self._is_unit_length else (positions.detach() / self.length_factor)
+                if self.periodic:
+                    cell = None if self.cell is None else self.cell.expand(frames, 3, 3)
+                    out = self.model(qe, cell, self.pbc.expand(frames, 3))
+                else:
+                    out = self.model(qe)
+            energy, force, virial = self._unpack_output(out, frames)
+            needs_strain_fallback = (
+                self.virial_mode == "auto"
+                and self.periodic
+                and virial is None
+                and not self._detached_no_virial
+            )
+            if force is not None and not needs_strain_fallback:
+                return self._finalize_result(energy, force, virial, positions.shape, frames)
+            # Model dynamically omitted analytic forces or virial; fall back safely.
+            self._analytic_fast_path = False
+
         with torch.enable_grad():
-            q = (positions.detach() / self.length_factor).requires_grad_(True)
+            q_base = positions.detach() if self._is_unit_length else (positions.detach() / self.length_factor)
+            q = q_base.requires_grad_(True)
             cell = None if self.cell is None else self.cell.expand(frames, 3, 3)
             strain = None
             qe = q
             if self.virial_mode == "autograd" or (self.virial_mode == "auto" and self.periodic):
-                strain = torch.zeros((frames, 3, 3), dtype=q.dtype, device=q.device, requires_grad=True)
-                transform = torch.eye(3, dtype=q.dtype, device=q.device) + strain
+                strain = torch.zeros((frames, 3, 3), dtype=self.dtype, device=self.device, requires_grad=True)
+                transform = self._eye3 + strain
                 qe = q @ transform.transpose(-1, -2)
                 if cell is not None:
                     cell = cell @ transform.transpose(-1, -2)
             out = self.model(qe, cell, self.pbc.expand(frames, 3)) if self.periodic else self.model(qe)
-            force = virial = stress = None
-            if isinstance(out, dict):
-                energy = out.get("energy", out.get("energies"))
-                force, virial, stress = out.get("forces"), out.get("virial"), out.get("stress")
-                if virial is not None and stress is not None:
-                    raise ValueError("return either virial or stress, not both")
-            elif isinstance(out, (tuple, list)):
-                if len(out) != 2:
-                    raise ValueError("model tuple must contain (energy, forces)")
-                energy, force = out
-            else:
-                energy = out
-            if not isinstance(energy, Tensor) or energy.shape not in ((frames,), (frames, 1)):
-                raise ValueError("energy must be a tensor [frames] or [frames,1]")
-            energy = energy.reshape(frames)
-            _tensor(energy, "energy", (frames,), self.device)
-            if stress is not None:
-                _tensor(stress, "stress", (frames, 3, 3), self.device)
-                if self._volume is None:
-                    raise ValueError("stress requires a cell")
-                virial = -stress * self._volume
+            energy, force, virial = self._unpack_output(out, frames)
+            had_direct_force = force is not None
             derive_strain = strain is not None and (self.virial_mode == "autograd" or virial is None)
             targets = ([q] if force is None else []) + ([strain] if derive_strain else [])
+            used_autograd = False
             if targets:
                 if not energy.requires_grad:
-                    raise ValueError("detached model energy cannot supply forces/virial")
-                gradients = torch.autograd.grad(energy.sum(), targets, allow_unused=True)
-                if all(g is None for g in gradients):
-                    raise ValueError("model energy is disconnected from coordinates/strain")
-                gradients = iter(gradients)
-                if force is None:
-                    gradient = next(gradients)
-                    force = torch.zeros_like(q) if gradient is None else -gradient
-                if derive_strain:
-                    gradient = next(gradients)
-                    virial = torch.zeros_like(strain) if gradient is None else -gradient
-            _tensor(force, "forces", positions.shape, self.device)
-            if self.virial_mode == "provided" and virial is None:
-                raise ValueError("virial='provided' requires virial or stress")
-            if self.virial_mode == "none":
-                virial = None
-            if virial is not None:
-                _tensor(virial, "virial", (frames, 3, 3), self.device)
-                virial = virial.detach() * self.energy_factor
-            return TensorPESResult(energy.detach() * self.energy_factor,
-                                   force.detach() * (self.energy_factor / self.length_factor), virial)
+                    if force is None or self.virial_mode == "autograd":
+                        raise ValueError("detached model energy cannot supply forces/virial")
+                else:
+                    used_autograd = True
+                    gradients = torch.autograd.grad(energy.sum(), targets, allow_unused=True)
+                    if all(g is None for g in gradients):
+                        raise ValueError("model energy is disconnected from coordinates/strain")
+                    gradients = iter(gradients)
+                    if force is None:
+                        gradient = next(gradients)
+                        force = torch.zeros_like(q) if gradient is None else -gradient
+                    if derive_strain:
+                        gradient = next(gradients)
+                        virial = torch.zeros_like(strain) if gradient is None else -gradient
+            result = self._finalize_result(energy, force, virial, positions.shape, frames)
+            if self._analytic_fast_path is None:
+                if had_direct_force and not used_autograd and self.virial_mode != "autograd":
+                    self._analytic_fast_path = True
+                    if self.virial_mode == "auto" and self.periodic and virial is None:
+                        self._detached_no_virial = True
+                else:
+                    self._analytic_fast_path = False
+            return result
 
 
 class TorchRPCTerm:
@@ -217,6 +307,7 @@ class TorchRPCTerm:
         if not isinstance(potential, TorchPES):
             raise TypeError("potential must be a TorchPES")
         self.potential, self.device = potential, potential.device
+        self.dtype = _normalize_dtype(getattr(potential, "dtype", torch.float64))
         self.nbeads = _integer(nbeads, "nbeads")
         self.contracted_beads = self.nbeads if contracted_beads is None else _integer(contracted_beads, "contracted_beads")
         if self.contracted_beads > self.nbeads:
@@ -240,7 +331,7 @@ class TorchRPCTerm:
             if c % 2 == 0:
                 matrix += math.sqrt(2) * torch.cos(math.pi * torch.arange(c, dtype=torch.float64, device=self.device))[:, None] * torch.cos(math.pi * c * source)
             matrix /= p
-        self._matrix = matrix
+        self._matrix = matrix.to(dtype=self.dtype)
 
     @property
     def matrix(self):
@@ -252,7 +343,7 @@ class TorchRPCTerm:
             raise ValueError("q must be nonempty [trajectories,beads,atoms,3]")
         b, _, n, _ = q.shape
         p, c = self.nbeads, self.contracted_beads
-        _tensor(q, "q", (b, p, n, 3), self.device)
+        _tensor(q, "q", (b, p, n, 3), self.device, self.dtype)
         if self.atoms is not None and max(self.atoms) >= n:
             raise ValueError("regional atom index out of range")
         selected = q if self._indices is None else q.index_select(2, self._indices)
@@ -286,8 +377,9 @@ class TorchSplitPotential:
         if not self.fast or not all(isinstance(t, TorchRPCTerm) for t in terms):
             raise ValueError("fast must contain at least one TorchRPCTerm; slow must contain terms")
         self.device, self.nbeads = terms[0].device, terms[0].nbeads
-        if any(t.device != self.device or t.nbeads != self.nbeads for t in terms):
-            raise ValueError("all terms must have the same device and full bead count")
+        self.dtype = terms[0].dtype
+        if any(t.device != self.device or t.nbeads != self.nbeads or t.dtype != self.dtype for t in terms):
+            raise ValueError("all terms must have the same device, dtype and full bead count")
 
     @staticmethod
     def _evaluate(terms, q):
@@ -419,8 +511,9 @@ class TorchState:
         if not isinstance(self.q, Tensor) or self.q.ndim != 4 or min(self.q.shape) < 1:
             raise ValueError("q,p must be nonempty tensors [trajectories,beads,atoms,3]")
         b, p, n, _ = self.q.shape
-        _tensor(self.q, "q", (b, p, n, 3), self.q.device)
-        _tensor(self.p, "p", self.q.shape, self.q.device)
+        dtype = self.q.dtype if self.q.dtype in (torch.float64, torch.float32) else torch.float64
+        _tensor(self.q, "q", (b, p, n, 3), self.q.device, dtype)
+        _tensor(self.p, "p", self.q.shape, self.q.device, dtype)
         if not (torch.isfinite(self.q).all() & torch.isfinite(self.p).all()).item():
             raise ValueError("q,p must be finite")
         self.step = _integer(self.step, "step", 0)
@@ -489,16 +582,17 @@ class TorchState:
         return cache
 
     @classmethod
-    def from_arrays(cls, q, p, *, device="cpu", step=0, time=0.0):
+    def from_arrays(cls, q, p, *, device="cpu", dtype=torch.float64, step=0, time=0.0):
         """Explicit upload boundary; accepts [B,P,N,3] or one [P,N,3] ring."""
+        target_dtype = _normalize_dtype(dtype)
         raw_q = torch.as_tensor(q, device=device)
         raw_p = torch.as_tensor(p, device=device)
         if any(value.is_complex() or value.dtype == torch.bool for value in (raw_q, raw_p)):
             raise ValueError("q,p must contain real numerical values, not complex or boolean data")
         # Convert from the original objects: converting Python floats through
-        # a default-float32 temporary would irreversibly lose precision.
-        q = torch.as_tensor(q, dtype=torch.float64, device=device)
-        p = torch.as_tensor(p, dtype=torch.float64, device=device)
+        # a default-float32 temporary would irreversibly lose precision when float64 is requested.
+        q = torch.as_tensor(q, dtype=target_dtype, device=device)
+        p = torch.as_tensor(p, dtype=target_dtype, device=device)
         if q.ndim == 3 and p.ndim == 3:
             q, p = q.unsqueeze(0), p.unsqueeze(0)
         return cls(q, p, step, time)
@@ -545,7 +639,7 @@ class TorchDynamics:
     def __init__(self, potential, masses, beta, nbeads, dt, *, inner_steps=1,
                  integrator="normal-mode-bab", thermostat=None, gamma_centroid=1.0,
                  seed=0, normal_mode_layout="rfft", bias=None,
-                 reuse_endpoint_forces=False):
+                 reuse_endpoint_forces=False, dtype=None):
         if normal_mode_layout not in ("rfft", "rpmdrate"):
             raise ValueError("normal_mode_layout must be rfft or rpmdrate")
         if not isinstance(reuse_endpoint_forces, bool):
@@ -566,6 +660,10 @@ class TorchDynamics:
         if thermostat not in (None, "pile-l", "trpmd"):
             raise ValueError("thermostat must be None, pile-l, or trpmd")
         self.potential, self.device = potential, potential.device
+        pot_dtype = _normalize_dtype(getattr(potential, "dtype", torch.float64))
+        self.dtype = pot_dtype if dtype is None else _normalize_dtype(dtype)
+        if self.dtype != pot_dtype:
+            raise ValueError(f"dynamics dtype {self.dtype} does not match potential dtype {pot_dtype}")
         if bias is not None and not callable(getattr(bias, "evaluate_tensor", None)):
             raise TypeError("bias must implement evaluate_tensor(q)")
         self.bias = bias
@@ -574,12 +672,12 @@ class TorchDynamics:
         raw_masses = torch.as_tensor(masses, device=self.device)
         if raw_masses.is_complex() or raw_masses.dtype == torch.bool:
             raise ValueError("masses must be real numerical values")
-        self._masses = torch.as_tensor(masses, dtype=torch.float64, device=self.device).detach().clone()
-        if (self._masses.ndim != 1 or not self._masses.numel()
-                or not (torch.isfinite(self._masses).all() & (self._masses > 0).all()).item()):
+        masses64 = torch.as_tensor(masses, dtype=torch.float64, device=self.device).detach().clone()
+        if (masses64.ndim != 1 or not masses64.numel()
+                or not (torch.isfinite(masses64).all() & (masses64 > 0).all()).item()):
             raise ValueError("masses must be a nonempty, finite, positive vector")
-        self._mass = self._masses.reshape(1, 1, -1, 1)
-        self._sigma = torch.sqrt(self._mass * (self.nbeads / self.beta))
+        mass64 = masses64.reshape(1, 1, -1, 1)
+        sigma64 = torch.sqrt(mass64 * (self.nbeads / self.beta))
         k = torch.arange(self.nbeads // 2 + 1, dtype=torch.float64, device=self.device)
         omega = 2 * self.nbeads / self.beta * torch.sin(math.pi * k / self.nbeads)
         self._normal_modes = None
@@ -595,20 +693,27 @@ class TorchDynamics:
             z = h * omega / 2
             den = 1 + z.square()
             a, b, c = (1 - z.square()) / den, h / den, h * omega.square() / den
-        self._abc = tuple(v.reshape(1, -1, 1, 1) for v in (a, b, c))
-        self._half_abc = None
+        abc64 = tuple(v.reshape(1, -1, 1, 1) for v in (a, b, c))
+        half_abc64 = None
         if integrator == "cayley-bcocb":
             # Principal square root of cay(dt*A). Squaring gives _abc, including
             # the exact centroid drift. cay(dt*A/2) would be a DIFFERENT method.
             root_den = torch.sqrt(1 + (h * omega / 2).square())
-            self._half_abc = tuple(v.reshape(1, -1, 1, 1) for v in
-                                   (1 / root_den, (h / 2) / root_den,
-                                    (h / 2) * omega.square() / root_den))
+            half_abc64 = tuple(v.reshape(1, -1, 1, 1) for v in
+                               (1 / root_den, (h / 2) / root_den,
+                                (h / 2) * omega.square() / root_den))
         gamma = 2 * omega
         gamma[0] = self.gamma_centroid if thermostat == "pile-l" else 0
         ou_dt = h if integrator == "cayley-bcocb" else self.dt / 2
-        self._decay = torch.exp(-gamma * ou_dt).reshape(1, -1, 1, 1)
-        self._noise = torch.sqrt(-torch.expm1(-gamma * (2 * ou_dt))).reshape(1, -1, 1, 1)
+        decay64 = torch.exp(-gamma * ou_dt).reshape(1, -1, 1, 1)
+        noise64 = torch.sqrt(-torch.expm1(-gamma * (2 * ou_dt))).reshape(1, -1, 1, 1)
+        self._masses = masses64.to(dtype=self.dtype)
+        self._mass = mass64.to(dtype=self.dtype)
+        self._sigma = sigma64.to(dtype=self.dtype)
+        self._abc = tuple(v.to(dtype=self.dtype) for v in abc64)
+        self._half_abc = None if half_abc64 is None else tuple(v.to(dtype=self.dtype) for v in half_abc64)
+        self._decay = decay64.to(dtype=self.dtype)
+        self._noise = noise64.to(dtype=self.dtype)
         if not all(torch.isfinite(v).all().item() for v in
                    (*self._abc, *(self._half_abc or ()), self._sigma, self._decay, self._noise)):
             raise ValueError("free-ring or thermostat coefficients overflow")
@@ -621,7 +726,7 @@ class TorchDynamics:
     def _signature(self):
         return (self.nbeads, self.inner_steps, self.beta, self.dt, self.integrator,
                 self.thermostat, self.gamma_centroid, id(self.potential), self.normal_mode_layout,
-                id(self.bias), self.reuse_endpoint_forces)
+                id(self.bias), self.reuse_endpoint_forces, self.dtype)
 
     def _check(self, state):
         if not isinstance(state, TorchState):
@@ -631,8 +736,8 @@ class TorchDynamics:
         if not isinstance(state.q, Tensor) or state.q.ndim != 4 or state.q.shape[0] < 1:
             raise ValueError("state must contain a nonempty trajectory batch")
         shape = (state.q.shape[0], self.nbeads, self._masses.numel(), 3)
-        _tensor(state.q, "q", shape, self.device)
-        _tensor(state.p, "p", shape, self.device)
+        _tensor(state.q, "q", shape, self.device, self.dtype)
+        _tensor(state.p, "p", shape, self.device, self.dtype)
         if not state.q.is_contiguous() or not state.p.is_contiguous():
             raise ValueError("state tensors must be contiguous and nonoverlapping")
         if state.q.requires_grad or state.p.requires_grad:
@@ -644,15 +749,31 @@ class TorchDynamics:
 
     def sample_momenta(self, trajectories=1):
         shape = (_integer(trajectories, "trajectories"), self.nbeads, self._masses.numel(), 3)
-        return torch.randn(shape, dtype=torch.float64, device=self.device, generator=self.generator) * self._sigma
+        return torch.randn(shape, dtype=self.dtype, device=self.device, generator=self.generator) * self._sigma
+
+    def _nm_forward(self, x):
+        if self.dtype == torch.float64:
+            return self._normal_modes.forward(x, bead_axis=1)
+        z = torch.fft.rfft(x, dim=1, norm="ortho")
+        tail = z.imag.narrow(1, 1, (self.nbeads - 1) // 2).flip((1,))
+        return torch.cat((z.real, tail), dim=1)
+
+    def _nm_inverse(self, modes):
+        if self.dtype == torch.float64:
+            return self._normal_modes.inverse(modes, bead_axis=1)
+        half = self.nbeads // 2 + 1
+        real = modes.narrow(1, 0, half)
+        zero = torch.zeros_like(real.narrow(1, 0, 1))
+        tail = modes.narrow(1, half, (self.nbeads - 1) // 2).flip((1,))
+        imaginary = torch.cat((zero, tail, zero) if self.nbeads % 2 == 0 else (zero, tail), dim=1)
+        return torch.fft.irfft(torch.complex(real, imaginary), n=self.nbeads, dim=1, norm="ortho")
 
     def _free(self, q, p, *, half=False):
         if self._normal_modes is not None:
-            modes = self._normal_modes
-            qk, pk = modes.forward(q, bead_axis=1), modes.forward(p, bead_axis=1)
+            qk, pk = self._nm_forward(q), self._nm_forward(p)
             a, b, c = self._half_abc if half else self._abc
-            return (modes.inverse(a * qk + b * pk / self._mass, bead_axis=1),
-                    modes.inverse(a * pk - c * self._mass * qk, bead_axis=1))
+            return (self._nm_inverse(a * qk + b * pk / self._mass),
+                    self._nm_inverse(a * pk - c * self._mass * qk))
         qk = torch.fft.rfft(q, dim=1, norm="ortho")
         pk = torch.fft.rfft(p, dim=1, norm="ortho")
         a, b, c = self._half_abc if half else self._abc
@@ -666,9 +787,8 @@ class TorchDynamics:
         # noise gives incorrect centroid/Nyquist variances and correlations.
         noise = torch.randn(p.shape, dtype=p.dtype, device=p.device, generator=self.generator)
         if self._normal_modes is not None:
-            modes = self._normal_modes
-            pk, nk = modes.forward(p, bead_axis=1), modes.forward(noise, bead_axis=1)
-            return modes.inverse(self._decay * pk + self._noise * self._sigma * nk, bead_axis=1)
+            pk, nk = self._nm_forward(p), self._nm_forward(noise)
+            return self._nm_inverse(self._decay * pk + self._noise * self._sigma * nk)
         pk = torch.fft.rfft(p, dim=1, norm="ortho")
         nk = torch.fft.rfft(noise, dim=1, norm="ortho")
         return torch.fft.irfft(self._decay * pk + self._noise * self._sigma * nk,
@@ -680,17 +800,16 @@ class TorchDynamics:
             q, p = self._free(q, p, half=True)
             p = self._thermostat(p)
             return self._free(q, p, half=True)
-        modes = self._normal_modes
-        qk, pk = modes.forward(q, bead_axis=1), modes.forward(p, bead_axis=1)
+        qk, pk = self._nm_forward(q), self._nm_forward(p)
         a, b, c = self._half_abc
         qk, pk = a * qk + b * pk / self._mass, a * pk - c * self._mass * qk
         # Same real bead noise and RNG sequence as the default layout. Its
         # transform has variance 1 at zero/Nyquist and 1/2 in each paired slot.
         noise = torch.randn(p.shape, dtype=p.dtype, device=p.device, generator=self.generator)
-        nk = modes.forward(noise, bead_axis=1)
+        nk = self._nm_forward(noise)
         pk = self._decay * pk + self._noise * self._sigma * nk
         qk, pk = a * qk + b * pk / self._mass, a * pk - c * self._mass * qk
-        return modes.inverse(qk, bead_axis=1), modes.inverse(pk, bead_axis=1)
+        return self._nm_inverse(qk), self._nm_inverse(pk)
 
     @staticmethod
     def _clone_result(result: TensorPESResult | None) -> TensorPESResult | None:

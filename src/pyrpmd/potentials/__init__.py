@@ -19,8 +19,15 @@ from .builtin import (
     MorsePairPotential,
     DoubleWellPotential,
     PeriodicCosinePotential,
+    _parse_builtin_quantity,
 )
-from .python import PythonPotential, RPMDratePotential, import_object, unit_factors
+from .python import (
+    PythonPotential,
+    RPMDratePotential,
+    _parse_finite_diff_step,
+    import_object,
+    unit_factors,
+)
 from .cabi import CABIPotential, build_object
 from .jax_dlpack import JAXDLPackPotential, _normalize_device_request
 from .jaxpip import JaxPIPPotential
@@ -35,7 +42,7 @@ _PHYSICAL_SPEC_FIELDS = frozenset(
     "provider type name library manifest factory module function initializer initializer_params "
     "with_dimensions model weights device dtype units derivative params abi_version periodic virial "
     "trajectory_batch_safe max_batch_frames model_directory basis checkpoint kind alpha position_unit energy_unit "
-    "atomic_numbers charge multiplicity max_frames_per_call allow_unvalidated batched "
+    "atomic_numbers charge multiplicity max_frames_per_call allow_unvalidated batched finite_diff_step "
     "k center batch_independent".split()
 )
 _LIFECYCLE_SPEC_FIELDS = {
@@ -89,6 +96,14 @@ class _LivePotentialSpec(Potential):
     def get(self, key, default=None):
         if key == "provider":
             return self.metadata.get("provider", _LIVE_POTENTIAL_PROVIDER)
+        if key == "device":
+            dev = getattr(self.potential, "device", None)
+            if dev is not None:
+                return str(dev)
+            exec_dev = self.metadata.get("execution_device")
+            if isinstance(exec_dev, str) and (exec_dev == "cpu" or exec_dev.startswith("cuda")):
+                return exec_dev
+            return default
         return default
 
     def __contains__(self, key):
@@ -122,65 +137,48 @@ def _is_live_potential(obj):
     return callable(getattr(obj, "evaluate", None)) or callable(obj)
 
 
-def as_potential(potential, *, cell=None, pbc=None):
+def as_potential(
+    potential,
+    *,
+    cell=None,
+    pbc=None,
+    units=None,
+    position_unit=None,
+    energy_unit=None,
+    derivative="force",
+    batched="auto",
+    finite_diff_step=None,
+):
     """Return a Potential-like object with ``.evaluate(q)`` from a provider or callable."""
     if isinstance(potential, _LivePotentialSpec):
-        return potential.potential
+        potential = potential.potential
     if isinstance(potential, type):
         raise TypeError(
             f"Expected a Potential instance or callable fn(q), got class {potential.__name__!r}"
         )
-    if callable(getattr(potential, "evaluate", None)):
+    has_wrapper_options = (
+        units is not None
+        or position_unit is not None
+        or energy_unit is not None
+        or derivative != "force"
+        or batched != "auto"
+        or finite_diff_step is not None
+    )
+    if callable(getattr(potential, "evaluate", None)) and not has_wrapper_options:
         return potential
-    if callable(potential):
-        return PythonPotential(potential, cell=cell, pbc=pbc, batched="auto")
+    if callable(getattr(potential, "evaluate", None)) or callable(potential):
+        return PythonPotential(
+            potential,
+            units=units,
+            position_unit=position_unit,
+            energy_unit=energy_unit,
+            derivative=derivative,
+            cell=cell,
+            pbc=pbc,
+            batched=batched,
+            finite_diff_step=finite_diff_step,
+        )
     raise TypeError("potential must implement evaluate(q) or be callable")
-
-
-def _parse_builtin_quantity(value, dimension, *, allow_array=False):
-    from ..units import parse_quantity
-
-    if isinstance(value, str):
-        return parse_quantity(value, dimension)
-    if isinstance(value, (bool, np.bool_)):
-        raise ValueError("Boolean is not a physical quantity")
-    if isinstance(value, (int, float, np.integer, np.floating)):
-        result = float(value)
-        if not np.isfinite(result):
-            raise ValueError("Physical quantities must be finite")
-        return result
-    if isinstance(value, (tuple, list)):
-        if (
-            len(value) == 2
-            and isinstance(value[1], str)
-            and not isinstance(value[0], (str, tuple, list, np.ndarray))
-        ):
-            try:
-                return parse_quantity(value, dimension)
-            except ValueError:
-                if not allow_array:
-                    raise
-        if allow_array:
-            return [
-                _parse_builtin_quantity(item, dimension, allow_array=True)
-                for item in value
-            ]
-    if allow_array and isinstance(value, np.ndarray):
-        if value.dtype.kind in "iuf":
-            if not np.isfinite(value).all():
-                raise ValueError("Physical quantities must be finite")
-            return value
-        if value.dtype.kind in "SUO":
-            return np.asarray(
-                [
-                    _parse_builtin_quantity(item, dimension, allow_array=True)
-                    for item in value.tolist()
-                ],
-                dtype=float,
-            )
-    if not allow_array:
-        return parse_quantity(value, dimension)
-    return value
 
 
 def _resolve_builtin_params(model, spec):
@@ -322,6 +320,15 @@ def validate_periodic_spec(config, system=None, *, _nested=False):
         batched = config["batched"]
         if not (isinstance(batched, (bool, np.bool_)) or batched == "auto"):
             raise PotentialError("python batched must be a boolean or 'auto'")
+    if "finite_diff_step" in config:
+        if kind != "python":
+            raise PotentialError(
+                "potential.finite_diff_step is supported only for provider='python'"
+            )
+        try:
+            _parse_finite_diff_step(config["finite_diff_step"])
+        except ValueError as error:
+            raise PotentialError(str(error)) from error
     if "trajectory_batch_safe" in config:
         if kind not in ("ase", "mace", "nequip", "fairchem"):
             raise PotentialError(
@@ -602,8 +609,15 @@ def _make_potential(config, system=None):
             raise ValueError("Python PES requires factory or function")
         try:
             return PythonPotential(
-                obj, units=spec.get("units"), derivative=spec.get("derivative", "force"),
-                cell=cell, pbc=pbc, batched=spec.get("batched", True),
+                obj,
+                units=spec.get("units"),
+                position_unit=spec.get("position_unit"),
+                energy_unit=spec.get("energy_unit"),
+                derivative=spec.get("derivative", "force"),
+                cell=cell,
+                pbc=pbc,
+                batched=spec.get("batched", "auto"),
+                finite_diff_step=spec.get("finite_diff_step"),
             )
         except BaseException:
             # A constructed model may own a socket, accelerator or calculator.
@@ -654,8 +668,10 @@ def _make_potential(config, system=None):
             spec.get("model"),
             factory=spec.get("factory"),
             params=params,
-            device=spec.get("device", "cuda"),
+            device=spec.get("device", "auto"),
             units=spec.get("units"),
+            position_unit=spec.get("position_unit"),
+            energy_unit=spec.get("energy_unit"),
             dtype=spec.get("dtype", params.get("dtype", "float64")),
             cell=cell, pbc=pbc, periodic=spec.get("periodic", False),
             virial=spec.get("virial", "auto"),
@@ -692,15 +708,59 @@ def _make_potential(config, system=None):
     raise ValueError(f"unknown PES provider {kind!r}")
 
 
-def from_ase(atoms, calculator=None, *, trajectory_batch_safe=None):
-    """Construct an :class:`ASEPotential` from an ASE ``Atoms`` object.
+def from_ase(
+    atoms=None,
+    calculator=None,
+    *,
+    symbols=None,
+    cell=None,
+    pbc=None,
+    trajectory_batch_safe=None,
+):
+    """Construct an :class:`ASEPotential` from ASE ``Atoms`` or ``(calculator, symbols=...)``.
 
-    Converts cell and PBC from angstrom to bohr using :meth:`System.from_ase`.
-    Uses ``calculator`` if provided, otherwise falls back to ``atoms.calc``.
+    Supports both:
+    - ``from_ase(atoms, calculator=None)``: reads symbols, cell (angstrom -> bohr)
+      and PBC via :meth:`System.from_ase`, using ``calculator`` or ``atoms.calc``.
+    - ``from_ase(calculator, symbols=[...], cell=..., pbc=...)`` or
+      ``from_ase(calculator=calc, symbols=[...], cell=..., pbc=...)``: constructs
+      an :class:`ASEPotential` directly from chemical symbols and a calculator.
     """
     from ..system import System
     from .optional import ASEPotential
 
+    if symbols is not None:
+        if atoms is not None and callable(getattr(atoms, "get_chemical_symbols", None)):
+            if calculator is not None:
+                raise ValueError("specify either atoms or symbols, not both")
+            system = System.from_ase(atoms)
+            calc = getattr(atoms, "calc", None)
+            if calc is None:
+                raise ValueError(
+                    "from_ase requires a calculator argument or an ASE Atoms object with atoms.calc attached"
+                )
+            return ASEPotential(
+                symbols,
+                calc,
+                cell=system.cell if cell is None else cell,
+                pbc=system.pbc if pbc is None else pbc,
+                trajectory_batch_safe=trajectory_batch_safe,
+            )
+        calc = calculator if calculator is not None else atoms
+        if calc is None:
+            raise ValueError(
+                "from_ase requires a calculator argument or an ASE Atoms object with atoms.calc attached"
+            )
+        return ASEPotential(
+            symbols,
+            calc,
+            cell=cell,
+            pbc=pbc,
+            trajectory_batch_safe=trajectory_batch_safe,
+        )
+
+    if atoms is None:
+        raise ValueError("from_ase requires an ASE Atoms object or symbols=... with a calculator")
     calc = calculator if calculator is not None else getattr(atoms, "calc", None)
     if calc is None:
         raise ValueError(
@@ -710,8 +770,8 @@ def from_ase(atoms, calculator=None, *, trajectory_batch_safe=None):
     return ASEPotential(
         system.symbols,
         calc,
-        cell=system.cell,
-        pbc=system.pbc,
+        cell=system.cell if cell is None else cell,
+        pbc=system.pbc if pbc is None else pbc,
         trajectory_batch_safe=trajectory_batch_safe,
     )
 
@@ -719,6 +779,7 @@ def from_ase(atoms, calculator=None, *, trajectory_batch_safe=None):
 _LAZY_EXPORTS = {
     "ASEPotential": ".optional",
     "TorchPotential": ".optional",
+    "make_workflow_torch_pes": ".torch_workflow",
     "DeePMDPotential": ".adapters",
     "TBLitePotential": ".adapters",
     "PySCFPotential": ".adapters",
@@ -740,6 +801,7 @@ __all__ = [
     "make_potential",
     "as_potential",
     "from_ase",
+    "make_workflow_torch_pes",
     "FreePotential",
     "HarmonicPotential",
     "MorsePairPotential",

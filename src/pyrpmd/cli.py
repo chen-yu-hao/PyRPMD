@@ -15,11 +15,32 @@ from .io import jsonable, write_json
 
 def _input_options(p):
     p.add_argument("input", help="TOML .inp/.toml or Python file defining build()")
-    p.add_argument("--pes", help="C ABI .so or .o with a manifest")
+    p.add_argument(
+        "--pes",
+        help="PES target: C ABI .so/.o, module:func Python plugin, Torch .pt, provider:target, or TOML/JSON spec",
+    )
     p.add_argument("--pes-manifest")
     p.add_argument("--temperature", help="Quantity, e.g. '300 K'")
     p.add_argument("--beads", type=int)
     p.add_argument("--workers", type=int, help="Concurrent trajectory/window workers")
+
+
+def _pes_target_options(p):
+    p.add_argument(
+        "library",
+        metavar="TARGET",
+        help="PES target: C ABI .so, module:func Python plugin, Torch .pt, provider:target, builtin, or TOML/JSON spec",
+    )
+    p.add_argument("--provider", help="Explicit PES provider (e.g. cabi, python, torch, jax-dlpack, jaxpip, builtin, mace-batched)")
+    p.add_argument("--manifest", help="Optional C ABI manifest file")
+    p.add_argument("--device", help="Execution device for Torch/JAX/MLIP providers (e.g. cpu, cuda, auto)")
+    p.add_argument("--units", help="Model units as 'length/energy' (e.g. 'angstrom/eV') or JSON object")
+    p.add_argument("--derivative", choices=("force", "gradient"), help="Sign convention for Python/JAX callables")
+    p.add_argument("--params", help="JSON object of provider/factory keyword parameters")
+    p.add_argument("--factory", action="store_true", help="Treat module:callable as a factory returning a potential")
+    p.add_argument("--periodic", action="store_true", help="Enable periodic evaluation on providers that support it")
+    p.add_argument("--batched", choices=("auto", "true", "false"), help="Batch mode for Python/JAX callables")
+    p.add_argument("--finite-diff-step", type=float, help="Central finite-difference step in bohr for energy-only Python functions")
 
 
 def _report_shortcut_options(p):
@@ -33,7 +54,7 @@ _COMMAND_GROUPS = (
     ("Everyday", ("init", "validate", "run", "status", "analyze", "resume", "report", "info")),
     ("Workflow-specific", ("prepare", "extend", "study", "state-check", "export", "project",
                            "rate-postprocess", "subspace-correct", "nonadiabatic-rate", "instanton", "vtst")),
-    ("Developer tools", ("import-rpmdrate", "precision", "checkpoint", "pes")),
+    ("Developer tools", ("import-rpmdrate", "precision", "checkpoint", "pes", "pesgen")),
 )
 
 
@@ -75,6 +96,8 @@ def parser():
     register_precision_parser(commands)
     from .progress import register_parser as register_status_parser
     register_status_parser(commands)
+    from .pesgen.__main__ import register_parser as register_pesgen_parser
+    register_pesgen_parser(commands)
     starter = commands.add_parser("init", help="Create a self-contained workflow tutorial in a new or empty directory")
     starter.add_argument("directory", help="Directory for quickstart.inp; existing files are never overwritten")
     starter.add_argument("--task", choices=("fes", "pimd", "rate", "drpmd"), default="fes")
@@ -221,14 +244,12 @@ def parser():
     b.add_argument("object")
     b.add_argument("--manifest", required=True)
     b.add_argument("--output")
-    i = sub.add_parser("inspect")
-    i.add_argument("library")
-    i.add_argument("--manifest")
-    i.add_argument("--geometry")
-    t = sub.add_parser("check")
-    t.add_argument("library")
-    t.add_argument("--manifest")
-    t.add_argument("--geometry", required=True)
+    i = sub.add_parser("inspect", help="Inspect metadata for any C ABI, Python, Torch, JAX, or MLIP potential")
+    _pes_target_options(i)
+    i.add_argument("--geometry", help="Optional XYZ/extxyz geometry for providers requiring species or cell")
+    t = sub.add_parser("check", help="Check energy/force finite-difference agreement for any potential provider")
+    _pes_target_options(t)
+    t.add_argument("--geometry", required=True, help="XYZ/extxyz geometry at which to check forces")
     t.add_argument(
         "--step",
         type=float,
@@ -347,6 +368,8 @@ def _report_after_result(args, result, directory):
 
 
 def _pes(args):
+    import inspect
+    from .input import parse_pes_cli_spec
     from .potentials import make_potential
     from .system import read_xyz
 
@@ -365,18 +388,41 @@ def _pes(args):
             library = target
         return {"library": str(library)}
     system = read_xyz(args.geometry) if args.geometry else None
-    provider = make_potential(
-        {
-            "provider": "cabi",
-            "library": str(Path(args.library).resolve()),
-            "manifest": str(Path(args.manifest).resolve()) if args.manifest else None,
-        },
-        system,
+    spec = parse_pes_cli_spec(
+        args.library,
+        provider=args.provider,
+        manifest=args.manifest,
+        device=args.device,
+        units=args.units,
+        derivative=args.derivative,
+        params=args.params,
+        factory=args.factory,
+        periodic=args.periodic,
+        batched=args.batched,
+        finite_diff_step=args.finite_diff_step,
     )
+    if (
+        spec.get("provider") == "python"
+        and "function" in spec
+        and not args.factory
+    ):
+        from .potentials.python import import_object
+
+        candidate = import_object(spec["function"])
+        if callable(candidate) and not hasattr(candidate, "evaluate"):
+            try:
+                sig = inspect.signature(candidate)
+            except (TypeError, ValueError):
+                sig = None
+            if sig is not None and len(sig.parameters) == 0:
+                spec["factory"] = spec.pop("function")
+    provider = make_potential(spec, system)
     try:
         if args.pes_command == "inspect":
             return {
+                "provider": spec.get("provider", spec.get("type", "cabi")),
                 "metadata": getattr(provider, "metadata", {}),
+                "target": args.library,
                 "library": args.library,
             }
         if (
@@ -400,6 +446,7 @@ def _pes(args):
         result = evaluate_checked(provider, q)
         return {
             "passed": True,
+            "provider": spec.get("provider", spec.get("type", "cabi")),
             "max_force_error_au": error,
             "energy_hartree": result.energy.tolist(),
             "tolerance": args.tolerance,
@@ -419,6 +466,8 @@ def main(argv=None):
             return args._vtst_handler(args)
         if hasattr(args, "_precision_handler"):
             return args._precision_handler(args)
+        if hasattr(args, "_pesgen_handler"):
+            return args._pesgen_handler(args)
         if args.command in ("run", "analyze") and not args.report and (args.report_output or args.report_overwrite or args.report_style):
             raise InputError("--report-output, --report-overwrite and --report-style require --report")
         if args.command == "import-rpmdrate":

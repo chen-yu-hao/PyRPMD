@@ -11,7 +11,13 @@ from contextvars import ContextVar
 
 import numpy as np
 
-from .base import PESResult, coordinates, validate_result
+from .base import (
+    PESResult,
+    _fast_pes_result,
+    _self_validating_evaluate,
+    coordinates,
+    evaluate_checked,
+)
 
 
 _ATTRIBUTE_LOOKUPS = ContextVar("pyrpmd_cache_attribute_lookups", default=frozenset())
@@ -76,14 +82,21 @@ class StepEvaluationCache:
         q = coordinates(q)
         if self._coordinates is not None and np.array_equal(q, self._coordinates):
             return self._result
-        result = validate_result(self._provider.evaluate(q), np.shape(q))
-        owned = PESResult(
-            result.energy.copy(), result.forces.copy(), result.status.copy(),
-            result.messages, None if result.virial is None else result.virial.copy(),
-        )
+        result = evaluate_checked(self._provider, q)
+        if _self_validating_evaluate(self._provider):
+            # Trusted built-in adapters already allocate fresh owned arrays.
+            owned = result
+        else:
+            owned = _fast_pes_result(
+                result.energy.copy(),
+                result.forces.copy(),
+                None if result.virial is None else result.virial.copy(),
+                status=result.status.copy(),
+                messages=result.messages,
+            )
         for array in (owned.energy, owned.forces, owned.status, owned.virial):
             if array is not None:
                 array.flags.writeable = False
-        self._coordinates = np.array(q, copy=True)
+        self._coordinates = q.copy()
         self._result = owned
         return owned

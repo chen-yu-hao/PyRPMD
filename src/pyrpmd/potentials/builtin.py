@@ -1,11 +1,103 @@
 """Analytic reference models. These are tests/examples, not fitted reaction PESs."""
 
+import math
 import numpy as np
-from .base import Potential, PESResult, coordinates
+from .base import Potential, PESResult, PotentialError, _fast_pes_result, coordinates
 from ..geometry import validate_cell_pbc
 
 
+def _parse_builtin_quantity(value, dimension, *, allow_array=False):
+    from ..units import parse_quantity
+
+    if isinstance(value, str):
+        return parse_quantity(value, dimension)
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError("Boolean is not a physical quantity")
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        result = float(value)
+        if not np.isfinite(result):
+            raise ValueError("Physical quantities must be finite")
+        return result
+    if isinstance(value, (tuple, list)):
+        if (
+            len(value) == 2
+            and isinstance(value[1], str)
+            and not isinstance(value[0], (str, tuple, list, np.ndarray))
+        ):
+            try:
+                return parse_quantity(value, dimension)
+            except ValueError:
+                if not allow_array:
+                    raise
+        if allow_array:
+            return [
+                _parse_builtin_quantity(item, dimension, allow_array=True)
+                for item in value
+            ]
+    if allow_array and isinstance(value, np.ndarray):
+        if value.dtype.kind in "iuf":
+            if not np.isfinite(value).all():
+                raise ValueError("Physical quantities must be finite")
+            return value
+        if value.dtype.kind in "SUO":
+            return np.asarray(
+                [
+                    _parse_builtin_quantity(item, dimension, allow_array=True)
+                    for item in value.tolist()
+                ],
+                dtype=float,
+            )
+    if not allow_array:
+        return parse_quantity(value, dimension)
+    return value
+
+
+def _needs_quantity_parse(value):
+    if isinstance(value, str):
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(_needs_quantity_parse(item) for item in value)
+    if isinstance(value, np.ndarray):
+        return value.dtype.kind in "SUO"
+    return False
+
+
+def _ensure_builtin_finite(energy, forces):
+    # IEEE-754 sum of finite values is finite (unless sum overflows float64,
+    # in which case we fall back to exact elementwise checks); any NaN or
+    # +/-inf element yields a nonfinite sum (inf + (-inf) == NaN).
+    if not (math.isfinite(float(energy.sum())) and math.isfinite(float(forces.sum()))):
+        if not (np.isfinite(energy).all() and np.isfinite(forces).all()):
+            raise PotentialError("PES reported success with nonfinite energy/forces")
+
+
+class _BuiltinMetadataDescriptor:
+    """Expose trajectory_batch_safe=True only on exact, unmodified builtins.
+
+    Non-data descriptor: assigning ``instance.metadata = {...}`` still shadows
+    it cleanly on the instance dict, while subclasses, monkeypatched ``evaluate``
+    methods, and frame-dependent HarmonicPotential instances retain ``_base_metadata``
+    (preserving both safety checks and ``is`` identity for cached wrappers).
+    """
+
+    def __get__(self, instance, owner=None):
+        cls = owner if instance is None else type(instance)
+        original = _BUILTIN_EVALUATE.get(cls)
+        if original is None or cls.evaluate is not original:
+            return cls._base_metadata
+        if instance is not None:
+            if "evaluate" in instance.__dict__:
+                return cls._base_metadata
+            if cls is HarmonicPotential and (
+                instance.k.ndim > 2 or instance.center.ndim > 2
+            ):
+                return cls._base_metadata
+        return cls._safe_metadata
+
+
 class _BuiltinPotential(Potential):
+    metadata = _BuiltinMetadataDescriptor()
+
     def native_binding(self, natoms=None):
         """Lease a compiled, immutable parameter snapshot for ``natoms``.
 
@@ -21,17 +113,22 @@ _BUILTIN_NATIVE_BINDING = _BuiltinPotential.native_binding
 
 
 class FreePotential(_BuiltinPotential):
-    metadata = {
+    _base_metadata = {
         "provider": "free",
         "thread_safety": "reentrant",
         "execution_device": "cpu",
         "periodic": True,
     }
+    _safe_metadata = {**_base_metadata, "trajectory_batch_safe": True}
 
     def evaluate(self, x, *, cell=None, pbc=None):
         x = coordinates(x)
         self._native_natoms = x.shape[1]
-        return PESResult(np.zeros(len(x)), np.zeros_like(x), virial=np.zeros((len(x), 3, 3)))
+        return _fast_pes_result(
+            np.zeros(x.shape[0], dtype=np.float64),
+            np.zeros_like(x),
+            np.zeros((x.shape[0], 3, 3), dtype=np.float64),
+        )
 
     def set_cell(self, cell):
         """The free-particle energy is cell independent; retain a validated cell."""
@@ -48,16 +145,21 @@ class PeriodicCosinePotential(_BuiltinPotential):
     Parameters use bohr/hartree, including the supplied fixed cell.
     """
 
-    metadata = {
+    _base_metadata = {
         "provider": "periodic_cosine", "thread_safety": "reentrant",
         "execution_device": "cpu", "periodic": True,
         "model_scope": "analytic_validation_only",
     }
+    _safe_metadata = {**_base_metadata, "trajectory_batch_safe": True}
 
     def __init__(self, cell, pbc=None, height=0.01, repeats=(1, 1, 1), atoms=None, confinement=0.0):
         self.cell, self.pbc = validate_cell_pbc(cell, pbc)
         if self.cell is None or not self.pbc.any():
             raise ValueError("periodic_cosine requires a periodic cell")
+        if _needs_quantity_parse(height):
+            height = _parse_builtin_quantity(height, "energy", allow_array=True)
+        if _needs_quantity_parse(confinement):
+            confinement = _parse_builtin_quantity(confinement, "spring", allow_array=False)
         height_value = np.asarray(height)
         if height_value.dtype.kind not in "iuf" or height_value.shape not in ((), (3,)):
             raise ValueError("periodic_cosine height must be a scalar or three energies")
@@ -91,25 +193,33 @@ class PeriodicCosinePotential(_BuiltinPotential):
         e = 0.5 * np.sum(self.height * (1 - np.cos(phase)), axis=(1, 2))
         gradient_fractional = np.pi * self.height * self.repeats * np.sin(phase)
         force = -gradient_fractional @ self.inverse.T
-        perpendicular = selected @ self.perpendicular
-        e += 0.5 * self.confinement * np.sum(perpendicular * perpendicular, axis=(1, 2))
-        force -= self.confinement * perpendicular
-        forces = np.zeros_like(x)
+        if self.confinement:
+            perpendicular = selected @ self.perpendicular
+            e += 0.5 * self.confinement * np.sum(perpendicular * perpendicular, axis=(1, 2))
+            force -= self.confinement * perpendicular
         if self.atoms is None:
-            forces[:] = force
+            forces = np.ascontiguousarray(force, dtype=np.float64)
         else:
+            forces = np.zeros_like(x)
             forces[:, self.atoms] = force
-        return PESResult(e, forces)
+        e = np.ascontiguousarray(e, dtype=np.float64)
+        _ensure_builtin_finite(e, forces)
+        return _fast_pes_result(e, forces)
 
 
 class HarmonicPotential(_BuiltinPotential):
-    metadata = {
+    _base_metadata = {
         "provider": "harmonic",
         "thread_safety": "reentrant",
         "execution_device": "cpu",
     }
+    _safe_metadata = {**_base_metadata, "trajectory_batch_safe": True}
 
     def __init__(self, k=1.0, center=None):
+        if _needs_quantity_parse(k):
+            k = _parse_builtin_quantity(k, "spring", allow_array=True)
+        if center is not None and _needs_quantity_parse(center):
+            center = _parse_builtin_quantity(center, "length", allow_array=True)
         self.k = np.asarray(k, dtype=float)
         self.center = np.asarray(0.0 if center is None else center, dtype=float)
         if (
@@ -122,22 +232,35 @@ class HarmonicPotential(_BuiltinPotential):
     def evaluate(self, x):
         x = coordinates(x)
         self._native_natoms = x.shape[1]
-        d = x - self.center
-        f = -self.k * d
-        return PESResult(
-            0.5 * np.sum(self.k * d * d, axis=(1, 2)),
-            np.broadcast_to(f, x.shape).copy(),
-        )
+        d = x if (self.center.ndim == 0 and self.center == 0.0) else (x - self.center)
+        kd = self.k * d
+        e = 0.5 * np.sum(kd * d, axis=(1, 2))
+        f = -kd
+        if f.shape != x.shape:
+            f = np.broadcast_to(f, x.shape).copy()
+        elif not f.flags.c_contiguous:
+            f = np.ascontiguousarray(f)
+        if not e.flags.c_contiguous:
+            e = np.ascontiguousarray(e)
+        _ensure_builtin_finite(e, f)
+        return _fast_pes_result(e, f)
 
 
 class MorsePairPotential(_BuiltinPotential):
-    metadata = {
+    _base_metadata = {
         "provider": "morse_pair",
         "thread_safety": "reentrant",
         "execution_device": "cpu",
     }
+    _safe_metadata = {**_base_metadata, "trajectory_batch_safe": True}
 
     def __init__(self, atoms=(0, 1), depth=0.1, alpha=1.0, equilibrium=1.4):
+        if _needs_quantity_parse(depth):
+            depth = _parse_builtin_quantity(depth, "energy", allow_array=False)
+        if _needs_quantity_parse(alpha):
+            alpha = _parse_builtin_quantity(alpha, (-1, 0, 0, 0, 0, 0), allow_array=False)
+        if _needs_quantity_parse(equilibrium):
+            equilibrium = _parse_builtin_quantity(equilibrium, "length", allow_array=False)
         self.atoms = tuple(atoms)
         self.depth = float(depth)
         self.alpha = float(alpha)
@@ -159,24 +282,34 @@ class MorsePairPotential(_BuiltinPotential):
         if np.any(r <= 1e-14):
             raise ValueError("coincident Morse-pair atoms")
         e = np.exp(-self.alpha * (r - self.equilibrium))
-        v = self.depth * (1 - e) ** 2
-        dv = 2 * self.depth * self.alpha * e * (1 - e)
+        one_minus_e = 1.0 - e
+        v = self.depth * (one_minus_e * one_minus_e)
+        dv = 2.0 * self.depth * self.alpha * e * one_minus_e
         f = np.zeros_like(x)
-        f[:, a] = -dv[:, None] * d / r[:, None]
-        f[:, b] = -f[:, a]
-        return PESResult(v, f)
+        fa = -dv[:, None] * d / r[:, None]
+        f[:, a] = fa
+        f[:, b] = -fa
+        _ensure_builtin_finite(v, f)
+        return _fast_pes_result(np.ascontiguousarray(v, dtype=np.float64), f)
 
 
 class DoubleWellPotential(_BuiltinPotential):
     """Separable Cartesian quartic model for validating barriers and FES only."""
 
-    metadata = {
+    _base_metadata = {
         "provider": "double_well",
         "thread_safety": "reentrant",
         "execution_device": "cpu",
     }
+    _safe_metadata = {**_base_metadata, "trajectory_batch_safe": True}
 
     def __init__(self, height=0.01, width=1.0, atom=0, axis=0, confinement=0.01):
+        if _needs_quantity_parse(height):
+            height = _parse_builtin_quantity(height, "energy", allow_array=False)
+        if _needs_quantity_parse(width):
+            width = _parse_builtin_quantity(width, "length", allow_array=False)
+        if _needs_quantity_parse(confinement):
+            confinement = _parse_builtin_quantity(confinement, "spring", allow_array=False)
         self.height = float(height)
         self.width = float(width)
         self.atom = int(atom)
@@ -194,15 +327,19 @@ class DoubleWellPotential(_BuiltinPotential):
     def evaluate(self, x):
         x = coordinates(x)
         self._native_natoms = x.shape[1]
-        y = x[:, self.atom, self.axis] / self.width
-        v = self.height * (y * y - 1) ** 2
+        qa = x[:, self.atom, self.axis]
+        y = qa / self.width
+        y2m1 = y * y - 1.0
+        v = self.height * (y2m1 * y2m1)
         f = -self.confinement * x
         vv = (
             0.5 * self.confinement * np.sum(x * x, axis=(1, 2))
-            - 0.5 * self.confinement * x[:, self.atom, self.axis] ** 2
+            - 0.5 * self.confinement * (qa * qa)
         )
-        f[:, self.atom, self.axis] = -4 * self.height * y * (y * y - 1) / self.width
-        return PESResult(v + vv, f)
+        f[:, self.atom, self.axis] = -4.0 * self.height * y * y2m1 / self.width
+        e = np.ascontiguousarray(v + vv, dtype=np.float64)
+        _ensure_builtin_finite(e, f)
+        return _fast_pes_result(e, f)
 
 
 # Capture at provider-module import, before any optional batch dispatcher is

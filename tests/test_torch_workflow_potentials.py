@@ -152,7 +152,7 @@ def test_builtin_subclasses_and_evaluator_overrides_are_rejected(cls, monkeypatc
         make_workflow_torch_pes(provider)
 
 
-@pytest.mark.parametrize("provider", [MorsePairPotential(), DoubleWellPotential(), object()])
+@pytest.mark.parametrize("provider", [object()])
 def test_unsupported_models_have_no_numpy_fallback(provider):
     with pytest.raises(ValueError, match="no supported tensor"):
         make_workflow_torch_pes(provider)

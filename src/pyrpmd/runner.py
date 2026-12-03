@@ -274,7 +274,7 @@ def _append_backend_warnings(config, plan):
     """Warn once when a large declared stage resolves to Python."""
     warnings = config.setdefault("_warnings", [])
     for item in plan:
-        if item.get("backend") == "python" and item.get("planned_steps", 0) > 1_000_000:
+        if item.get("backend") == "python" and item.get("planned_steps", 0) > 10_000:
             message = (f"{item['stage']}: Python propagation loop selected for "
                        f"{item['planned_steps']:,} planned steps ({item.get('reason')}); "
                        "this may be substantially slower than the native loop.")
@@ -545,7 +545,9 @@ def run(job, *, output=None, resume=False, init_from=None, init_index=None, init
 
 def run_resolved(config, system, *, output=None, resume=False, init_from=None, init_index=None,
                  init_bias=False, stage="all"):
-    config = normalize_fes_task(copy.deepcopy(config))
+    from .input import _copy_job_data
+
+    config = normalize_fes_task(_copy_job_data(config))
     if stage not in ("all", "subspace"):
         raise InputError("stage must be all or subspace")
     if stage == "subspace":
@@ -577,13 +579,28 @@ def run_resolved(config, system, *, output=None, resume=False, init_from=None, i
 
     validate_bond_constraint_workflow(system, config.get("task"))
     validate_andersen_schedule(config, config.get("task"))
-    if ((config.get("task") in ("pimd", "diffusion") and "path_integral" not in config)
-            or config.get("sampling", {}).get("engine") == "torch"
+    is_materials_task = config.get("task") in ("pimd", "diffusion")
+    is_torch_engine = (
+        isinstance(config.get("sampling"), Mapping)
+        and config["sampling"].get("engine") == "torch"
+    )
+    if ((is_materials_task and ("path_integral" not in config or is_torch_engine))
+            or (is_torch_engine and config.get("task") != "rate")
             or getattr(system, "bond_constraints", ())):
         # All materials backends share preflight, including direct resolved
         # calls, before creating or migrating an output directory.
         from .workflows.materials import resolve_materials
         resolve_materials(config, system)
+    elif config.get("task") == "rate" and is_torch_engine:
+        from .potentials.torch_workflow import validate_workflow_torch_provider_spec
+        try:
+            validate_workflow_torch_provider_spec(
+                config.get("potential"),
+                context="sampling.engine='torch' rate workflow",
+                device=config["sampling"].get("device"),
+            )
+        except ValueError as error:
+            raise InputError(str(error)) from error
     if (config.get("task") == "plumed" and resume
             and config.get("plumed", {}).get("restart") != "files"):
         raise InputError("PLUMED automatic resume is unsupported because its opaque kernel history is not in the MD checkpoint")

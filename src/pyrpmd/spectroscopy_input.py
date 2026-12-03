@@ -33,14 +33,14 @@ def resolve_spectroscopy_job(data, *, base_directory=None, input_path=None):
     unknown standard fields remain subject to JobSpec's strict validator. No
     unsupported task-specific section is silently dropped or reinterpreted.
     """
-    from .input import InputError, JobSpec, _path, _plugin_paths, _unknown_fields
+    from .input import InputError, JobSpec, _copy_job_data, _path, _plugin_paths, _unknown_fields
     from .dynamics import normalize_integrator
     from .workflows.spectroscopy import (PROPERTY_FIELDS, SPECTROSCOPY_FIELDS,
                                          resolve_spectroscopy)
 
     if not isinstance(data, Mapping) or data.get("task") != "spectroscopy":
         raise InputError("resolve_spectroscopy_job requires task='spectroscopy'")
-    raw = deepcopy(dict(data))
+    raw = _copy_job_data(data)
     forbidden = {
         "reaction", "collision", "outcomes", "cvs", "umbrella", "analysis", "rate",
         "recrossing", "network", "metadynamics", "opes", "adaptive_umbrella", "pcet",

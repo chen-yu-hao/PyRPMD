@@ -7,6 +7,7 @@ import importlib.util
 import json
 import ntpath
 import os
+import re
 import sys
 import tempfile
 import time
@@ -205,6 +206,205 @@ def fingerprint_payload(
     ).hexdigest()
 
 
+_MEMORY_ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+>")
+_TRANSIENT_LIVE_ATTRS = frozenset({
+    "_native_natoms",
+    "_resolved_batched",
+    "_periodic_kwargs",
+    "_cached_cell",
+    "_cached_pbc",
+    "_cached_cell_bohr",
+    "_cached_cell_tensor",
+    "_auto_calibrated",
+    "_calibrated_cell_volume",
+    "_analytic_fast_path",
+    "_detached_no_virial",
+    "_lock",
+    "_evaluation_lock",
+    "_lifecycle_lock",
+    "_pool",
+    "_drivers",
+    "_eye3",
+    "torch",
+})
+
+
+def _stable_live_value(value, *, seen=None, depth=0):
+    """Deterministically serialize live objects/potentials without memory addresses."""
+    if seen is None:
+        seen = set()
+    if depth > 6:
+        return f"<{type(value).__module__}.{type(value).__qualname__}>"
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if np.isfinite(value) else str(value)
+    if isinstance(value, np.generic):
+        return _stable_live_value(value.item(), seen=seen, depth=depth + 1)
+    if isinstance(value, np.ndarray):
+        arr = np.ascontiguousarray(value)
+        if arr.size <= 64 and arr.dtype.kind in "biuf":
+            return {
+                "ndarray": _stable_live_value(arr.tolist(), seen=seen, depth=depth + 1),
+                "dtype": str(arr.dtype),
+                "shape": list(arr.shape),
+            }
+        return {
+            "ndarray_sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
+            "dtype": str(arr.dtype),
+            "shape": list(arr.shape),
+        }
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return {"bytes_sha256": hashlib.sha256(bytes(value)).hexdigest(), "len": len(value)}
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            return _stable_live_value(value.to_dict(), seen=seen, depth=depth + 1)
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, dict):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            return {
+                str(k): _stable_live_value(v, seen=seen, depth=depth + 1)
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            }
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, (list, tuple)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            return [_stable_live_value(v, seen=seen, depth=depth + 1) for v in value]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, (set, frozenset)):
+        items = [_stable_live_value(v, seen=seen, depth=depth + 1) for v in value]
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, default=str))
+    if isinstance(value, type):
+        return f"type:{value.__module__}:{value.__qualname__}"
+    if callable(value) and not hasattr(value, "evaluate"):
+        info = {
+            "callable": (
+                f"{getattr(value, '__module__', '')}:"
+                f"{getattr(value, '__qualname__', type(value).__qualname__)}"
+            )
+        }
+        closure = getattr(value, "__closure__", None)
+        if closure:
+            freevars = getattr(getattr(value, "__code__", None), "co_freevars", ())
+            cells = {}
+            for name, cell in zip(freevars, closure):
+                try:
+                    cells[name] = _stable_live_value(cell.cell_contents, seen=seen, depth=depth + 1)
+                except ValueError:
+                    pass
+            if cells:
+                info["closure"] = cells
+        return info
+    mod_name = type(value).__module__
+    if mod_name.startswith("torch"):
+        if (hasattr(value, "detach") and hasattr(value, "cpu")
+                and hasattr(value, "numpy") and hasattr(value, "shape")):
+            try:
+                arr = np.ascontiguousarray(value.detach().cpu().numpy())
+                return {
+                    "tensor_sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
+                    "dtype": str(arr.dtype),
+                    "shape": list(arr.shape),
+                }
+            except Exception:
+                pass
+        if hasattr(value, "state_dict") and callable(value.state_dict):
+            obj_id = id(value)
+            if obj_id in seen:
+                return "<cycle>"
+            seen.add(obj_id)
+            try:
+                sd = value.state_dict()
+                return {
+                    "torch_module": f"{type(value).__module__}:{type(value).__qualname__}",
+                    "repr": _MEMORY_ADDRESS_RE.sub(">", repr(value)),
+                    "state_dict": {
+                        str(k): _stable_live_value(v, seen=seen, depth=depth + 1)
+                        for k, v in sorted(sd.items())
+                    },
+                }
+            except Exception:
+                pass
+            finally:
+                seen.discard(obj_id)
+    if type(value).__repr__ is not object.__repr__:
+        return _MEMORY_ADDRESS_RE.sub(">", repr(value))
+    obj_id = id(value)
+    if obj_id in seen:
+        return "<cycle>"
+    seen.add(obj_id)
+    try:
+        items = {}
+        attrs = getattr(value, "__dict__", None)
+        if isinstance(attrs, dict):
+            items.update(attrs)
+        sentinel = object()
+        for cls in type(value).__mro__:
+            slots = cls.__dict__.get("__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                attr = (
+                    f"_{cls.__name__.lstrip('_')}{slot}"
+                    if slot.startswith("__") and not slot.endswith("__")
+                    else slot
+                )
+                if attr in items:
+                    continue
+                val = getattr(value, attr, sentinel)
+                if val is not sentinel:
+                    items[attr] = val
+        state = {}
+        for k, v in sorted(items.items()):
+            if k in _TRANSIENT_LIVE_ATTRS:
+                continue
+            tmod = type(v).__module__
+            tname = type(v).__name__.lower()
+            if (tmod in ("_thread", "threading", "socket",
+                         "concurrent.futures.thread", "concurrent.futures.process")
+                    or tname in ("lock", "rlock", "module", "thread", "socket")):
+                continue
+            state[str(k)] = _stable_live_value(v, seen=seen, depth=depth + 1)
+        payload = {"object": f"{type(value).__module__}:{type(value).__qualname__}"}
+        if state:
+            payload["state"] = state
+        cls_md = getattr(type(value), "metadata", None)
+        if isinstance(cls_md, dict) and "metadata" not in state:
+            payload["metadata"] = _stable_live_value(cls_md, seen=seen, depth=depth + 1)
+        return payload
+    finally:
+        seen.discard(obj_id)
+
+
+def _stable_repr(value):
+    """Address-free fallback for stream fingerprint serialization."""
+    if type(value).__repr__ is object.__repr__:
+        return _stable_live_value(value)
+    text = repr(value)
+    if " at 0x" in text:
+        return _MEMORY_ADDRESS_RE.sub(">", text)
+    return text
+
+
 def fingerprint(config, system, extras=None):
     """Return the stable identity for a manifest or a sampling stream.
 
@@ -216,6 +416,19 @@ def fingerprint(config, system, extras=None):
     Versioned geometry and potential-energy conventions remain part of both
     identities when their providers require them.
     """
+    from .potentials import _LivePotentialSpec, _is_live_potential
+
+    raw_potential = config.get("potential")
+    if (
+        raw_potential is not None
+        and not isinstance(raw_potential, (dict, _LivePotentialSpec))
+        and _is_live_potential(raw_potential)
+        and not (hasattr(raw_potential, "to_dict") and callable(raw_potential.to_dict))
+    ):
+        # Stabilize raw live Potential/callable instances before deepcopy()
+        # so unpicklable handles do not crash and default object.__repr__
+        # addresses never diverge across self-verification calls.
+        config = {**config, "potential": _stable_live_value(raw_potential)}
     if extras is not None:
         from .propagation import scientific_config
 
@@ -263,7 +476,7 @@ def fingerprint(config, system, extras=None):
         value,
         compact=True,
         nonfinite="null",
-        default=repr,
+        default=_stable_repr,
         callables=False,
         to_dict="shallow",
         allow_nan=True,

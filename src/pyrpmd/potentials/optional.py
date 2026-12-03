@@ -13,10 +13,27 @@ from .base import (
 from .python import (
     import_object,
     unit_factors,
+    _resolve_units_kwargs,
     BOHR_ANGSTROM,
     EV_HARTREE,
     PythonPotential,
 )
+
+
+def _wrap_torch_callable(torch, fn):
+    """Wrap a plain Python callable/lambda in a thin torch.nn.Module."""
+    class _CallableTorchModule(torch.nn.Module):
+        def __init__(self, target):
+            super().__init__()
+            self._fn = target
+            md = getattr(target, "metadata", None)
+            if isinstance(md, dict):
+                self.metadata = dict(md)
+
+        def forward(self, *args):
+            return self._fn(*args)
+
+    return _CallableTorchModule(fn)
 
 
 class ASEPotential(Potential):
@@ -30,7 +47,22 @@ class ASEPotential(Potential):
     }
 
     def __init__(self, symbols, calculator, *, cell=None, pbc=None,
-                 trajectory_batch_safe=None):
+                 trajectory_batch_safe=None, units=None,
+                 position_unit=None, energy_unit=None):
+        if units is not None or position_unit is not None or energy_unit is not None:
+            resolved_units = _resolve_units_kwargs(
+                units=units,
+                position_unit=position_unit,
+                energy_unit=energy_unit,
+                default_positions="angstrom",
+                default_energy="eV",
+            )
+            lf, ef = unit_factors(resolved_units)
+            if not (np.isclose(lf, 1.0 / BOHR_ANGSTROM, rtol=1e-12, atol=0.0)
+                    and np.isclose(ef, EV_HARTREE, rtol=1e-12, atol=0.0)):
+                raise ValueError(
+                    "ASEPotential uses fixed ASE units (positions='angstrom', energy='eV')"
+                )
         try:
             from ase import Atoms
         except ImportError as exc:
@@ -153,8 +185,10 @@ class TorchPotential(Potential):
         *,
         factory=None,
         params=None,
-        device="cuda",
+        device="auto",
         units=None,
+        position_unit=None,
+        energy_unit=None,
         dtype="float64",
         cell=None,
         pbc=None,
@@ -182,6 +216,8 @@ class TorchPotential(Potential):
         if dtype != "float64":
             raise ValueError("PyRPMD reference Torch provider requires float64")
         self.torch = torch
+        if device is None or (isinstance(device, str) and device.strip().lower() == "auto"):
+            device = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = torch.device(device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise BackendUnavailableError(
@@ -191,6 +227,9 @@ class TorchPotential(Potential):
             idx = 0 if self.device.index is None else self.device.index
             if idx >= torch.cuda.device_count():
                 raise BackendUnavailableError(f"CUDA device index {idx} does not exist")
+        resolved_units = _resolve_units_kwargs(
+            units=units, position_unit=position_unit, energy_unit=energy_unit
+        )
         self.delegate = None
         options = dict(params or {})
         options.pop("dtype", None)
@@ -218,7 +257,7 @@ class TorchPotential(Potential):
                             f"Torch provider requested {requested}, but factory declares {declared!r}"
                         )
                     self.delegate = PythonPotential(
-                        candidate, units=units, cell=self.cell, pbc=self.pbc
+                        candidate, units=resolved_units, cell=self.cell, pbc=self.pbc
                     )
                 except BaseException:
                     close = getattr(candidate, "close", None)
@@ -226,13 +265,21 @@ class TorchPotential(Potential):
                         close()
                     raise
                 self.model = None
+            elif isinstance(candidate, torch.nn.Module):
+                self.model = candidate
+            elif callable(candidate) and not isinstance(candidate, type):
+                self.model = _wrap_torch_callable(torch, candidate)
             else:
                 self.model = candidate
         else:
             if model is None:
                 raise ValueError("Torch provider requires model or factory")
-            self.model = (model if isinstance(model, torch.nn.Module)
-                          else torch.jit.load(str(model), map_location=self.device))
+            if isinstance(model, torch.nn.Module):
+                self.model = model
+            elif callable(model) and not isinstance(model, type):
+                self.model = _wrap_torch_callable(torch, model)
+            else:
+                self.model = torch.jit.load(str(model), map_location=self.device)
         if self.model is not None:
             if hasattr(self.model, "to"):
                 self.model = self.model.to(device=self.device, dtype=torch.float64)
@@ -241,7 +288,10 @@ class TorchPotential(Potential):
             if hasattr(self.model, "parameters"):
                 for p in self.model.parameters():
                     p.requires_grad_(False)
-        self.length_factor, self.energy_factor = unit_factors(units)
+        self.length_factor, self.energy_factor = unit_factors(resolved_units)
+        self._eye3 = None
+        self._analytic_fast_path = None
+        self._detached_no_virial = False
         self.metadata = {
             "provider": "torch",
             "execution_device": str(self.device),
@@ -276,6 +326,19 @@ class TorchPotential(Potential):
                         "Torch model explicitly rejects independent, stateless frame batching"
                     )
             self.metadata["batch_independent"] = bool(batch_independent)
+            self.metadata["trajectory_batch_safe"] = bool(batch_independent)
+        elif (
+            self.metadata.get("batch_independent") is True
+            and "trajectory_batch_safe" not in self.metadata
+        ):
+            capabilities = self.metadata.get("capabilities", {}) or {}
+            if not (
+                self.metadata.get("stateful") is True
+                or (isinstance(capabilities, dict) and capabilities.get("stateful") is True)
+                or self.metadata.get("ring_polymer_coupled") is True
+                or self.metadata.get("coupled_frames") is True
+            ):
+                self.metadata["trajectory_batch_safe"] = True
 
     def _check_cell_contract(self):
         if self.pbc.any() and not self.periodic:
@@ -298,6 +361,17 @@ class TorchPotential(Potential):
             self.cell, self.pbc = old_cell, old_pbc
             raise
 
+    def set_cell(self, cell):
+        """Update a fully periodic cell in bohr for variable-cell (NPT) dynamics."""
+        if self.closed:
+            raise PotentialError("Torch provider is closed")
+        new_cell, _ = validate_cell_pbc(cell, self.pbc)
+        if new_cell is None or not self.periodic or not self.pbc.all():
+            raise PotentialError("variable-cell Torch PES requires periodic=True and full periodicity")
+        if self.delegate is not None:
+            self.delegate.set_cell(new_cell)
+        self.cell = new_cell
+
     def evaluate(self, x):
         if self.closed:
             raise PotentialError("Torch provider is closed")
@@ -305,9 +379,79 @@ class TorchPotential(Potential):
         if self.delegate is not None:
             return self.delegate.evaluate(x)
         torch = self.torch
+        q_np = x if self.length_factor == 1.0 else (x / self.length_factor)
+        if self._analytic_fast_path is True:
+            with torch.no_grad():
+                qe = torch.as_tensor(q_np, dtype=torch.float64, device=self.device)
+                if self.periodic:
+                    cell_base = torch.as_tensor(
+                        self.cell if self.length_factor == 1.0 else (self.cell / self.length_factor),
+                        dtype=torch.float64, device=self.device,
+                    )
+                    cell_t = cell_base.expand(len(x), 3, 3)
+                    flags = torch.as_tensor(self.pbc, dtype=torch.bool, device=self.device).expand(len(x), 3)
+                    out = self.model(qe, cell_t, flags)
+                else:
+                    out = self.model(qe)
+            direct = provided_virial = stress = None
+            if isinstance(out, dict):
+                e = out.get("energy", out.get("energies"))
+                direct = out.get("forces")
+                provided_virial = out.get("virial")
+                stress = out.get("stress")
+                if provided_virial is not None and stress is not None:
+                    raise PotentialError("Torch model must return either virial or stress")
+            elif isinstance(out, (tuple, list)):
+                if len(out) != 2:
+                    raise PotentialError("Torch tuple must be (energy,forces)")
+                e, direct = out
+            else:
+                e = out
+            missing_virial = (
+                self.virial_mode == "auto"
+                and self.periodic
+                and provided_virial is None
+                and stress is None
+                and not self._detached_no_virial
+            )
+            if direct is not None and not missing_virial:
+                if not isinstance(e, torch.Tensor) or tuple(e.shape) not in (
+                    (len(x),), (len(x), 1),
+                ):
+                    raise PotentialError("Torch energy must be a Tensor with shape [B] or [B,1]")
+                if e.dtype != torch.float64:
+                    raise PotentialError("Torch energy must retain float64 precision")
+                e = e.reshape(-1)
+                w = provided_virial
+                if stress is not None:
+                    if self.cell is None:
+                        raise PotentialError("Torch stress requires a cell")
+                    if (not isinstance(stress, torch.Tensor) or stress.dtype != torch.float64
+                            or tuple(stress.shape) != (len(x), 3, 3)):
+                        raise PotentialError("Torch stress must be a float64 Tensor [B,3,3]")
+                    volume = abs(np.linalg.det(self.cell / self.length_factor))
+                    w = -stress * volume
+                f = direct
+                if not isinstance(f, torch.Tensor) or f.dtype != torch.float64:
+                    raise PotentialError("Torch forces must be a float64 Tensor")
+                if self.virial_mode == "provided" and w is None:
+                    raise PotentialError("Torch virial='provided' requires model virial or stress")
+                if self.virial_mode == "none":
+                    w = None
+                if w is not None and (
+                    not isinstance(w, torch.Tensor) or w.dtype != torch.float64
+                    or tuple(w.shape) != (len(x), 3, 3)
+                ):
+                    raise PotentialError("Torch virial must be a float64 Tensor [B,3,3]")
+                energy = e.detach().cpu().numpy() * self.energy_factor
+                force = f.detach().cpu().numpy() * (self.energy_factor / self.length_factor)
+                virial = None if w is None else w.detach().cpu().numpy() * self.energy_factor
+                return validate_result(PESResult(energy, force, virial=virial), x.shape)
+            self._analytic_fast_path = False
+
         with torch.enable_grad():
             q = torch.tensor(
-                x / self.length_factor,
+                q_np,
                 dtype=torch.float64,
                 device=self.device,
                 requires_grad=True,
@@ -321,20 +465,22 @@ class TorchPotential(Potential):
             qe = q
             cell = None
             if self.cell is not None:
-                cell = torch.tensor(
-                    np.broadcast_to(self.cell / self.length_factor, (len(x), 3, 3)).copy(),
+                cell_base = torch.as_tensor(
+                    self.cell if self.length_factor == 1.0 else (self.cell / self.length_factor),
                     dtype=torch.float64, device=self.device,
                 )
+                cell = cell_base.expand(len(x), 3, 3)
             if derive_virial:
+                if self._eye3 is None or self._eye3.device != self.device:
+                    self._eye3 = torch.eye(3, dtype=torch.float64, device=self.device)
                 strain = torch.zeros((len(x), 3, 3), dtype=torch.float64,
                                      device=self.device, requires_grad=True)
-                transform = torch.eye(3, dtype=torch.float64, device=self.device) + strain
+                transform = self._eye3 + strain
                 qe = torch.matmul(q, transform.transpose(-1, -2))
                 if cell is not None:
                     cell = torch.matmul(cell, transform.transpose(-1, -2))
             if self.periodic:
-                flags = torch.tensor(np.broadcast_to(self.pbc, (len(x), 3)).copy(),
-                                     dtype=torch.bool, device=self.device)
+                flags = torch.as_tensor(self.pbc, dtype=torch.bool, device=self.device).expand(len(x), 3)
                 out = self.model(qe, cell, flags)
             else:
                 out = self.model(qe)
@@ -373,6 +519,7 @@ class TorchPotential(Potential):
             )
             f = direct
             targets = ([q] if f is None else []) + ([strain] if needs_strain else [])
+            used_autograd = False
             if targets:
                 if not e.requires_grad:
                     if f is None or self.virial_mode == "autograd":
@@ -380,6 +527,7 @@ class TorchPotential(Potential):
                             "model detached energy; forces/virial require a differentiable input graph"
                         )
                 else:
+                    used_autograd = True
                     derivatives = torch.autograd.grad(
                         e.sum(), targets, allow_unused=True, create_graph=False,
                     )
@@ -403,8 +551,15 @@ class TorchPotential(Potential):
                 or tuple(w.shape) != (len(x), 3, 3)
             ):
                 raise PotentialError("Torch virial must be a float64 Tensor [B,3,3]")
+            if self._analytic_fast_path is None:
+                if direct is not None and not used_autograd and self.virial_mode != "autograd":
+                    self._analytic_fast_path = True
+                    if self.virial_mode == "auto" and self.periodic and w is None:
+                        self._detached_no_virial = True
+                else:
+                    self._analytic_fast_path = False
             energy = e.detach().cpu().numpy() * self.energy_factor
-            force = f.detach().cpu().numpy() * self.energy_factor / self.length_factor
+            force = f.detach().cpu().numpy() * (self.energy_factor / self.length_factor)
             virial = None if w is None else w.detach().cpu().numpy() * self.energy_factor
         return validate_result(PESResult(energy, force, virial=virial), x.shape)
 

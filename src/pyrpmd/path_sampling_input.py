@@ -34,11 +34,13 @@ def resolve_path_sampling_job(data, *, base_directory=None, input_path=None):
     scientific validation consistent for TOML, Python and resume entrypoints.
     Other tasks never enter this resolver, preserving their existing identities.
     """
+    from .input import _copy_job_data
+    from .potentials import _LivePotentialSpec, _is_live_potential
     from .workflows.path_sampling import resolve_path_sampling
 
     if not isinstance(data, Mapping) or data.get("task") != "path_sampling":
         raise InputError("resolve_path_sampling_job requires task='path_sampling'")
-    raw = deepcopy(dict(data))
+    raw = _copy_job_data(data)
     unknown = set(raw) - _ROOT
     if unknown:
         raise _unknown_fields(unknown, _ROOT, "path_sampling top-level")
@@ -51,12 +53,16 @@ def resolve_path_sampling_job(data, *, base_directory=None, input_path=None):
         value = raw[section]
         if section == "system" and isinstance(value, System):
             continue
+        if section == "potential" and _is_live_potential(value):
+            continue
         if not isinstance(value, Mapping):
             raise InputError(f"{section} must be a table")
         allowed = _OUTPUT if section == "output" else _SECTIONS[section]
         unknown = set(value) - allowed
         if unknown:
             raise _unknown_fields(unknown, allowed, section)
+    if _is_live_potential(raw.get("potential")) and not isinstance(raw["potential"], _LivePotentialSpec):
+        raw["potential"] = _LivePotentialSpec(raw["potential"])
     if not isinstance(raw.get("path_sampling"), Mapping):
         raise InputError("path_sampling must be an explicit table")
     if not isinstance(raw.get("cvs", []), (Mapping, list, tuple)):
@@ -79,6 +85,19 @@ def resolve_path_sampling_job(data, *, base_directory=None, input_path=None):
                 and raw["path_sampling"].get("exchange") == "infinite"):
             raw.setdefault("parallel", {}).setdefault("scheduling", "dynamic")
         parallel = resolve_parallel(raw, potential)
+        if isinstance(potential, _LivePotentialSpec):
+            if (
+                parallel.get("backend", "serial") != "serial"
+                or parallel.get("mode", "serial") != "serial"
+                or parallel.get("trajectory_workers", 1) > 1
+                or parallel.get("bead_workers", 1) > 1
+                or parallel.get("pes_ranks", 1) > 1
+            ):
+                raise InputError(
+                    "Live in-memory Potential instances and Python callables are supported only "
+                    "for serial Python runs (parallel.backend='serial', parallel.mode='serial'); "
+                    "for process/MPI/worker execution use an importable factory or [potential] table"
+                )
         raw.setdefault("output", {}).setdefault("checkpoint_steps", 100)
         output = resolve_output(raw, base, runtime.dt, selected=False)
     except (ValueError, TypeError, KeyError, OverflowError) as error:

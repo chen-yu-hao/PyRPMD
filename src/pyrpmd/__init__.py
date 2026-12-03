@@ -80,6 +80,7 @@ def __getattr__(name):
     if name in (
         "make_potential",
         "as_potential",
+        "from_ase",
         "PESResult",
         "Potential",
         "PythonPotential",
@@ -221,7 +222,7 @@ __all__ = [
     "RingPolymerContraction", "SplitPotential", "DifferencePotential",
     "NRPMDState", "NRPMDDynamics", "DiabaticResult",
     "JobSpec", "System", "State", "Dynamics", "NoseHooverChain", "run", "prepare",
-    "make_potential", "as_potential", "PESResult", "Potential", "PythonPotential",
+    "make_potential", "as_potential", "from_ase", "PESResult", "Potential", "PythonPotential",
     "check_potential", "HarmonicPotential", "FreePotential", "MorsePairPotential",
     "DoubleWellPotential", "PeriodicCosinePotential",
     "resume_run", "extend_run", "analyze_run", "analyze_diffusion", "__version__",
