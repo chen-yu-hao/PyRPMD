@@ -75,7 +75,8 @@ def validate_batch_potential(potential):
     from .potentials.optional import ASEPotential
     if isinstance(transparent, ASEPotential):
         transparent._check_trajectory_batch_contract()
-    if metadata.get("trajectory_batch_safe") is True:
+    if (metadata.get("trajectory_batch_safe") is True
+            or metadata.get("batch_independent") is True):
         return
 
     from .potentials.builtin import (
@@ -226,7 +227,10 @@ class BatchedDynamics:
     def __init__(self, potential, masses, beta, nbeads, dt, *, native=True,
                  threads=1, integrator="cayley-bcb", fixed_atoms=(), fixed_positions=None,
                  thermostat=None, force_splitting=None, seed=0):
+        from .potentials import as_potential
         from .trajectory_batch import validate_trajectory_potential
+        if potential is not None:
+            potential = as_potential(potential)
         self._composed = thermostat is not None or force_splitting is not None
         from .engine import PropagationPlan
         plan = PropagationPlan(integrator, thermostat, force_splitting=force_splitting)
@@ -374,21 +378,71 @@ class BatchedDynamics:
             self._plans.popitem(last=False)
         return plan
 
+    def _fourier_step_batch(self, q, p, half=False):
+        integrator = self.integrator
+        key = (integrator.dt, integrator.scheme)
+        if integrator._cached_fourier_coefficients[0] != key:
+            integrator._cached_fourier_coefficients = (key, {})
+        coefficients = integrator._cached_fourier_coefficients[1]
+        if half not in coefficients:
+            z = 0.5 * integrator.dt * integrator._omega
+            if integrator.scheme == "normal-mode-bab":
+                h = 0.5 * integrator.dt if half else integrator.dt
+                theta = h * integrator._omega
+                a = np.cos(theta)
+                b = h * np.sinc(theta / np.pi)
+                c = integrator._omega * np.sin(theta)
+            elif half:
+                den = np.sqrt(1 + z * z)
+                a = 1 / den
+                b = (0.5 * integrator.dt) / den
+                c = 0.5 * integrator.dt * integrator._omega**2 / den
+            else:
+                den = 1 + z * z
+                a = (1 - z * z) / den
+                b = integrator.dt / den
+                c = integrator.dt * integrator._omega**2 / den
+            coefficients[half] = tuple(value[:, None, None] for value in (a, b, c))
+            for value in coefficients[half]:
+                value.flags.writeable = False
+        a, b, c = coefficients[half]
+        a4, b4, c4 = a[None], b[None], c[None]
+        m4 = self.masses[None, None, :, None]
+        qk = np.fft.rfft(q, axis=1, norm="ortho")
+        pk = np.fft.rfft(p, axis=1, norm="ortho")
+        q[:] = np.fft.irfft(a4 * qk + b4 * pk / m4, n=self.nbeads, axis=1, norm="ortho")
+        p[:] = np.fft.irfft(a4 * pk - c4 * m4 * qk, n=self.nbeads, axis=1, norm="ortho")
+
+    def _spring_force_batch(self, q):
+        c = -(self.nbeads / self.beta) ** 2 * self.masses[None, None, :, None]
+        if self.nbeads == 1:
+            return np.zeros_like(q)
+        sf = 2.0 * q
+        sf[:, 1:] -= q[:, :-1]
+        sf[:, 0] -= q[:, -1]
+        sf[:, :-1] -= q[:, 1:]
+        sf[:, -1] -= q[:, 0]
+        sf *= c
+        return sf
+
     def _free_step(self, q, p):
-        count, beads, atoms, _ = q.shape
-        packed_q = np.ascontiguousarray(q.transpose(1, 0, 2, 3)).reshape(beads, count * atoms, 3)
-        packed_p = np.ascontiguousarray(p.transpose(1, 0, 2, 3)).reshape(beads, count * atoms, 3)
-        self._plan(count).free_step(packed_q, packed_p)
-        q[:] = packed_q.reshape(beads, count, atoms, 3).transpose(1, 0, 2, 3)
-        p[:] = packed_p.reshape(beads, count, atoms, 3).transpose(1, 0, 2, 3)
+        if (self.native and hasattr(self.integrator._native, "free_step_batch")
+                and q.flags.c_contiguous and p.flags.c_contiguous):
+            with self.integrator._lock:
+                self.integrator._native.free_step_batch(self.integrator._context, q, p)
+            return
+        if self.integrator_name == "velocity-verlet":
+            h = self.integrator.dt
+            p += 0.5 * h * self._spring_force_batch(q)
+            q += h * p / self.masses[None, None, :, None]
+            p += 0.5 * h * self._spring_force_batch(q)
+        else:
+            self._fourier_step_batch(q, p, half=False)
 
     def _half_step(self, q, p):
-        count, beads, atoms, _ = q.shape
-        packed_q = np.ascontiguousarray(q.transpose(1, 0, 2, 3)).reshape(beads, count * atoms, 3)
-        packed_p = np.ascontiguousarray(p.transpose(1, 0, 2, 3)).reshape(beads, count * atoms, 3)
-        self._plan(count).half_step(packed_q, packed_p)
-        q[:] = packed_q.reshape(beads, count, atoms, 3).transpose(1, 0, 2, 3)
-        p[:] = packed_p.reshape(beads, count, atoms, 3).transpose(1, 0, 2, 3)
+        if self.integrator_name == "velocity-verlet":
+            raise ValueError("velocity-verlet has no BCOCB/BAOAB half map; use Andersen sampling")
+        self._fourier_step_batch(q, p, half=True)
 
     def _project_fixed(self, q, p):
         fixed = self._prototype._fixed_indices
@@ -421,13 +475,14 @@ class BatchedDynamics:
         energy = result.energy.copy().reshape(count, beads).sum(axis=1)
         status = result.status.reshape(count, beads)
         errors = [None] * count
-        for j in range(count):
-            bad = np.flatnonzero(status[j])
-            if len(bad):
-                errors[j] = "PES frames failed: " + ", ".join(
-                    f"bead {bead} (status={status[j, bead]}: {result.messages[j*beads+bead]})"
-                    for bead in bad[:8]
-                )
+        if status.any():
+            for j in range(count):
+                bad = np.flatnonzero(status[j])
+                if len(bad):
+                    errors[j] = "PES frames failed: " + ", ".join(
+                        f"bead {bead} (status={status[j, bead]}: {result.messages[j*beads+bead]})"
+                        for bead in bad[:8]
+                    )
         return energy, force, errors
 
     def _batch_eval_split_fast(self, split_pot, q):
@@ -507,7 +562,8 @@ class BatchedDynamics:
                     force[j] += extra_force
                 except Exception as exc:
                     errors[j] = f"{type(exc).__name__}: {exc}"
-        force[:, :, self._prototype._fixed_indices, :] = 0.0
+        if len(self._prototype._fixed_indices):
+            force[:, :, self._prototype._fixed_indices, :] = 0.0
 
     def _evaluate(self, q, indices, biases):
         energy, force, errors = self._batch_eval_provider(self.potential, q)
@@ -515,10 +571,15 @@ class BatchedDynamics:
         return energy, force, errors
 
     def _hamiltonian(self, q, p, energy):
-        dq = q - np.roll(q, -1, axis=1)
-        return (energy + np.sum(p*p / (2*self.masses[None, None, :, None]), axis=(1, 2, 3))
-                + 0.5*(self.nbeads/self.beta)**2
-                * np.sum(self.masses[None, None, :, None]*dq*dq, axis=(1, 2, 3)))
+        m4 = self.masses[None, None, :, None]
+        kin = np.sum((p * p) / (2.0 * m4), axis=(1, 2, 3))
+        if self.nbeads > 1:
+            dq = np.empty_like(q)
+            np.subtract(q[:, :-1], q[:, 1:], out=dq[:, :-1])
+            np.subtract(q[:, -1], q[:, 0], out=dq[:, -1])
+            spring = 0.5 * (self.nbeads / self.beta) ** 2 * np.sum(m4 * dq * dq, axis=(1, 2, 3))
+            return energy + kin + spring
+        return energy + kin
 
     def energy(self, state, *, active=None, bias=None):
         """Return ``H_P[K]``; unselected trajectories have NaN energy."""
@@ -564,6 +625,16 @@ class BatchedDynamics:
         """Advance one full step; return the per-trajectory completion result."""
         return self.propagate_block(state, 1, active=active, bias=bias,
                                     record_centroids=False, raise_on_error=raise_on_error)
+
+    def propagate(self, state, steps, *, active=None, bias=None, observe=None,
+                  sample_interval=1, stop=None, record_centroids=True,
+                  raise_on_error=True):
+        """Convenience alias for :meth:`propagate_block`."""
+        return self.propagate_block(
+            state, steps, active=active, bias=bias, observe=observe,
+            sample_interval=sample_interval, stop=stop,
+            record_centroids=record_centroids, raise_on_error=raise_on_error,
+        )
 
     def propagate_block(self, state, steps, *, active=None, bias=None, observe=None,
                         sample_interval=1, stop=None, record_centroids=True,
@@ -644,10 +715,15 @@ class BatchedDynamics:
             except Exception as exc:
                 return None, None, [f"{type(exc).__name__}: {exc}"] * len(indices)
 
+        from .engine import deterministic_step
+        int64_max = np.iinfo(np.int64).max
+        has_fixed = bool(len(fixed_indices))
+
         def eval_fast(q, n_lanes):
             try:
                 e_f, f_f, err_f = self._batch_eval_split_fast(self.potential, q)
-                f_f[:, :, fixed_indices, :] = 0.0
+                if has_fixed:
+                    f_f[:, :, fixed_indices, :] = 0.0
                 return e_f, f_f, err_f
             except Exception as exc:
                 return None, None, [f"{type(exc).__name__}: {exc}"] * n_lanes
@@ -701,8 +777,10 @@ class BatchedDynamics:
         for offset in range(1, steps + 1):
             if not active.any() or (raise_on_error and failed.any()):
                 break
-            indices = np.flatnonzero(active)
-            q, p = state.q[indices].copy(), state.p[indices].copy()
+            all_active = bool(active.all())
+            indices = np.arange(count, dtype=np.intp) if all_active else np.flatnonzero(active)
+            q = state.q.copy() if all_active else state.q[indices].copy()
+            p = state.p.copy() if all_active else state.p[indices].copy()
             rollback_tokens = {}
 
             def rollback_lanes(lane_ids=None):
@@ -713,12 +791,18 @@ class BatchedDynamics:
                         self._restore_lane_rollback(tok)
 
             def apply_baths(duration, *, check_andersen_clock=False):
-                for j, index in enumerate(indices):
+                if check_andersen_clock:
+                    due = (~failed[indices]) & ((state.step[indices] % andersen_interval) == 0)
+                    if not due.any():
+                        return
+                    positions = np.flatnonzero(due)
+                else:
+                    positions = range(len(indices))
+                for j in positions:
+                    index = indices[j]
                     if failed[index]:
                         continue
                     step_val = int(state.step[index])
-                    if check_andersen_clock and step_val % andersen_interval != 0:
-                        continue
                     idx = int(index)
                     if idx not in rollback_tokens:
                         rollback_tokens[idx] = self._capture_lane_rollback(idx, duration)
@@ -727,7 +811,8 @@ class BatchedDynamics:
                     except Exception as exc:
                         fail([index], [f"{type(exc).__name__}: {exc}"])
                         rollback_lanes([idx])
-                self._project_fixed(q, p)
+                if has_fixed:
+                    self._project_fixed(q, p)
 
             def run_free(fn):
                 ok = ~failed[indices]
@@ -738,7 +823,8 @@ class BatchedDynamics:
                     q_sub, p_sub = q[ok_pos].copy(), p[ok_pos].copy()
                     fn(q_sub, p_sub)
                     q[ok_pos], p[ok_pos] = q_sub, p_sub
-                self._project_fixed(q, p)
+                if has_fixed:
+                    self._project_fixed(q, p)
 
             energy = None
             new_forces = None
@@ -751,20 +837,22 @@ class BatchedDynamics:
                     # Work arrays isolate every attempted step from the live state.
                     # Scalar Dynamics and this vectorized adapter share the same split
                     # ordering. Only PES evaluation and lane-local commit differ.
-                    from .engine import deterministic_step
                     first_kick = True
 
                     def kick(q, p):
                         nonlocal first_kick, energy, new_forces
                         if first_kick:
-                            p += 0.5 * self.dt * force[indices]
+                            p += 0.5 * self.dt * (force if all_active else force[indices])
                             first_kick = False
                         else:
                             energy, new_forces, reasons = evaluate(q, indices)
-                            fail(indices, reasons)
-                            if new_forces is not None:
-                                good = np.array([reason is None for reason in reasons])
-                                p[good] += 0.5 * self.dt * new_forces[good]
+                            if any(r is not None for r in reasons):
+                                fail(indices, reasons)
+                                if new_forces is not None:
+                                    good = np.array([reason is None for reason in reasons])
+                                    p[good] += 0.5 * self.dt * new_forces[good]
+                            elif new_forces is not None:
+                                p += 0.5 * self.dt * new_forces
 
                     deterministic_step(q, p, kick=kick, free=self._free_step,
                                        project=self._project_fixed)
@@ -881,55 +969,96 @@ class BatchedDynamics:
             row_values = np.full((count, dimension), np.nan) if observe is not None else None
             has_results = (new_slow_f is not None) if split else (new_forces is not None)
             if has_results:
-                for j, index in enumerate(indices):
-                    if failed[index]:
-                        continue
-                    try:
-                        if not np.isfinite(q[j]).all() or not np.isfinite(p[j]).all():
-                            raise FloatingPointError("nonfinite integration state")
-                        if state.step[index] == np.iinfo(np.int64).max:
-                            raise OverflowError("trajectory step counter overflow")
-                        next_step = int(state.step[index]) + 1
-                        next_time = float(state.time[index]) + self.dt
-                        if not np.isfinite(next_time):
-                            raise FloatingPointError("trajectory time overflow")
-                        value = None
-                        if observe is not None:
-                            value = np.asarray(observe.value(q[j]), dtype=float)
-                            if value.shape != (dimension,) or not np.isfinite(value).all():
-                                raise ValueError("CV returned invalid values")
-                        should_stop = False if stop is None else stop(
-                            int(index), State(q[j], p[j], next_step, next_time))
-                        if not isinstance(should_stop, (bool, np.bool_)):
-                            raise ValueError("stop callback must return one boolean")
-                        hamiltonian = self._hamiltonian(q[j:j+1], p[j:j+1], energy[j:j+1])[0]
-                        if not np.isfinite(hamiltonian):
-                            raise FloatingPointError("nonfinite trajectory energy")
-                    except Exception as exc:
-                        fail([index], [f"{type(exc).__name__}: {exc}"])
-                        rollback_lanes([int(index)])
-                        continue
-                    state.q[index], state.p[index] = q[j], p[j]
-                    state.step[index], state.time[index] = next_step, next_time
-                    if split:
-                        fast_force[index] = new_fast_f[j]
-                        slow_force[index] = new_slow_f[j]
+                healthy_local = ~failed[indices]
+                hamiltonians = np.full(len(indices), np.nan)
+                if healthy_local.any():
+                    if healthy_local.all():
+                        hamiltonians[:] = self._hamiltonian(q, p, energy)
                     else:
-                        force[index] = new_forces[j]
-                    if self._composed:
-                        idx = int(index)
-                        if idx not in self._lane_engines:
-                            self._get_lane_engine(idx)
-                        self._lane_operator_states.pop(idx, None)
-                        rollback_tokens.pop(idx, None)
-                    completed[index] += 1
-                    committed[index] = True
-                    row_energy[index] = hamiltonian
-                    if row_values is not None:
-                        row_values[index] = value
-                    if should_stop:
-                        stopped[index] = trial_stopped[index] = True
-                        active[index] = False
+                        hpos = np.flatnonzero(healthy_local)
+                        hamiltonians[hpos] = self._hamiltonian(q[hpos], p[hpos], energy[hpos])
+                fast_commit = (
+                    healthy_local.all()
+                    and observe is None
+                    and stop is None
+                    and not self._composed
+                    and np.isfinite(q).all()
+                    and np.isfinite(p).all()
+                    and np.isfinite(hamiltonians).all()
+                    and np.all(state.step[indices] < int64_max)
+                )
+                if fast_commit:
+                    next_times = state.time[indices] + self.dt
+                    fast_commit = bool(np.isfinite(next_times).all())
+                if fast_commit:
+                    if all_active:
+                        np.copyto(state.q, q)
+                        np.copyto(state.p, p)
+                        state.step += 1
+                        np.copyto(state.time, next_times)
+                        np.copyto(force, new_forces)
+                        completed += 1
+                        committed[:] = True
+                        np.copyto(row_energy, hamiltonians)
+                    else:
+                        state.q[indices] = q
+                        state.p[indices] = p
+                        state.step[indices] += 1
+                        state.time[indices] = next_times
+                        force[indices] = new_forces
+                        completed[indices] += 1
+                        committed[indices] = True
+                        row_energy[indices] = hamiltonians
+                else:
+                    for j, index in enumerate(indices):
+                        if failed[index]:
+                            continue
+                        try:
+                            if not np.isfinite(q[j]).all() or not np.isfinite(p[j]).all():
+                                raise FloatingPointError("nonfinite integration state")
+                            if state.step[index] == int64_max:
+                                raise OverflowError("trajectory step counter overflow")
+                            next_step = int(state.step[index]) + 1
+                            next_time = float(state.time[index]) + self.dt
+                            if not np.isfinite(next_time):
+                                raise FloatingPointError("trajectory time overflow")
+                            value = None
+                            if observe is not None:
+                                value = np.asarray(observe.value(q[j]), dtype=float)
+                                if value.shape != (dimension,) or not np.isfinite(value).all():
+                                    raise ValueError("CV returned invalid values")
+                            should_stop = False if stop is None else stop(
+                                int(index), State(q[j], p[j], next_step, next_time))
+                            if not isinstance(should_stop, (bool, np.bool_)):
+                                raise ValueError("stop callback must return one boolean")
+                            hamiltonian = float(hamiltonians[j])
+                            if not np.isfinite(hamiltonian):
+                                raise FloatingPointError("nonfinite trajectory energy")
+                        except Exception as exc:
+                            fail([index], [f"{type(exc).__name__}: {exc}"])
+                            rollback_lanes([int(index)])
+                            continue
+                        state.q[index], state.p[index] = q[j], p[j]
+                        state.step[index], state.time[index] = next_step, next_time
+                        if split:
+                            fast_force[index] = new_fast_f[j]
+                            slow_force[index] = new_slow_f[j]
+                        else:
+                            force[index] = new_forces[j]
+                        if self._composed:
+                            idx = int(index)
+                            if idx not in self._lane_engines:
+                                self._get_lane_engine(idx)
+                            self._lane_operator_states.pop(idx, None)
+                            rollback_tokens.pop(idx, None)
+                        completed[index] += 1
+                        committed[index] = True
+                        row_energy[index] = hamiltonian
+                        if row_values is not None:
+                            row_values[index] = value
+                        if should_stop:
+                            stopped[index] = trial_stopped[index] = True
+                            active[index] = False
             rollback_lanes()
             if committed.any() and (offset % stride == 0 or offset == steps
                                     or trial_stopped.any() or (raise_on_error and failed.any())):

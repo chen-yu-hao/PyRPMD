@@ -574,8 +574,20 @@ class Dynamics:
 
 
     def can_fuse(self, *, bias=None, observe=None):
-        from .propagation import native_supported
-        return native_supported(self, bias=bias, observe=observe)
+        if self.loop_backend == "python":
+            return False
+        if getattr(self, "plan", None) is not None and self.plan.active:
+            from .propagation import native_supported
+            return native_supported(self, bias=bias, observe=observe)
+        from .block_propagation import NotNative, _native_plan
+        from .propagation import NativeUnavailableError
+        try:
+            _native_plan(self, bias, observe, None, (), 1e-10, True, 0.0)
+        except (NotNative, NativeUnavailableError) as error:
+            if self.loop_backend == "native":
+                raise NativeUnavailableError(str(error)) from error
+            return False
+        return True
 
     def sample_momenta(self, q=None):
         if self.bond_constraints and q is None:
@@ -858,7 +870,7 @@ class Dynamics:
             self._sampling_kernel(method)
             if self.bond_constraints:
                 raise ValueError("fragment PILE does not support nonlinear bond constraints")
-            if self.loop_backend == "native":
+            if fragments is not None and self.loop_backend == "native":
                 raise ValueError("fragment PILE requires loop_backend='auto' or 'python'")
             if (isinstance(gamma_centroid, (bool, np.bool_))
                     or not isinstance(gamma_centroid, numbers.Real)
@@ -886,10 +898,39 @@ class Dynamics:
                     for ix, m, total, _ in data]
         if self.bond_constraints and data:
             raise ValueError("bond constraints cannot be combined with fragment COM projections")
-        fused_loop = self.can_fuse(bias=bias)
+        fused_loop = self.can_fuse(bias=bias) if thermostat == "andersen" else False
         if resample:
             state.p[:] = self.sample_momenta(state.q) if self.bond_constraints else self.sample_momenta()
         if thermostat == "pile-l":
+            expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(
+                self.integrator_name
+            )
+            can_block = (
+                not data
+                and not self.plan.active
+                and self.plan.sampling_integrator is None
+                and self.force_splitting is None
+                and expected is not None
+                and (method is None or str(method).lower() == expected)
+                and type(self) is Dynamics
+                and "sample_step" not in self.__dict__
+                and getattr(Dynamics, "sample_step", None) is _ORIG_SAMPLE_STEP
+            )
+            if can_block:
+                from .sampling_block import propagate_sampling_block
+                remaining = int(steps)
+                while remaining > 0:
+                    count = min(remaining, self.block_steps, 4096)
+                    propagate_sampling_block(
+                        self, state, count, thermostat="pile-l", method=method,
+                        gamma_centroid=gamma_centroid, bias=bias,
+                        observe=np.zeros(count, dtype=bool),
+                        record_energy=False, raise_on_error=True,
+                    )
+                    remaining -= count
+                return state
+            if self.loop_backend == "native":
+                raise ValueError("fragment PILE requires loop_backend='auto' or 'python'")
             for _ in range(int(steps)):
                 self.sample_step(state, bias, method=method, gamma_centroid=gamma_centroid,
                                  fragment_data=data)
@@ -1141,6 +1182,7 @@ _PILE_DYNAMICS_METHODS = {
     name: getattr(Dynamics, name)
     for name in ("_project_fixed", "_check_fixed", "_pile_coefficients")
 }
+_ORIG_SAMPLE_STEP = Dynamics.sample_step
 
 # Capture these in the defining module, before a caller can patch a class and
 # lazily import either propagation API. Native blocks bypass these methods.

@@ -176,14 +176,21 @@ static PyObject* advance_sampling(PyObject*,PyObject* args) {
             return eb;
         };
         auto total_energy=[&](const double* x,const double* momentum,double eb){
-            for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i){
-                const auto j=b*nd+i;
-                const double dq=x[j]-x[((b+1)%P)*nd+i];
-                kinetic[j]=momentum[j]*momentum[j]/(2*c->mass[i/3]);
-                // NumPy forms ``masses * dq * dq`` before the scalar spring
-                // prefactor; retaining that order is required for bitwise
-                // agreement with Dynamics.energy().
-                spring_products[j]=c->mass[i/3]*dq*dq;
+            const double* cm=c->coordinate_mass.data();
+            for(Py_ssize_t b=0;b<P;++b){
+                const double* xb=x+b*nd;
+                const double* xn=x+(b+1==P ? 0 : b+1)*nd;
+                const double* pb=momentum+b*nd;
+                double* kb=kinetic.data()+b*nd;
+                double* sb=spring_products.data()+b*nd;
+                for(Py_ssize_t i=0;i<nd;++i){
+                    const double dq=xb[i]-xn[i];
+                    kb[i]=pb[i]*pb[i]/(2*cm[i]);
+                    // NumPy forms ``masses * dq * dq`` before the scalar spring
+                    // prefactor; retaining that order is required for bitwise
+                    // agreement with Dynamics.energy().
+                    sb[i]=cm[i]*dq*dq;
+                }
             }
             // Keep the component order and reduction order identical to
             // Dynamics.energy(): potential, kinetic, spring, then bias.

@@ -112,7 +112,7 @@ struct ReleaseGIL {PyThreadState* state;ReleaseGIL():state(PyEval_SaveThread()){
 // parallel region still costs a runtime call on every half kick.
 static void kick(double* p,const double* f,const Cayley& c) {
     const Py_ssize_t n=c.beads*c.nd;const double h=.5*c.dt;
-    if(c.threads>1){
+    if(c.threads>1 && n>=kOmpMinKickElements){
         #pragma omp parallel for num_threads(c.threads) schedule(static)
         for(Py_ssize_t i=0;i<n;++i)p[i]+=h*f[i];
     } else for(Py_ssize_t i=0;i<n;++i)p[i]+=h*f[i];
@@ -120,7 +120,7 @@ static void kick(double* p,const double* f,const Cayley& c) {
 // Out-of-place first half kick: the trial momentum copy is fused into it.
 static void kick(double* p,const double* p0,const double* f,const Cayley& c) {
     const Py_ssize_t n=c.beads*c.nd;const double h=.5*c.dt;
-    if(c.threads>1){
+    if(c.threads>1 && n>=kOmpMinKickElements){
         #pragma omp parallel for num_threads(c.threads) schedule(static)
         for(Py_ssize_t i=0;i<n;++i)p[i]=p0[i]+h*f[i];
     } else for(Py_ssize_t i=0;i<n;++i)p[i]=p0[i]+h*f[i];
@@ -551,7 +551,6 @@ static PyObject* advance(PyObject*,PyObject* args) {
         BiasStack biases(field(options,"biases"),nd);
         std::unique_ptr<CV> constraint;
         if(field(options,"constraint")!=Py_None)constraint=std::make_unique<CV>(field(options,"constraint"),nd);
-        if(constraint && fixed.any)throw std::invalid_argument("combined fixed atoms and centroid RATTLE are unsupported");
         if(constraint && (constraint->bead_average || c->dt==0 || !biases.empty()))throw std::invalid_argument("native constraints require centroid, nonzero dt and no bias");
         double tolerance=number(field(options,"constraint_tolerance"));
         if(!(tolerance>0))throw std::invalid_argument("invalid constraint tolerance");
@@ -661,6 +660,12 @@ static PyObject* advance(PyObject*,PyObject* args) {
         if(!finite_values(cq,S)||!finite_values(cp,S))throw std::invalid_argument("nonfinite initial state");
         fixed.validate(cq,cp,P);
         auto project_state=[&](double* x,double* momentum){project(x,momentum,fragments,*c);fixed.project(x,momentum,P);};
+        auto check_constraint_fixed=[&](const Diff& d){
+            if(!fixed.any)return;
+            for(size_t a=0;a<fixed.atoms;++a)if(fixed.mask[a])
+                for(int k=0;k<3;++k)if(d.g[3*a+k]!=0.)
+                    throw std::runtime_error("constrained surface gradients must exclude fixed atoms");
+        };
         Py_ssize_t completed=0,written=0;std::string failure;
         size_t next_refresh=0;Py_ssize_t refreshes_completed=0;
         double previous_clock=clock;
@@ -698,7 +703,7 @@ static PyObject* advance(PyObject*,PyObject* args) {
                         const auto* source=refresh_source+static_cast<Py_ssize_t>(next_refresh)*S;
                         std::copy(source,source+S,cp);
                         if(refresh_projection=="centroid_constraint"){
-                            centroid(cq,center.data(),P,nd);auto d=constraint->eval(center.data());double z=metric(d,*c);
+                            centroid(cq,center.data(),P,nd);auto d=constraint->eval(center.data());check_constraint_fixed(d);double z=metric(d,*c);
                             centroid(cp,pc.data(),P,nd);double velocity=0;
                             for(Py_ssize_t i=0;i<nd;++i)velocity+=d.g[i]*pc[i]/c->mass[i/3];
                             for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)
@@ -713,7 +718,7 @@ static PyObject* advance(PyObject*,PyObject* args) {
                         refreshed_this_step=true;
                     }
                     std::unique_ptr<Diff> old_normal;
-                    if(constraint){centroid(cq,center.data(),P,nd);old_normal=std::make_unique<Diff>(constraint->eval(center.data()));metric(*old_normal,*c);if(std::abs(old_normal->v)>std::max(1e-8,10*tolerance))throw std::runtime_error("parent state is not on dividing surface");}
+                    if(constraint){centroid(cq,center.data(),P,nd);old_normal=std::make_unique<Diff>(constraint->eval(center.data()));check_constraint_fixed(*old_normal);metric(*old_normal,*c);if(std::abs(old_normal->v)>std::max(1e-8,10*tolerance))throw std::runtime_error("parent state is not on dividing surface");}
                     if(!force_valid){
                         const double eb=evaluate(cq);
                         if(check_energy && step==0)total_energy(cq,cp,eb);
@@ -737,7 +742,7 @@ static PyObject* advance(PyObject*,PyObject* args) {
                     }
                     project_state(tq,tp);
                     if(constraint){std::copy(tq,tq+S,free_q.begin());double lambda=0;bool converged=false;
-                        for(int iteration=0;iteration<50;++iteration){centroid(tq,center.data(),P,nd);auto d=constraint->eval(center.data());metric(d,*c);if(std::abs(d.v)<tolerance){converged=true;break;}
+                        for(int iteration=0;iteration<50;++iteration){centroid(tq,center.data(),P,nd);auto d=constraint->eval(center.data());check_constraint_fixed(d);metric(d,*c);if(std::abs(d.v)<tolerance){converged=true;break;}
                             double derivative=0;for(Py_ssize_t i=0;i<nd;++i)derivative+=d.g[i]*old_normal->g[i]/c->mass[i/3];
                             if(std::abs(derivative)<1e-25)throw std::runtime_error("RATTLE normals became orthogonal");
                             lambda-=d.v/derivative;
@@ -747,7 +752,7 @@ static PyObject* advance(PyObject*,PyObject* args) {
                     double eb=evaluate(tq);kick(tp,forces.data(),*c);project_state(tq,tp);
                     if(friction){friction->apply(tp,step,1);fixed.project_momenta(tp,P);}
                     if(!fragments.empty())shared_point=nullptr;
-                    if(constraint){centroid(tq,center.data(),P,nd);auto d=constraint->eval(center.data());double z=metric(d,*c);centroid(tp,pc.data(),P,nd);double v=0;for(Py_ssize_t i=0;i<nd;++i)v+=d.g[i]*pc[i]/c->mass[i/3];for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)tp[b*nd+i]-=v/z*d.g[i];}
+                    if(constraint){centroid(tq,center.data(),P,nd);auto d=constraint->eval(center.data());check_constraint_fixed(d);double z=metric(d,*c);centroid(tp,pc.data(),P,nd);double v=0;for(Py_ssize_t i=0;i<nd;++i)v+=d.g[i]*pc[i]/c->mass[i/3];for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)tp[b*nd+i]-=v/z*d.g[i];fixed.project(tq,tp,P);}
                     // The endpoint PES call already validated q unless a
                     // fragment projection moved it afterwards.
                     if((!fragments.empty() && !finite_values(tq,S))||!finite_values(tp,S))throw std::runtime_error("nonfinite integration state");

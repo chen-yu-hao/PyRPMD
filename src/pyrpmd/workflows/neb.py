@@ -162,21 +162,24 @@ def climbing_image_neb(
             and np.allclose(path[-1], end, rtol=0, atol=1e-10)
         ):
             raise ValueError("initial_path endpoints must match reactant and product")
+    from ..potentials import as_potential
+    from .prepare import _potential_batch
+
+    wrapped = as_potential(provider)
     path[0], path[-1] = start, end
     # Fail on geometrically degenerate input before making expensive PES calls.
     _tangents(path, np.zeros(nimages))
     energies = np.empty(nimages)
-    energies[0], _ = _potential_values(provider, start)
-    energies[-1], _ = _potential_values(provider, end)
+    end_energies, _ = _potential_batch(wrapped, np.stack([start, end]))
+    energies[0], energies[-1] = float(end_energies[0]), float(end_energies[1])
     velocity = np.zeros_like(path[1:-1])
     dt, alpha, positive_steps = 0.1, 0.1, 0
     converged = False
     curvature = None
     reason = "CI-NEB reached max_steps before convergence."
     for iteration in range(max_steps + 1):
-        physical_forces = np.empty_like(path[1:-1])
-        for j in range(1, nimages - 1):
-            energies[j], physical_forces[j - 1] = _potential_values(provider, path[j])
+        interior_energies, physical_forces = _potential_batch(wrapped, path[1:-1])
+        energies[1:-1] = interior_energies
         highest = 1 + int(np.argmax(energies[1:-1]))
         climbing = highest if iteration >= climb_after else None
         band_force, tangents = _band_forces(
@@ -187,8 +190,14 @@ def climbing_image_neb(
         if climbing is not None and max(maximum, physical_maximum) <= gradient_tolerance:
             tangent = tangents[highest - 1]
             displacement = 1e-4
-            _, plus = _potential_values(provider, path[highest] + displacement * tangent)
-            _, minus = _potential_values(provider, path[highest] - displacement * tangent)
+            _, pm_forces = _potential_batch(
+                wrapped,
+                np.stack([
+                    path[highest] + displacement * tangent,
+                    path[highest] - displacement * tangent,
+                ]),
+            )
+            plus, minus = pm_forces[0], pm_forces[1]
             curvature = float(-np.sum((plus - minus) * tangent) / (2 * displacement))
             if curvature < 0.0:
                 converged = True

@@ -102,6 +102,8 @@ def _eligibility(dynamics, bias, cv):
     if not all(name not in dynamics.__dict__ and getattr(Dynamics, name, None) is original
                for name, original in _PILE_DYNAMICS_METHODS.items()):
         raise NativeUnavailableError("custom sampling methods require the Python path")
+    if not _original_methods(dynamics, _SAMPLING_STEP_METHODS):
+        raise NativeUnavailableError("custom sampling step methods require the Python path")
     if ("energy" in dynamics.__dict__
             or getattr(Dynamics, "energy", None) is not _BLOCK_DYNAMICS_METHODS["energy"]):
         raise NativeUnavailableError("custom energy method requires the Python path")
@@ -154,13 +156,38 @@ def _result(start_step, requested, completed, backend, reason, records,
 
 
 def _draw_noise(dynamics, shape, scale):
-    noise = dynamics.rng.normal(size=shape) * scale
+    noise = dynamics.rng.normal(size=shape)
+    noise *= scale
     if len(dynamics._fixed_indices):
         noise[:, dynamics._fixed_indices, :] = 0.0
     return np.ascontiguousarray(noise, dtype=np.float64)
 
 
+def _draw_noise_block(dynamics, shape, scale, count):
+    """Draw ``count`` scaled real-mode noise frames in exact per-step stream order."""
+    if count <= 0:
+        return np.empty((0, *shape), dtype=np.float64)
+    if isinstance(dynamics.rng, np.random.Generator):
+        # NumPy Generator.normal fills sequentially via Ziggurat with no
+        # cross-call Box-Muller buffer, so one bulk call is bit-identical to
+        # ``count`` per-step calls while avoiding Python loop overhead.
+        noise = dynamics.rng.normal(size=(count, *shape))
+        noise *= scale
+        if len(dynamics._fixed_indices):
+            noise[:, :, dynamics._fixed_indices, :] = 0.0
+        return np.ascontiguousarray(noise, dtype=np.float64)
+    noise = np.empty((count, *shape), dtype=np.float64)
+    for j in range(count):
+        noise[j] = _draw_noise(dynamics, shape, scale)
+    return noise
+
+
 def _redraw(dynamics, shape, scale, count):
+    if count <= 0:
+        return
+    if isinstance(dynamics.rng, np.random.Generator):
+        dynamics.rng.normal(size=(count, *shape))
+        return
     for _ in range(count):
         _draw_noise(dynamics, shape, scale)
 
@@ -214,28 +241,31 @@ def _ring_energy_from_potential(dynamics, q, p, potential_energy, bias_energy=No
 
 def _exact_ring_energies(dynamics, energy_states, energy_potentials, count, has_bias):
     """Reconstruct total energies in exact Dynamics.energy() NumPy order without PES calls."""
+    if count <= 0:
+        return np.empty(0, dtype=np.float64)
     nbeads = dynamics.nbeads
-    m3 = dynamics.masses[None, :, None]
-    two_m3 = 2.0 * m3
+    m4 = dynamics.masses[None, None, :, None]
+    two_m4 = 2.0 * m4
     pref = 0.5 * (nbeads / dynamics.beta) ** 2
-    work = np.empty_like(energy_states[0, 0])
-    dq = np.empty_like(work)
-    out = np.empty(count, dtype=np.float64)
-    for k in range(count):
-        qk = energy_states[k, 0]
-        pk = energy_states[k, 1]
-        e = float(np.sum(energy_potentials[k, :nbeads]))
-        np.multiply(pk, pk, out=work)
-        np.divide(work, two_m3, out=work)
-        e += float(np.sum(work))
-        np.subtract(qk[:-1], qk[1:], out=dq[:-1])
-        np.subtract(qk[-1], qk[0], out=dq[-1])
-        np.multiply(m3, dq, out=work)
-        np.multiply(work, dq, out=work)
-        e += float(pref * np.sum(work))
-        if has_bias:
-            e += float(energy_potentials[k, nbeads])
-        out[k] = e
+    q = energy_states[:count, 0]
+    p = energy_states[:count, 1]
+    # Reduce contiguous inner frame slices via axis=1 on (count, P*N*3) so
+    # NumPy invokes the exact same pairwise summation kernel as per-frame np.sum().
+    out = np.sum(energy_potentials[:count, :nbeads], axis=1)
+    work = np.multiply(p, p)
+    np.divide(work, two_m4, out=work)
+    out += np.sum(work.reshape(count, -1), axis=1)
+    dq = np.empty_like(q)
+    if nbeads > 1:
+        np.subtract(q[:, :-1], q[:, 1:], out=dq[:, :-1])
+        np.subtract(q[:, -1], q[:, 0], out=dq[:, -1])
+    else:
+        dq.fill(0.0)
+    np.multiply(m4, dq, out=work)
+    np.multiply(work, dq, out=work)
+    out += pref * np.sum(work.reshape(count, -1), axis=1)
+    if has_bias:
+        out += energy_potentials[:count, nbeads]
     return out
 
 
@@ -295,8 +325,18 @@ def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
         force_valid = False
         pot_e = np.nan
         bias_e = None
+        noise_scale = scale if fused_sampler else (py_scale if stochastic else None)
+        bytes_per_step = int(np.prod(state.p.shape, dtype=np.int64)) * 8
+        use_bulk_noise = (stochastic and isinstance(dynamics.rng, np.random.Generator)
+                          and bytes_per_step > 0 and steps * bytes_per_step <= MAX_PREDRAWN_BYTES)
+        bulk_rng0 = dynamics.rng.bit_generator.state if use_bulk_noise else None
+        bulk_noise = (_draw_noise_block(dynamics, state.p.shape, noise_scale, steps)
+                      if use_bulk_noise else None)
         for index in range(steps):
-            rng0 = copy.deepcopy(dynamics.rng.bit_generator.state)
+            rng0 = None if (not stochastic or use_bulk_noise) else (
+                dynamics.rng.bit_generator.state if isinstance(dynamics.rng, np.random.Generator)
+                else copy.deepcopy(dynamics.rng.bit_generator.state)
+            )
             np.copyto(trial_q, state.q)
             np.copyto(trial_p, state.p)
             step0, time0 = state.step, state.time
@@ -317,9 +357,7 @@ def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
                     kernel.free_step(trial_q, trial_p)
                     dynamics._project_fixed(trial_q, trial_p)
                 elif fused_sampler:
-                    noise = dynamics.rng.normal(size=trial_p.shape) * scale
-                    if len(dynamics._fixed_indices):
-                        noise[:, dynamics._fixed_indices, :] = 0.0
+                    noise = bulk_noise[index] if use_bulk_noise else _draw_noise(dynamics, trial_p.shape, scale)
                     with kernel._lock:
                         kernel._native.sample_free(
                             kernel._context, trial_q, trial_p, noise, decay, amplitude, fixed)
@@ -328,9 +366,7 @@ def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
                     kernel.half_step(trial_q, trial_p)
                     dynamics._project_fixed(trial_q, trial_p)
                     pk = np.einsum("kb,bac->kac", C, trial_p)
-                    noise = dynamics.rng.normal(size=trial_p.shape) * py_scale
-                    if len(dynamics._fixed_indices):
-                        noise[:, dynamics._fixed_indices, :] = 0.0
+                    noise = bulk_noise[index] if use_bulk_noise else _draw_noise(dynamics, trial_p.shape, py_scale)
                     pk = c_col * pk + noise_amp * noise
                     trial_p[:] = np.einsum("kb,kac->bac", C, pk)
                     dynamics._project_fixed(trial_q, trial_p)
@@ -370,7 +406,11 @@ def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
                 completed += 1
                 force_valid = bool(reuse_forces)
             except Exception as exc:
-                dynamics.rng.bit_generator.state = rng0
+                if use_bulk_noise:
+                    dynamics.rng.bit_generator.state = bulk_rng0
+                    _redraw(dynamics, state.p.shape, noise_scale, completed)
+                elif rng0 is not None:
+                    dynamics.rng.bit_generator.state = rng0
                 if endpoint_potential is not None:
                     endpoint_potential["exception"] = exc
                 error = f"{type(exc).__name__}: {exc}"
@@ -525,12 +565,12 @@ def propagate_sampling_block(
         chunk = min(chunk_limit, steps - completed_total)
         chunk_mask = np.ascontiguousarray(mask[completed_total:completed_total + chunk], dtype=np.uint8)
         rows = int(chunk_mask.sum())
-        rng0 = copy.deepcopy(dynamics.rng.bit_generator.state)
+        rng0 = (dynamics.rng.bit_generator.state
+                if isinstance(dynamics.rng, np.random.Generator)
+                else copy.deepcopy(dynamics.rng.bit_generator.state))
         q0, p0 = state.q.copy(), state.p.copy()
         time0 = float(state.time)
-        noise_block = np.empty((chunk, *state.p.shape), dtype=np.float64)
-        for j in range(chunk):
-            noise_block[j] = _draw_noise(dynamics, state.p.shape, scale)
+        noise_block = _draw_noise_block(dynamics, state.p.shape, scale, chunk)
         block_records = np.full((rows, width), np.nan, dtype=np.float64)
         block_step_energies = np.full(chunk, np.nan, dtype=np.float64) if record_step_energies else None
         energy_rows = chunk if record_step_energies else (rows if record_energy else 0)

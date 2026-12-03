@@ -10,13 +10,17 @@ import numpy as np
 
 from ..checkpoint import atomic_savez as _atomic_npz, load_checkpoint
 from ..dynamics import Dynamics, State
+from ..momentum_refresh import plan_refresh
 from ..parallel import task_potential
 from ..propagation import PropagationError, loop_options
+from ..sampling_block import propagate_sampling_block
 from ..io import fingerprint as _fingerprint
 from ..validation import checked_integer
 from .rate_constraints import rate_coordinate, _normal, project_positions, project_momenta
 from .rate_options import _pmf_method, _recrossing_spec, _recrossing_dynamics, _parent_thermostat
 from .sampling import AndersenSchedule
+
+_ORIG_ANDERSEN_REFRESHED = AndersenSchedule.refreshed
 
 
 def _parent_task(task):
@@ -127,28 +131,48 @@ def _parent_task(task):
             options["equilibration_steps"]
             + options["parent_samples"] * options["parent_interval_steps"]
         )
+        block_backend = "python" if (not dyn.native and dyn.loop_backend == "auto") else None
+        use_planned_refresh = AndersenSchedule.refreshed is _ORIG_ANDERSEN_REFRESHED
         while elapsed < target:
             initial_elapsed = elapsed
             thermostat_p = thermostat_rng = None
             thermostat_deadline = collision_clock.next_collision_step
             try:
-                if collision_clock.due(state.step):
-                    thermostat_p = state.p.copy()
-                    thermostat_rng = copy.deepcopy(dyn.rng.bit_generator.state)
-                    state.p[:] = dyn.sample_momenta()
-                    project_momenta(state.p, state.q, surface, system.masses)
-                    collision_clock.refreshed(state.step, dyn.rng)
-                count = min(dyn.block_steps, 4096, target - elapsed,
-                            collision_clock.steps_until_collision(state.step),
-                            checkpoint_steps - elapsed % checkpoint_steps)
-                production = elapsed + np.arange(1, count + 1) - options["equilibration_steps"]
-                observed = (production > 0) & (production % options["parent_interval_steps"] == 0)
-                block = dyn.propagate_block(
-                    state, count, constraint=surface,
-                    constraint_tolerance=options["constraint_tolerance"],
-                    observe=observed, record_energy=False, record_states=True,
-                    raise_on_error=False,
-                )
+                if use_planned_refresh:
+                    count = min(dyn.block_steps, 4096, target - elapsed,
+                                checkpoint_steps - elapsed % checkpoint_steps)
+                    plan = plan_refresh(
+                        dyn, collision_clock, state.step, count,
+                        projection="centroid_constraint",
+                    )
+                    count = int(plan.steps)
+                    production = elapsed + np.arange(1, count + 1) - options["equilibration_steps"]
+                    observed = (production > 0) & (production % options["parent_interval_steps"] == 0)
+                    block = dyn.propagate_block(
+                        state, count, constraint=surface,
+                        constraint_tolerance=options["constraint_tolerance"],
+                        refresh=plan, observe=observed, record_energy=False,
+                        record_states=True,
+                        backend=block_backend, raise_on_error=False,
+                    )
+                else:
+                    if collision_clock.due(state.step):
+                        thermostat_p = state.p.copy()
+                        thermostat_rng = copy.deepcopy(dyn.rng.bit_generator.state)
+                        state.p[:] = dyn.sample_momenta()
+                        project_momenta(state.p, state.q, surface, system.masses)
+                        collision_clock.refreshed(state.step, dyn.rng)
+                    count = min(dyn.block_steps, 4096, target - elapsed,
+                                collision_clock.steps_until_collision(state.step),
+                                checkpoint_steps - elapsed % checkpoint_steps)
+                    production = elapsed + np.arange(1, count + 1) - options["equilibration_steps"]
+                    observed = (production > 0) & (production % options["parent_interval_steps"] == 0)
+                    block = dyn.propagate_block(
+                        state, count, constraint=surface,
+                        constraint_tolerance=options["constraint_tolerance"],
+                        observe=observed, record_energy=False, record_states=True,
+                        backend=block_backend, raise_on_error=False,
+                    )
                 elapsed += block.completed
                 snapshots.extend(q for q in block.q if accept_parent(q))
                 if block.error is not None:
@@ -285,37 +309,53 @@ def _child_task(task):
         endpoint_error_per_bead = 0.0
         # Unconstrained Maxwell momenta are deliberately drawn AFTER constrained
         # configuration sampling. Projecting child momenta would erase flux.
+        block_backend = "python" if (not dyn.native and dyn.loop_backend == "auto") else None
+        expected_trpmd_method = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(
+            dyn.integrator_name
+        )
+        can_trpmd_block = (
+            child_dynamics == "trpmd"
+            and expected_trpmd_method is not None
+            and (child_method is None or str(child_method).lower() == expected_trpmd_method)
+        )
         for sign in (1.0, -1.0):
             state = State(q, sign * p)
             weight = sign * velocity / fs
             initial = dyn.energy(state)
-            if child_dynamics == "rpmd" and dyn.can_fuse(observe=surface):
+            if child_dynamics == "rpmd":
                 completed = 0
                 while completed < nsteps:
-                    count = min(dyn.block_steps, 4096, nsteps-completed)
-                    # Keep the complete observation and energy transaction in
-                    # the block engine.  ``propagate`` used to return here at
-                    # every block while evaluating two PES endpoints per
-                    # step; the block path reuses the previous endpoint force
-                    # and therefore needs only one initial plus one endpoint
-                    # PES batch per block.  ``check_energy`` preserves the
-                    # old per-step finite-energy failure visibility even
-                    # though energies themselves are not part of the result.
+                    count = min(dyn.block_steps, 4096, nsteps - completed)
+                    # Route both native and custom Python PES children through
+                    # propagate_block with FSAL force reuse (2.0 -> ~1.005 PES/st)
+                    # and value-only CV evaluation.
                     block = dyn.propagate_block(
                         state, count, cv=surface, check_energy=True,
-                        record_energy=False, reuse_forces=True,
+                        record_energy=False,
+                        backend=block_backend,
                     )
-                    numerator[completed:completed+count] += weight*(block.values[:, 0] > 0)
+                    numerator[completed:completed + count] += weight * (block.values[:, 0] > 0)
+                    completed += count
+            elif can_trpmd_block:
+                completed = 0
+                while completed < nsteps:
+                    count = min(dyn.block_steps, 4096, nsteps - completed)
+                    block = propagate_sampling_block(
+                        dyn, state, count, thermostat="trpmd",
+                        method=child_method, friction_scale=friction_scale,
+                        cv=surface, record_energy=False,
+                    )
+                    numerator[completed:completed + count] += weight * (block.values[:, 0] > 0)
                     completed += count
             else:
                 for step in range(nsteps):
                     if child_dynamics == "trpmd":
-                        options = {} if child_method is None else {"method": child_method}
-                        dyn.trpmd_step(state, friction_scale=friction_scale, **options)
+                        step_options = {} if child_method is None else {"method": child_method}
+                        dyn.trpmd_step(state, friction_scale=friction_scale, **step_options)
                     else:
                         dyn.step(state)
                     dyn._record_python_steps(1)
-                    value, _ = surface.centroid_value_gradient(state.q.mean(axis=0))
+                    value = float(surface.value(state.q)[0])
                     if value > 0:
                         numerator[step] += weight
             final = dyn.energy(state)

@@ -28,6 +28,13 @@ class _AffineSurface(CollectiveVariable):
         self.gradient = np.array(gradient, dtype=float, copy=True)
         self.offset = float(offset)
 
+    def value(self, q):
+        q = np.asarray(q, dtype=float)
+        centroid = q.mean(axis=0) if q.ndim == 3 else q
+        if centroid.shape != self.gradient.shape:
+            raise ValueError("surface coordinate atom count mismatch")
+        return np.array([float(np.sum(self.gradient * centroid) + self.offset)], dtype=float)
+
     def centroid_value_gradient(self, q):
         if np.shape(q) != self.gradient.shape:
             raise ValueError("surface coordinate atom count mismatch")
@@ -36,6 +43,14 @@ class _AffineSurface(CollectiveVariable):
     def centroid_value_gradient_hessian(self, q):
         value, gradient = self.centroid_value_gradient(q)
         return value, gradient, np.zeros(q.shape + q.shape)
+
+
+_ORIG_AFFINE_SURFACE_METHODS = {
+    "value": _AffineSurface.value,
+    "value_and_jacobian": CollectiveVariable.value_and_jacobian,
+    "centroid_value_gradient": _AffineSurface.centroid_value_gradient,
+    "centroid_value_gradient_hessian": _AffineSurface.centroid_value_gradient_hessian,
+}
 
 
 class SurfaceCoordinate(_AffineSurface):
@@ -80,6 +95,13 @@ class DistanceSurface(CollectiveVariable):
         q[list(self.system.fixed_atoms)] = self.system.geometry[list(self.system.fixed_atoms)]
         return q
 
+    def value(self, q):
+        q = np.asarray(q, dtype=float)
+        centroid = q.mean(axis=0) if q.ndim == 3 else q
+        pos = self._positions(centroid)
+        val = float(self.cv.value(pos[None])[0])
+        return np.array([self.sign * (val - self.dividing)], dtype=float)
+
     def centroid_value_gradient(self, q):
         value, gradient = self.cv.centroid_value_gradient(self._positions(q))
         gradient[list(self.system.fixed_atoms)] = 0.0
@@ -92,6 +114,15 @@ class DistanceSurface(CollectiveVariable):
         hessian[fixed, :, :, :] = 0.0
         hessian[:, :, fixed, :] = 0.0
         return self.sign * (value - self.dividing), self.sign * gradient, self.sign * hessian
+
+
+_ORIG_DISTANCE_SURFACE_METHODS = {
+    "value": DistanceSurface.value,
+    "_positions": DistanceSurface._positions,
+    "value_and_jacobian": CollectiveVariable.value_and_jacobian,
+    "centroid_value_gradient": DistanceSurface.centroid_value_gradient,
+    "centroid_value_gradient_hessian": DistanceSurface.centroid_value_gradient_hessian,
+}
 
 
 class DistanceSurfaceCoordinate(DistanceSurface):

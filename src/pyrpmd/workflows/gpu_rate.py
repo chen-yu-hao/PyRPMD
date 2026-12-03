@@ -633,13 +633,21 @@ def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=
 
 @torch.no_grad()
 def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
-                       cached_force=None, cached_grad=None):
-    """Device-resident multi-step centroid RATTLE block with FSAL force reuse."""
+                       cached_force=None, cached_grad=None, max_newton_iters=3,
+                       refresh_momenta=None, return_batch=False):
+    """Device-resident multi-step centroid RATTLE block with FSAL force reuse.
+
+    Supports arbitrary batch size ``B`` (``state.q[B,P,N,3]``), centroid-only
+    Newton solves (3 iterations default + atomic 50-iter fallback on rare
+    non-convergence), and optional pre-planned Andersen momentum refreshes
+    inside the block so zero per-collision host syncs occur.
+    """
     q, p = state.q.clone(), state.p.clone()
     mass = engine._masses[None, :, None]
     dt = engine.dt
     valid = torch.isfinite(q).all() & torch.isfinite(p).all()
     converged = torch.tensor(True, device=q.device)
+    saw_finite_nonconv = torch.tensor(False, device=q.device)
 
     if cached_grad is not None:
         g0 = cached_grad
@@ -655,27 +663,46 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
 
     obs_q = []
     for local_step in range(1, steps + 1):
+        if refresh_momenta is not None and (local_step - 1) in refresh_momenta:
+            m_new, lane_mask = refresh_momenta[local_step - 1]
+            z_r = (g0.square() / mass).sum(dim=(1, 2))
+            z_r_ok = torch.isfinite(z_r) & (z_r > 1e-30)
+            safe_zr = torch.where(z_r_ok, z_r, 1.0)
+            v_r = (g0 * m_new.mean(dim=1) / mass).sum(dim=(1, 2))
+            p_ref = m_new - (v_r / safe_zr)[:, None, None, None] * g0[:, None]
+            valid = valid & z_r_ok.all()
+            if lane_mask is None:
+                p = p_ref
+            else:
+                p = torch.where(lane_mask[:, None, None, None], p_ref, p)
         p = p + 0.5 * dt * force
         q, p = engine._free(q, p)
-        free = q.clone()
+        # Centroid-only Newton solve: mean_b(q_b + lam*dir) == mean_b(q_b) + lam*dir.
+        # 3 iterations cover >99.9% of RATTLE steps with zero host syncs; rare
+        # non-converged blocks roll back cleanly to the 50-iter scalar fallback.
+        free_c = q.mean(dim=1)
         direction = g0 / mass
         lam = torch.zeros(q.shape[0], dtype=q.dtype, device=q.device)
-        # Fixed 8 masked Newton iterations cover >99.99% of RATTLE steps with
-        # zero per-step host syncs; rare non-converged blocks roll back cleanly
-        # to the 50-iteration scalar fallback.
-        for _ in range(8):
-            val, grad, val_ok = surface._evaluate_centroid_with_valid(q.mean(dim=1))
+        c_cur = free_c
+        for _ in range(max_newton_iters):
+            val, grad, val_ok = surface._evaluate_centroid_with_valid(c_cur)
             deriv = (direction * grad).sum(dim=(1, 2))
             active = torch.abs(val) >= 1e-12
             deriv_ok = torch.isfinite(deriv) & (torch.abs(deriv) > 1e-30)
-            safe_deriv = torch.where(deriv_ok, deriv, torch.ones_like(deriv))
-            delta = torch.where(active, -val / safe_deriv, torch.zeros_like(val))
+            safe_deriv = torch.where(deriv_ok, deriv, 1.0)
+            delta = torch.where(active, -val / safe_deriv, 0.0)
             lam = lam + delta
-            q = free + lam[:, None, None, None] * direction[:, None]
+            c_cur = free_c + lam[:, None, None] * direction
             valid = valid & val_ok.all() & (~active | deriv_ok).all()
 
+        q = q + lam[:, None, None, None] * direction[:, None]
         val_end, grad_end, end_ok = surface._evaluate_centroid_with_valid(q.mean(dim=1))
-        converged = converged & end_ok.all() & (torch.abs(val_end) < 1e-10).all()
+        step_conv = end_ok.all() & (torch.abs(val_end) < 1e-10).all()
+        # Distinguish finite >max_newton_iters non-convergence (which should
+        # trigger the 50-iter retry even if later fast steps drift off-surface)
+        # from a PES/state NaN while still on the surface.
+        saw_finite_nonconv = saw_finite_nonconv | (valid & ~step_conv)
+        converged = converged & step_conv
         valid = valid & end_ok.all()
 
         p = p + lam[:, None, None, None] / dt * g0[:, None]
@@ -686,18 +713,18 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
 
         z = (grad_end.square() / mass).sum(dim=(1, 2))
         z_ok = torch.isfinite(z) & (z > 1e-30)
-        safe_z = torch.where(z_ok, z, torch.ones_like(z))
+        safe_z = torch.where(z_ok, z, 1.0)
         velocity = (grad_end * p.mean(dim=1) / mass).sum(dim=(1, 2))
         p = p - (velocity / safe_z)[:, None, None, None] * grad_end[:, None]
         valid = valid & z_ok.all() & torch.isfinite(q).all() & torch.isfinite(p).all()
         g0 = grad_end
         if local_step in observe_offsets:
-            obs_q.append(q[0].clone())
+            obs_q.append(q.clone() if return_batch else q[0].clone())
 
-    ok_valid, ok_conv = torch.stack((valid, converged)).cpu().tolist()
-    if not ok_valid:
+    ok_valid, ok_conv, need_50iter = torch.stack((valid, converged, saw_finite_nonconv)).cpu().tolist()
+    if not need_50iter and not ok_valid:
         raise FloatingPointError("nonfinite GPU constrained parent state; block rolled back")
-    if not ok_conv:
+    if need_50iter or not ok_conv:
         # Roll back block and retry with 50-iteration scalar Newton solver atomically.
         orig_q, orig_p = state.q.clone(), state.p.clone()
         orig_step, orig_time = state.step, state.time
@@ -705,11 +732,26 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
         f_cur, g_cur = cached_force, cached_grad
         try:
             for local_step in range(1, steps + 1):
+                if refresh_momenta is not None and (local_step - 1) in refresh_momenta:
+                    m_new, lane_mask = refresh_momenta[local_step - 1]
+                    if g_cur is None:
+                        _, g_cur = surface.evaluate_centroid(state.q.mean(dim=1))
+                    if not (torch.isfinite(m_new).all() & torch.isfinite(g_cur).all()).item():
+                        raise FloatingPointError("nonfinite GPU constrained parent state")
+                    z_r = (g_cur.square() / mass).sum(dim=(1, 2))
+                    if not (torch.isfinite(z_r).all() and (z_r > 1e-30).all()):
+                        raise FloatingPointError("singular constrained dividing surface")
+                    v_r = (g_cur * m_new.mean(dim=1) / mass).sum(dim=(1, 2))
+                    p_ref = m_new - (v_r / z_r)[:, None, None, None] * g_cur[:, None]
+                    if lane_mask is None:
+                        state.p.copy_(p_ref)
+                    else:
+                        state.p.copy_(torch.where(lane_mask[:, None, None, None], p_ref, state.p))
                 _, f_cur, g_cur = _constrained_step(
                     state, engine, surface, cached_force=f_cur, cached_grad=g_cur
                 )
                 if local_step in observe_offsets:
-                    obs_q.append(state.q[0].clone())
+                    obs_q.append(state.q.clone() if return_batch else state.q[0].clone())
         except BaseException:
             state.q.copy_(orig_q)
             state.p.copy_(orig_p)
@@ -726,6 +768,17 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
     return obs_q, force, g0
 
 
+def _parent_identity(task):
+    config, system, options = task["config"], task["system"], task["options"]
+    chain = int(task["chain"])
+    return _fingerprint(config, system, {
+        "stage": "parent", "chain": chain,
+        "xi": task["xi_star"], "options": options,
+        **({"generation_identity": task["generation_identity"],
+            "initial_q": task["initial_q"]} if "generation_identity" in task else {}),
+    })
+
+
 def parent_task(task):
     """GPU constrained parent chain used by the rate recrossing stage."""
     from .rate_recrossing import _parent_thermostat
@@ -733,10 +786,7 @@ def parent_task(task):
     options = task["options"]
     chain = int(task["chain"])
     checkpoint = Path(task["output"]) / "checkpoints" / f"parent_{chain:04d}.npz"
-    identity = _fingerprint(config, system, {"stage": "parent", "chain": chain,
-                                             "xi": task["xi_star"], "options": options,
-                                             **({"generation_identity": task["generation_identity"],
-                                                "initial_q": task["initial_q"]} if "generation_identity" in task else {})})
+    identity = _parent_identity(task)
     provider, engine, surface, _ = _surface_engine(task, seed=_seed(config, 211, chain),
                                                    warmup_frames=config["beads"])
     try:
@@ -758,30 +808,40 @@ def parent_task(task):
         target = options["equilibration_steps"] + options["parent_samples"] * options["parent_interval_steps"]
         cached_force = None
         cached_grad = None
-        mass = engine._masses[None, :, None]
         while elapsed < target:
-            if clock.due(state.step):
-                state.p.copy_(engine.sample_momenta())
-                # Parent momentum must be tangent to the dividing surface.
-                if cached_grad is None:
-                    _, cached_grad = surface.evaluate_centroid(state.q.mean(dim=1))
-                z = (cached_grad.square() / mass).sum(dim=(1, 2))
-                v = (cached_grad * state.p.mean(dim=1) / mass).sum(dim=(1, 2))
-                state.p.sub_((v / z)[:, None, None, None] * cached_grad[:, None])
-                clock.refreshed(state.step, rng)
-            count = min(target - elapsed, clock.steps_until_collision(state.step),
-                        _MAX_OBS_BLOCK_STEPS)
+            count = min(target - elapsed, _MAX_OBS_BLOCK_STEPS)
+            # Pre-plan all Andersen refreshes inside this block so the GPU runs
+            # up to _MAX_OBS_BLOCK_STEPS steps with a single host sync.
+            rng_state0 = rng.bit_generator.state
+            torch_rng_state0 = engine.generator.get_state().clone()
+            deadline0 = clock.next_collision_step
+            refresh_momenta = {}
+            s_offset = 0
+            while s_offset < count:
+                cur_step = state.step + s_offset
+                if clock.due(cur_step):
+                    refresh_momenta[s_offset] = (engine.sample_momenta(), None)
+                    clock.refreshed(cur_step, rng)
+                jump = clock.steps_until_collision(cur_step)
+                s_offset += max(1, int(jump))
             observe_offsets = {
                 s for s in range(1, count + 1)
                 if (elapsed + s - options["equilibration_steps"]) > 0
                 and (elapsed + s - options["equilibration_steps"]) % options["parent_interval_steps"] == 0
             }
-            obs_q, cached_force, cached_grad = _constrained_block(
-                state, engine, surface, count,
-                observe_offsets=observe_offsets,
-                cached_force=cached_force,
-                cached_grad=cached_grad,
-            )
+            try:
+                obs_q, cached_force, cached_grad = _constrained_block(
+                    state, engine, surface, count,
+                    observe_offsets=observe_offsets,
+                    cached_force=cached_force,
+                    cached_grad=cached_grad,
+                    refresh_momenta=refresh_momenta or None,
+                )
+            except BaseException:
+                rng.bit_generator.state = rng_state0
+                engine.generator.set_state(torch_rng_state0)
+                clock.next_collision_step = deadline0
+                raise
             elapsed += count
             if obs_q:
                 snaps_np = torch.stack(obs_q, dim=0).detach().cpu().numpy()
@@ -797,6 +857,212 @@ def parent_task(task):
                 "xi_star": task["xi_star"], "pmf_method": _pmf_method(config)}
     finally:
         provider.close()
+
+
+def _safe_equal(a, b):
+    """Array-safe structural equality for config/option mappings."""
+    if a is b:
+        return True
+    if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
+        return (isinstance(a, np.ndarray) and isinstance(b, np.ndarray)
+                and a.shape == b.shape and a.dtype == b.dtype and np.array_equal(a, b))
+    if isinstance(a, dict) and isinstance(b, dict):
+        return len(a) == len(b) and a.keys() == b.keys() and all(_safe_equal(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
+        return type(a) is type(b) and len(a) == len(b) and all(_safe_equal(x, y) for x, y in zip(a, b))
+    try:
+        eq = (a == b)
+        if isinstance(eq, np.ndarray):
+            return bool(eq.all())
+        return bool(eq)
+    except Exception:
+        return False
+
+
+def _can_batch_parents(tasks):
+    if len(tasks) < 2:
+        return False
+    first = tasks[0]
+    for other in tasks[1:]:
+        if (not _safe_equal(other["config"], first["config"])
+                or not _safe_equal(other["xi_star"], first["xi_star"])
+                or not _safe_equal(other["options"], first["options"])
+                or not _systems_match(other["system"], first["system"])):
+            return False
+    return True
+
+
+def parent_task_batch(tasks):
+    """Execute multiple GPU constrained parent chains in one batched GPU kernel.
+
+    Each chain preserves its own deterministic per-chain Torch & NumPy RNG
+    stream, Andersen collision schedule, and checkpoint file, yielding exact
+    parity with running :func:`parent_task` per chain.
+    """
+    if not tasks:
+        return []
+    if len(tasks) == 1 or not _can_batch_parents(tasks):
+        return [parent_task(t) for t in tasks]
+
+    from .rate_recrossing import _parent_thermostat
+    config, system = tasks[0]["config"], tasks[0]["system"]
+    options = tasks[0]["options"]
+    target = options["equilibration_steps"] + options["parent_samples"] * options["parent_interval_steps"]
+    provider, engine, surface, _ = _surface_engine(
+        tasks[0], seed=_seed(config, 211, int(tasks[0]["chain"])),
+        warmup_frames=len(tasks) * config["beads"],
+    )
+    try:
+        results = [None] * len(tasks)
+        buckets = {}
+        for idx, task in enumerate(tasks):
+            chain = int(task["chain"])
+            checkpoint = Path(task["output"]) / "checkpoints" / f"parent_{chain:04d}.npz"
+            identity = _parent_identity(task)
+            saved = _read_checkpoint(checkpoint, identity)
+            rng = np.random.default_rng(_seed(config, 211, chain, 991))
+            gen = torch.Generator(device=engine.device).manual_seed(_seed(config, 211, chain))
+            clock = AndersenSchedule(*_parent_thermostat(config))
+            if saved is None:
+                q_arr = np.asarray(task["initial_q"], dtype=np.float64)
+                p_t = torch.randn((1, config["beads"], system.natoms, 3), dtype=torch.float64,
+                                  device=engine.device, generator=gen) * engine._sigma
+                q_t = torch.as_tensor(q_arr[None], dtype=torch.float64, device=engine.device)
+                step0, time0, elapsed = 0, 0.0, 0
+                snapshots = []
+            else:
+                q_t = torch.as_tensor(np.asarray(saved["q"], dtype=np.float64)[None],
+                                      dtype=torch.float64, device=engine.device)
+                p_t = torch.as_tensor(np.asarray(saved["p"], dtype=np.float64)[None],
+                                      dtype=torch.float64, device=engine.device)
+                step0, time0, elapsed = int(saved["step"]), float(saved["time"]), int(saved["elapsed"])
+                snapshots = [x.copy() for x in np.asarray(saved["snapshots"])]
+                rng.bit_generator.state = json.loads(str(saved["rng"]))
+                gen.set_state(torch.as_tensor(np.asarray(saved["torch_rng"], dtype=np.uint8)))
+                clock.restore(saved, elapsed)
+            entry = {
+                "idx": idx, "task": task, "chain": chain, "checkpoint": checkpoint,
+                "identity": identity, "rng": rng, "gen": gen, "clock": clock,
+                "q": q_t, "p": p_t, "step": step0, "time": time0,
+                "elapsed": elapsed, "snapshots": snapshots,
+            }
+            if elapsed >= target:
+                results[idx] = {
+                    "chain": chain, "snapshots": np.asarray(snapshots),
+                    "propagation": {"backend": "torch", "torch_steps": elapsed},
+                    "propagation_this_call": {"torch_steps": 0},
+                    "checkpoint": str(checkpoint),
+                    "xi_star": task["xi_star"], "pmf_method": _pmf_method(config),
+                }
+            else:
+                key = (elapsed, step0, time0)
+                buckets.setdefault(key, []).append(entry)
+
+        for (elapsed0, step0, time0), group in buckets.items():
+            B = len(group)
+            q_batch = torch.cat([e["q"] for e in group], dim=0)
+            p_batch = torch.cat([e["p"] for e in group], dim=0)
+            state = TorchState(q_batch, p_batch, step=step0, time=time0)
+            elapsed = elapsed0
+            cached_force = None
+            cached_grad = None
+            shape_single = (1, config["beads"], system.natoms, 3)
+            while elapsed < target:
+                count = min(target - elapsed, _MAX_OBS_BLOCK_STEPS)
+                # Collect per-chain Andersen refreshes across all B lanes.
+                saved_states = [
+                    (e["rng"].bit_generator.state, e["gen"].get_state().clone(), e["clock"].next_collision_step)
+                    for e in group
+                ]
+                per_offset = {}
+                for b_idx, e in enumerate(group):
+                    s_off = 0
+                    clk, r_np, g_th = e["clock"], e["rng"], e["gen"]
+                    while s_off < count:
+                        cur_step = state.step + s_off
+                        if clk.due(cur_step):
+                            m_b = torch.randn(shape_single, dtype=torch.float64,
+                                              device=engine.device, generator=g_th) * engine._sigma
+                            per_offset.setdefault(s_off, {})[b_idx] = m_b[0]
+                            clk.refreshed(cur_step, r_np)
+                        jump = clk.steps_until_collision(cur_step)
+                        s_off += max(1, int(jump))
+                refresh_momenta = {}
+                for s_off, lane_map in per_offset.items():
+                    if len(lane_map) == B:
+                        m_all = torch.stack([lane_map[b] for b in range(B)], dim=0)
+                        refresh_momenta[s_off] = (m_all, None)
+                    else:
+                        m_all = torch.zeros_like(state.p)
+                        mask_b = torch.zeros(B, dtype=torch.bool, device=engine.device)
+                        for b, m_b in lane_map.items():
+                            m_all[b] = m_b
+                            mask_b[b] = True
+                        refresh_momenta[s_off] = (m_all, mask_b)
+                observe_offsets = {
+                    s for s in range(1, count + 1)
+                    if (elapsed + s - options["equilibration_steps"]) > 0
+                    and (elapsed + s - options["equilibration_steps"]) % options["parent_interval_steps"] == 0
+                }
+                try:
+                    obs_q, cached_force, cached_grad = _constrained_block(
+                        state, engine, surface, count,
+                        observe_offsets=observe_offsets,
+                        cached_force=cached_force,
+                        cached_grad=cached_grad,
+                        refresh_momenta=refresh_momenta or None,
+                        return_batch=True,
+                    )
+                except BaseException:
+                    for e, (r_s, g_s, d_s) in zip(group, saved_states):
+                        e["rng"].bit_generator.state = r_s
+                        e["gen"].set_state(g_s)
+                        e["clock"].next_collision_step = d_s
+                    raise
+                elapsed += count
+                if obs_q:
+                    # [n_obs, B, P, N, 3] -> one host transfer per chunk
+                    snaps_np = torch.stack(obs_q, dim=0).detach().cpu().numpy()
+                    for b_idx, e in enumerate(group):
+                        e["snapshots"].extend(snap.copy() for snap in snaps_np[:, b_idx])
+
+            q_final = state.q.detach().cpu().numpy()
+            p_final = state.p.detach().cpu().numpy()
+            for b_idx, e in enumerate(group):
+                t_rng_np = e["gen"].get_state().detach().cpu().numpy().astype(np.uint8)
+                _atomic_npz(
+                    e["checkpoint"], q=q_final[b_idx], p=p_final[b_idx],
+                    step=np.asarray(state.step), time=np.asarray(state.time),
+                    elapsed=np.asarray(elapsed),
+                    snapshots=np.asarray(e["snapshots"]),
+                    rng=json.dumps(e["rng"].bit_generator.state),
+                    torch_rng=t_rng_np, fingerprint=e["identity"],
+                    xi_star=e["task"]["xi_star"], pmf_method=_pmf_method(config),
+                    **e["clock"].checkpoint_fields(),
+                    propagation=json.dumps({"backend": "torch", "torch_steps": elapsed}),
+                )
+                results[e["idx"]] = {
+                    "chain": e["chain"], "snapshots": np.asarray(e["snapshots"]),
+                    "propagation": {"backend": "torch", "torch_steps": elapsed},
+                    "propagation_this_call": {"torch_steps": elapsed - e["elapsed"]},
+                    "checkpoint": str(e["checkpoint"]),
+                    "xi_star": e["task"]["xi_star"], "pmf_method": _pmf_method(config),
+                }
+        return results
+    finally:
+        provider.close()
+
+
+def dispatch_parents(tasks, config, dispatch):
+    if not tasks:
+        return []
+    raw = _recrossing_spec(config).get("parent_batch_size")
+    size = 16 if raw is None else checked_integer(raw, "recrossing.parent_batch_size")
+    if size <= 1 or len(tasks) == 1:
+        return dispatch(parent_task, tasks)
+    groups = [tasks[i:i + size] for i in range(0, len(tasks), size)]
+    grouped = dispatch(parent_task_batch, groups)
+    return None if grouped is None else [item for group in grouped for item in group]
 
 
 def _child_batch(tasks):
@@ -921,11 +1187,15 @@ def child_task(task):
 
 
 def dispatch_children(tasks, config, dispatch):
-    size = checked_integer(_recrossing_spec(config).get("child_batch_pairs", 1),
-                           "recrossing.child_batch_pairs")
+    raw = _recrossing_spec(config).get("child_batch_pairs")
+    size = 16 if raw is None else checked_integer(raw, "recrossing.child_batch_pairs")
     groups = [tasks[i:i + size] for i in range(0, len(tasks), size)]
     grouped = dispatch(_child_batch, groups)
     return None if grouped is None else [item for group in grouped for item in group]
 
 
-__all__ = ["enabled", "sample_window", "sample_window_batch", "parent_task", "child_task", "dispatch_children"]
+__all__ = [
+    "enabled", "sample_window", "sample_window_batch",
+    "parent_task", "parent_task_batch", "dispatch_parents",
+    "child_task", "dispatch_children",
+]

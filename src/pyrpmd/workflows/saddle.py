@@ -129,15 +129,23 @@ def refine_transition_state(
             raise ValueError("initial_mode must have nonzero finite norm")
         previous_mode = mode.ravel() / norm
 
+    from ..potentials import as_potential
+
+    wrapped = as_potential(provider)
     trust = max_step
     history = []
     converged = False
     reason = "P-RFO reached max_steps without convergence"
+    cached_eval = None
     for iteration in range(int(max_steps) + 1):
-        energy, forces = _potential_values(provider, q)
+        if cached_eval is None:
+            energy, forces = _potential_values(wrapped, q)
+        else:
+            energy, forces = cached_eval
+            cached_eval = None
         gradient = -forces.ravel()
         maximum = float(np.max(np.abs(forces)))
-        hessian = numerical_hessian(provider, q, hessian_step)
+        hessian = numerical_hessian(wrapped, q, hessian_step)
         values, vectors = np.linalg.eigh(hessian)
         weighted_values = np.linalg.eigvalsh(
             hessian / root_mass[:, None] / root_mass[None, :]
@@ -217,7 +225,7 @@ def refine_transition_state(
         accepted = False
         for _ in range(12):
             trial = q + step
-            _, trial_forces = _potential_values(provider, trial)
+            trial_energy, trial_forces = _potential_values(wrapped, trial)
             change = hessian @ step.ravel()
             predicted = gradient + change
             error = float(np.linalg.norm(-trial_forces.ravel() - predicted))
@@ -228,6 +236,7 @@ def refine_transition_state(
             )
             if error <= 0.5 * scale:
                 q = trial
+                cached_eval = (trial_energy, trial_forces)
                 accepted = True
                 if error < 0.1 * scale:
                     trust = min(max_step, trust * 1.25)

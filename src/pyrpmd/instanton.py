@@ -24,7 +24,7 @@ from scipy.optimize import root
 
 from .constants import ATOMIC_TIME_S, BOHR_M, KB_AU
 from .potentials import as_potential
-from .potentials.base import coordinates, evaluate_checked
+from .potentials.base import PotentialError, coordinates, evaluate_checked
 from .validation import finite_positive
 
 
@@ -144,15 +144,34 @@ def _physical_hessians(potential, q, mask, step):
     if counts is not None:
         counts["finite_difference_hessian_evaluations"] += 1
     ids = np.argwhere(mask)
-    h = np.empty((len(q), len(ids), len(ids)))
+    nbeads, dim = len(q), len(ids)
+    h = np.empty((nbeads, dim, dim))
+    if dim == 0:
+        return h
+    # Batch all 2*D*B finite-difference displacements into one evaluate_checked
+    # call; fall back per displacement only for custom fixed-size mocks.
+    batch = np.broadcast_to(q[None], (2 * dim, *q.shape)).copy()
     for j, (atom, component) in enumerate(ids):
-        plus, minus = q.copy(), q.copy()
-        plus[:, atom, component] += step
-        minus[:, atom, component] -= step
-        # Plugins may reuse their force buffer; preserve it before the next call.
-        fp = evaluate_checked(potential, plus).forces[:, mask].copy()
-        fm = evaluate_checked(potential, minus).forces[:, mask].copy()
-        h[:, :, j] = (fm - fp) / (2 * step)
+        batch[j, :, atom, component] += step
+        batch[dim + j, :, atom, component] -= step
+    flat_batch = batch.reshape(2 * dim * nbeads, *q.shape[1:])
+    try:
+        forces_all = evaluate_checked(potential, flat_batch).forces.copy()
+        active_forces = forces_all[:, mask].reshape(2, dim, nbeads, dim)
+        fp = active_forces[0].transpose(1, 2, 0)   # [B, dim, dim]
+        fm = active_forces[1].transpose(1, 2, 0)
+        h[:] = (fm - fp) / (2.0 * step)
+    except PotentialError:
+        raise
+    except (ValueError, TypeError):
+        for j, (atom, component) in enumerate(ids):
+            plus, minus = q.copy(), q.copy()
+            plus[:, atom, component] += step
+            minus[:, atom, component] -= step
+            # Plugins may reuse their force buffer; preserve it before the next call.
+            fp = evaluate_checked(potential, plus).forces[:, mask].copy()
+            fm = evaluate_checked(potential, minus).forces[:, mask].copy()
+            h[:, :, j] = (fm - fp) / (2 * step)
     return 0.5 * (h + h.transpose(0, 2, 1))
 
 

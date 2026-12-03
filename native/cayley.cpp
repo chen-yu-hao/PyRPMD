@@ -23,6 +23,13 @@
 #include "ring_fft.h"
 #include "builtin_pes.hpp"
 
+static constexpr Py_ssize_t kCacheLineDoubles = 16;
+static constexpr Py_ssize_t kOmpMinCayleyElements = 16384;
+static constexpr Py_ssize_t kOmpCayleyWorkPerThread = 16384;
+static constexpr Py_ssize_t kOmpMinCoordWork = 16384;
+static constexpr Py_ssize_t kOmpMinSampleFreeElements = 4096;
+static constexpr Py_ssize_t kOmpMinKickElements = 131072;
+
 struct Cayley {
     Py_ssize_t beads, nd;
     int threads, scheme; // 0: Cayley BCB; 1: exact normal-mode BAB; 2: full VV.
@@ -123,6 +130,13 @@ struct Cayley {
     // Cayley BCB rows: two extra rows hold the rank-two correction weights.
     Py_ssize_t workspace_size() const { return (spectral_exact ? 4*beads : scheme==1 ? 2*beads : scheme==0 ? beads+2 : beads)*nd; }
     void propagate(double* q,double* p,double* workspace) const { propagate(q,q,p,workspace); }
+    void propagate_serial(const double* q0,double* q,double* p,double* workspace) const {
+        if (scheme==0 && beads>=3) {
+            cayley_rows(q0,q,p,workspace,0,nd);
+            return;
+        }
+        for (Py_ssize_t j=0;j<nd;j++) propagate_coordinate(q0,q,p,workspace,j);
+    }
     // Out-of-place positions: reads q0 and writes q, which may alias q0. p is
     // updated in place. Every coordinate performs exactly the arithmetic of
     // the historical in-place step, so both forms are bit-identical.
@@ -130,67 +144,93 @@ struct Cayley {
         if (scheme==0 && beads>=3) {
             // The Thomas recurrences share their coefficients for every
             // Cartesian coordinate. Sweeping complete bead rows keeps memory
-            // access contiguous and hides the recurrence latency.
-            if (threads>1) {
-                #pragma omp parallel num_threads(threads)
+            // access contiguous and hides the recurrence latency. Guard small
+            // problems so barrier overhead never slows down small molecules,
+            // and align thread slices to cache lines to avoid false sharing.
+            const Py_ssize_t blocks=(nd+kCacheLineDoubles-1)/kCacheLineDoubles;
+            if (threads>1 && beads*nd>=kOmpMinCayleyElements && blocks>=2) {
+                const Py_ssize_t work_threads=std::max<Py_ssize_t>(2,(beads*nd)/kOmpCayleyWorkPerThread);
+                const int nthreads=static_cast<int>(std::min<Py_ssize_t>({threads,blocks,work_threads}));
+                #pragma omp parallel num_threads(nthreads)
                 {
                     #ifdef _OPENMP
                     const Py_ssize_t team=omp_get_num_threads(),rank=omp_get_thread_num();
                     #else
                     const Py_ssize_t team=1,rank=0;
                     #endif
-                    const Py_ssize_t width=(nd+team-1)/team,j0=std::min(nd,rank*width),j1=std::min(nd,j0+width);
+                    const Py_ssize_t b0=(rank*blocks)/team,b1=((rank+1)*blocks)/team;
+                    const Py_ssize_t j0=b0*kCacheLineDoubles,j1=std::min(nd,b1*kCacheLineDoubles);
                     if (j0<j1) cayley_rows(q0,q,p,workspace,j0,j1);
                 }
             } else cayley_rows(q0,q,p,workspace,0,nd);
             return;
         }
-        if (threads>1) {
-            #pragma omp parallel for num_threads(threads) schedule(static)
-            for (Py_ssize_t j=0;j<nd;j++) propagate_coordinate(q0,q,p,workspace,j);
+        const Py_ssize_t coord_work=(scheme==1 && !spectral_exact) ? beads*beads*nd : beads*nd;
+        const Py_ssize_t blocks=(nd+kCacheLineDoubles-1)/kCacheLineDoubles;
+        if (threads>1 && coord_work>=kOmpMinCoordWork && blocks>=2) {
+            const Py_ssize_t work_threads=std::max<Py_ssize_t>(2,coord_work/kOmpMinCoordWork);
+            const int nthreads=static_cast<int>(std::min<Py_ssize_t>({threads,blocks,work_threads}));
+            #pragma omp parallel num_threads(nthreads)
+            {
+                #ifdef _OPENMP
+                const Py_ssize_t team=omp_get_num_threads(),rank=omp_get_thread_num();
+                #else
+                const Py_ssize_t team=1,rank=0;
+                #endif
+                const Py_ssize_t b0=(rank*blocks)/team,b1=((rank+1)*blocks)/team;
+                const Py_ssize_t j0=b0*kCacheLineDoubles,j1=std::min(nd,b1*kCacheLineDoubles);
+                for (Py_ssize_t j=j0;j<j1;j++) propagate_coordinate(q0,q,p,workspace,j);
+            }
         } else for (Py_ssize_t j=0;j<nd;j++) propagate_coordinate(q0,q,p,workspace,j);
     }
     void cayley_rows(const double* q0,double* q,double* p,double* x,Py_ssize_t j0,Py_ssize_t j1) const {
         const Py_ssize_t n=beads,dims=nd;
-        double* c1=x+n*dims; double* c2=c1+dims;
-        const double* m=coordinate_mass.data();
-        for (Py_ssize_t k=0;k<n;k++) {
-            const double* qk=q0+k*dims; const double* pk=p+k*dims; double* xk=x+k*dims;
-            for (Py_ssize_t j=j0;j<j1;j++) xk[j]=qk[j]+.5*dt*pk[j]/m[j];
-        }
-        // solve(x) for each coordinate.
-        for (Py_ssize_t k=1;k<n;k++) {
-            const double l=lower[k]; double* xk=x+k*dims; const double* xp=xk-dims;
-            for (Py_ssize_t j=j0;j<j1;j++) xk[j]-=l*xp[j];
-        }
-        {
-            const double d=invdiag[n-1]; double* xk=x+(n-1)*dims;
-            for (Py_ssize_t j=j0;j<j1;j++) xk[j]*=d;
-        }
-        for (Py_ssize_t k=n-1;k-->0;) {
-            const double d=invdiag[k]; double* xk=x+k*dims; const double* xn=xk+dims;
-            for (Py_ssize_t j=j0;j<j1;j++) xk[j]=(xk[j]+alpha*xn[j])*d;
-        }
-        {
-            const double* last=x+(n-1)*dims;
-            for (Py_ssize_t j=j0;j<j1;j++) {
-                c1[j]=si[0]*last[j]+si[1]*x[j];
-                c2[j]=si[2]*last[j]+si[3]*x[j];
+        // Tile into L1d-resident strips of kCacheLineDoubles coordinates so all
+        // six Thomas sweeps stay in private L1/L2 cache instead of thrashing L3
+        // across threads. Arithmetic per coordinate is bit-identical to untiled.
+        double* lx=x+(n+2)*j0;
+        for (Py_ssize_t jb=j0;jb<j1;jb+=kCacheLineDoubles) {
+            const Py_ssize_t w=std::min(kCacheLineDoubles,j1-jb);
+            double* c1=lx+n*w; double* c2=c1+w;
+            const double* m=coordinate_mass.data()+jb;
+            for (Py_ssize_t k=0;k<n;k++) {
+                const double* qk=q0+k*dims+jb; const double* pk=p+k*dims+jb; double* xk=lx+k*w;
+                for (Py_ssize_t jj=0;jj<w;jj++) xk[jj]=qk[jj]+.5*dt*pk[jj]/m[jj];
             }
-        }
-        for (Py_ssize_t k=0;k<n;k++) {
-            const double a=z1[k],b=z2[k]; double* xk=x+k*dims;
-            for (Py_ssize_t j=j0;j<j1;j++) xk[j]-=a*c1[j]+b*c2[j];
-        }
-        const double* f=spring_kick.data();
-        for (Py_ssize_t k=0;k<n;k++) {
-            const double* xk=x+k*dims;
-            const double* xm=x+(k==0 ? n-1 : k-1)*dims;
-            const double* xp=x+(k+1==n ? 0 : k+1)*dims;
-            const double* qk0=q0+k*dims; double* qk=q+k*dims; double* pk=p+k*dims;
-            for (Py_ssize_t j=j0;j<j1;j++) {
-                qk[j]=2.*xk[j]-qk0[j];
-                pk[j]-=f[j]*(2.*xk[j]-xm[j]-xp[j]);
+            // solve(lx) for each coordinate.
+            for (Py_ssize_t k=1;k<n;k++) {
+                const double l=lower[k]; double* xk=lx+k*w; const double* xp=xk-w;
+                for (Py_ssize_t jj=0;jj<w;jj++) xk[jj]-=l*xp[jj];
+            }
+            {
+                const double d=invdiag[n-1]; double* xk=lx+(n-1)*w;
+                for (Py_ssize_t jj=0;jj<w;jj++) xk[jj]*=d;
+            }
+            for (Py_ssize_t k=n-1;k-->0;) {
+                const double d=invdiag[k]; double* xk=lx+k*w; const double* xn=xk+w;
+                for (Py_ssize_t jj=0;jj<w;jj++) xk[jj]=(xk[jj]+alpha*xn[jj])*d;
+            }
+            {
+                const double* last=lx+(n-1)*w;
+                for (Py_ssize_t jj=0;jj<w;jj++) {
+                    c1[jj]=si[0]*last[jj]+si[1]*lx[jj];
+                    c2[jj]=si[2]*last[jj]+si[3]*lx[jj];
+                }
+            }
+            for (Py_ssize_t k=0;k<n;k++) {
+                const double a=z1[k],b=z2[k]; double* xk=lx+k*w;
+                for (Py_ssize_t jj=0;jj<w;jj++) xk[jj]-=a*c1[jj]+b*c2[jj];
+            }
+            const double* f=spring_kick.data()+jb;
+            for (Py_ssize_t k=0;k<n;k++) {
+                const double* xk=lx+k*w;
+                const double* xm=lx+(k==0 ? n-1 : k-1)*w;
+                const double* xp=lx+(k+1==n ? 0 : k+1)*w;
+                const double* qk0=q0+k*dims+jb; double* qk=q+k*dims+jb; double* pk=p+k*dims+jb;
+                for (Py_ssize_t jj=0;jj<w;jj++) {
+                    qk[jj]=2.*xk[jj]-qk0[jj];
+                    pk[jj]-=f[jj]*(2.*xk[jj]-xm[jj]-xp[jj]);
+                }
             }
         }
     }
@@ -265,11 +305,10 @@ struct Cayley {
                      const double* amplitude,const unsigned char* fixed,double* work) const {
         const Py_ssize_t n=beads,dims=nd;
         const double scale0=std::sqrt(static_cast<double>(n)),scale=std::sqrt(.5*n);
-        #pragma omp parallel for num_threads(threads) schedule(static) if(threads>1)
-        for(Py_ssize_t j=0;j<dims;++j){
+        const auto run_coordinate=[&](Py_ssize_t j){
             if(fixed[j/3]){ // Fixed coordinates never enter a transform.
                 if(q!=q0)for(Py_ssize_t b=0;b<n;++b)q[b*dims+j]=q0[b*dims+j];
-                continue;
+                return;
             }
             const double m=mass[j/3];
             double* qr=work+6*j*n;double* qi=qr+n;double* pr=qi+n;double* pi=pr+n;double* temporary=pi+n;
@@ -294,6 +333,23 @@ struct Cayley {
             }
             fourier->transform(qr,qi,temporary,true);fourier->transform(pr,pi,temporary,true);
             for(Py_ssize_t b=0;b<n;++b){q[b*dims+j]=qr[b];p[b*dims+j]=pr[b];}
+        };
+        const Py_ssize_t blocks=(dims+kCacheLineDoubles-1)/kCacheLineDoubles;
+        if(threads>1 && n*dims>=kOmpMinSampleFreeElements && blocks>=2){
+            const int nthreads=static_cast<int>(std::min<Py_ssize_t>(threads,blocks));
+            #pragma omp parallel num_threads(nthreads)
+            {
+                #ifdef _OPENMP
+                const Py_ssize_t team=omp_get_num_threads(),rank=omp_get_thread_num();
+                #else
+                const Py_ssize_t team=1,rank=0;
+                #endif
+                const Py_ssize_t b0=(rank*blocks)/team,b1=((rank+1)*blocks)/team;
+                const Py_ssize_t j0=b0*kCacheLineDoubles,j1=std::min(dims,b1*kCacheLineDoubles);
+                for(Py_ssize_t j=j0;j<j1;++j)run_coordinate(j);
+            }
+        } else {
+            for(Py_ssize_t j=0;j<dims;++j)run_coordinate(j);
         }
     }
 };
@@ -358,6 +414,68 @@ static PyObject* free_step(PyObject*,PyObject* args){
     }catch(const std::bad_alloc&){PyBuffer_Release(&q);PyBuffer_Release(&p);return PyErr_NoMemory();}
     PyBuffer_Release(&q);PyBuffer_Release(&p);Py_RETURN_NONE;
 }
+static PyObject* free_step_batch(PyObject*,PyObject* args){
+    PyObject *capsule,*qo,*po;
+    if(!PyArg_ParseTuple(args,"OOO",&capsule,&qo,&po))return nullptr;
+    auto* c=static_cast<Cayley*>(PyCapsule_GetPointer(capsule,CAPSULE)); if(!c)return nullptr;
+    const Py_ssize_t elems=c->beads*c->nd;
+    const Py_ssize_t stride_bytes=elems*static_cast<Py_ssize_t>(sizeof(double));
+    Py_buffer q,p;
+    if(PyObject_GetBuffer(qo,&q,PyBUF_FORMAT|PyBUF_C_CONTIGUOUS|PyBUF_WRITABLE)<0)return nullptr;
+    if(PyObject_GetBuffer(po,&p,PyBUF_FORMAT|PyBUF_C_CONTIGUOUS|PyBUF_WRITABLE)<0){PyBuffer_Release(&q);return nullptr;}
+    if(q.len<=0 || q.len!=p.len || q.len%stride_bytes!=0
+            || q.itemsize!=sizeof(double) || p.itemsize!=sizeof(double)
+            || !q.format || !p.format || std::string(q.format)!="d" || std::string(p.format)!="d"){
+        PyBuffer_Release(&q);PyBuffer_Release(&p);
+        PyErr_SetString(PyExc_ValueError,"expected C-contiguous float64 [K,P,N,3] arrays");
+        return nullptr;
+    }
+    const auto qa=reinterpret_cast<std::uintptr_t>(q.buf),pa=reinterpret_cast<std::uintptr_t>(p.buf);
+    const bool overlap=(qa<=pa) ? (pa-qa<static_cast<std::uintptr_t>(q.len)) : (qa-pa<static_cast<std::uintptr_t>(p.len));
+    if(overlap){
+        PyBuffer_Release(&q);PyBuffer_Release(&p);
+        PyErr_SetString(PyExc_ValueError,"q and p must not alias");
+        return nullptr;
+    }
+    const Py_ssize_t count=q.len/stride_bytes;
+    auto* qb=static_cast<double*>(q.buf);
+    auto* pb=static_cast<double*>(p.buf);
+    try {
+        const Py_ssize_t wsize=c->workspace_size();
+        if(count==1){
+            std::vector<double> work(wsize);
+            Py_BEGIN_ALLOW_THREADS
+            c->propagate(qb,pb,work.data());
+            Py_END_ALLOW_THREADS
+        } else if(c->threads>1 && count*elems>=kOmpMinCayleyElements){
+            const int nthreads=static_cast<int>(std::min<Py_ssize_t>(c->threads,count));
+            std::vector<double> work(static_cast<size_t>(nthreads)*static_cast<size_t>(wsize));
+            Py_BEGIN_ALLOW_THREADS
+            #pragma omp parallel num_threads(nthreads)
+            {
+                #ifdef _OPENMP
+                const Py_ssize_t tid=omp_get_thread_num();
+                #else
+                const Py_ssize_t tid=0;
+                #endif
+                double* tw=work.data()+tid*wsize;
+                #pragma omp for schedule(static)
+                for(Py_ssize_t k=0;k<count;++k){
+                    c->propagate_serial(qb+k*elems,qb+k*elems,pb+k*elems,tw);
+                }
+            }
+            Py_END_ALLOW_THREADS
+        } else {
+            std::vector<double> work(wsize);
+            Py_BEGIN_ALLOW_THREADS
+            for(Py_ssize_t k=0;k<count;++k){
+                c->propagate_serial(qb+k*elems,qb+k*elems,pb+k*elems,work.data());
+            }
+            Py_END_ALLOW_THREADS
+        }
+    }catch(const std::bad_alloc&){PyBuffer_Release(&q);PyBuffer_Release(&p);return PyErr_NoMemory();}
+    PyBuffer_Release(&q);PyBuffer_Release(&p);Py_RETURN_NONE;
+}
 static PyObject* kick(PyObject*,PyObject* args){
     PyObject *po,*fo;double h;int threads;
     if(!PyArg_ParseTuple(args,"OOdi",&po,&fo,&h,&threads))return nullptr;
@@ -368,8 +486,10 @@ static PyObject* kick(PyObject*,PyObject* args){
     if(!buffer(fo,&f,p.len,false)){PyBuffer_Release(&p);return nullptr;}
     const Py_ssize_t n=p.len/sizeof(double); auto* dst=static_cast<double*>(p.buf); const auto* src=static_cast<const double*>(f.buf);
     Py_BEGIN_ALLOW_THREADS
-    #pragma omp parallel for num_threads(threads) schedule(static) if(threads>1)
-    for(Py_ssize_t i=0;i<n;i++)dst[i]+=h*src[i];
+    if(threads>1 && n>=kOmpMinKickElements){
+        #pragma omp parallel for num_threads(threads) schedule(static)
+        for(Py_ssize_t i=0;i<n;i++)dst[i]+=h*src[i];
+    } else for(Py_ssize_t i=0;i<n;i++)dst[i]+=h*src[i];
     Py_END_ALLOW_THREADS
     PyBuffer_Release(&p);PyBuffer_Release(&f);Py_RETURN_NONE;
 }
@@ -437,13 +557,14 @@ static PyMethodDef methods[]={
  {"advance_sampling",fused_blocks::advance_sampling,METH_VARARGS,"PILE-L/TRPMD sampling blocks with externally supplied noise."},
  {"create",create,METH_VARARGS,"Create an immutable independent ring-propagator context."},
  {"free_step",free_step,METH_VARARGS,"Update q,p using the selected full-ring free step."},
+ {"free_step_batch",free_step_batch,METH_VARARGS,"Update batched [K,P,N,3] q,p in place without transposing."},
  {"sample_free",sample_free,METH_VARARGS,"Fused half-free/PILE-L/half-free with externally supplied real-mode noise."},
  {"kick",kick,METH_VARARGS,"p += h*physical_force."},
  {"has_openmp",has_openmp,METH_NOARGS,"Whether this build supports OpenMP."},
  {"integrator_schemes",integrator_schemes,METH_NOARGS,"Canonical real-time schemes supported by all native paths."},
  {nullptr,nullptr,0,nullptr}
 };
-static PyModuleDef module={PyModuleDef_HEAD_INIT,"_native","PyRPMD C++17/OpenMP kernels",-1,methods};
+static PyModuleDef module={PyModuleDef_HEAD_INIT,"_native","PyRPMD C++17/OpenMP kernels",-1,methods,nullptr,nullptr,nullptr,nullptr};
 PyMODINIT_FUNC PyInit__native(){
     PyObject* result=PyModule_Create(&module);
     if(!result)return nullptr;

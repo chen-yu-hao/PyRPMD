@@ -161,11 +161,39 @@ def _analytic_hessian(potential: Any, geometry: np.ndarray) -> np.ndarray | None
     return 0.5 * (matrix + matrix.T)
 
 
+def _provider_energy_gradient_batch(
+    potential: Any, geometries: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate a batch of geometries in one PES call, copying buffers immediately."""
+    from .potentials import as_potential
+    from .potentials.base import PotentialError, coordinates, validate_result
+
+    wrapped = as_potential(potential)
+    q = coordinates(np.asarray(geometries, dtype=float))
+    try:
+        result = validate_result(wrapped.evaluate(q), q.shape)
+        return (
+            np.array(result.energy, dtype=float, copy=True),
+            -np.array(result.forces, dtype=float, copy=True),
+        )
+    except PotentialError:
+        raise
+    except (ValueError, TypeError):
+        if len(q) <= 1:
+            raise
+        energies = np.empty(len(q), dtype=float)
+        gradients = np.empty_like(q)
+        for idx in range(len(q)):
+            energies[idx], gradients[idx] = _provider_energy_gradient(wrapped, q[idx])
+        return energies, gradients
+
+
 def evaluate_energy_gradient_hessian(
     potential: Any,
     geometry_bohr: np.ndarray,
     *,
     finite_difference_step: float = 1.0e-4,
+    _precomputed: tuple[float, np.ndarray] | None = None,
 ) -> tuple[float, np.ndarray, np.ndarray]:
     """Evaluate energy, Cartesian gradient, and unweighted Cartesian Hessian.
 
@@ -179,21 +207,24 @@ def evaluate_energy_gradient_hessian(
         raise VTSTError("geometry_bohr must have shape (N,3)")
     step = _positive(finite_difference_step, "finite_difference_step")
     wrapped = as_potential(potential)
-    energy, gradient = _provider_energy_gradient(wrapped, geometry)
+    if _precomputed is not None:
+        energy, gradient = _precomputed
+    else:
+        energy, gradient = _provider_energy_gradient(wrapped, geometry)
     hessian = _analytic_hessian(potential, geometry)
     if hessian is None:
         flat = geometry.ravel()
-        hessian = np.empty((flat.size, flat.size), dtype=float)
-        for column in range(flat.size):
-            plus = flat.copy()
-            minus = flat.copy()
-            plus[column] += step
-            minus[column] -= step
-            _, gradient_plus = _provider_energy_gradient(wrapped, plus.reshape(geometry.shape))
-            _, gradient_minus = _provider_energy_gradient(wrapped, minus.reshape(geometry.shape))
-            hessian[:, column] = (
-                gradient_plus.ravel() - gradient_minus.ravel()
-            ) / (2.0 * step)
+        dim = flat.size
+        batch = np.broadcast_to(flat, (2 * dim, dim)).copy()
+        idx = np.arange(dim)
+        batch[idx, idx] += step
+        batch[dim + idx, idx] -= step
+        _, gradients = _provider_energy_gradient_batch(
+            wrapped, batch.reshape((2 * dim,) + geometry.shape)
+        )
+        gp = gradients[:dim].reshape(dim, dim)
+        gm = gradients[dim:].reshape(dim, dim)
+        hessian = (gp - gm).T / (2.0 * step)
         hessian = 0.5 * (hessian + hessian.T)
     return energy, gradient, hessian
 

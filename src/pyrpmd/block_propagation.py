@@ -14,11 +14,53 @@ from types import SimpleNamespace
 import numpy as np
 
 from . import cv as cv_module
+from .advanced_cv import Dihedral as _DihedralCV
 from .bias import (UmbrellaBias, FluxMetricBias, CompositeBias, WallBias,
                    MetadynamicsBias, GridMetadynamicsBias)
+from .cv_periodic import (
+    FractionalCoordinate as _FractionalCoordinateCV,
+    LinearProjection as _LinearProjectionCV,
+    PeriodicAngle as _PeriodicAngleCV,
+    PeriodicBondDifference as _PeriodicBondDifferenceCV,
+)
 from .potentials.native import descriptor_binding
 from .potentials._builtin_native import resolve_native_binding
 from .validation import checked_integer
+
+_ORIG_LINEAR_PROJ_METHODS = {
+    "value": cv_module.CollectiveVariable.value,
+    "value_and_jacobian": cv_module.CollectiveVariable.value_and_jacobian,
+    "centroid_value_gradient": cv_module._AffineCoordinate.centroid_value_gradient,
+    "centroid_value_gradient_hessian": cv_module._AffineCoordinate.centroid_value_gradient_hessian,
+    "centroid_value_gradient_hvp": cv_module._AffineCoordinate.centroid_value_gradient_hvp,
+    "_affine_gradient": _LinearProjectionCV._affine_gradient,
+}
+_ORIG_SURFACE_PROJ_METHODS = {
+    "value": cv_module.CollectiveVariable.value,
+    "value_and_jacobian": cv_module.CollectiveVariable.value_and_jacobian,
+    "centroid_value_gradient": cv_module._AffineCoordinate.centroid_value_gradient,
+    "centroid_value_gradient_hessian": cv_module._AffineCoordinate.centroid_value_gradient_hessian,
+    "centroid_value_gradient_hvp": cv_module._AffineCoordinate.centroid_value_gradient_hvp,
+    "_affine_gradient": cv_module._SurfaceProjection._affine_gradient,
+}
+_ORIG_PERIODIC_BOND_DIFF_METHODS = {
+    "value": cv_module.CollectiveVariable.value,
+    "value_and_jacobian": cv_module.CollectiveVariable.value_and_jacobian,
+    "centroid_value_gradient": _PeriodicBondDifferenceCV.centroid_value_gradient,
+    "centroid_value_gradient_hessian": _PeriodicBondDifferenceCV.centroid_value_gradient_hessian,
+    "centroid_value_gradient_hvp": _PeriodicBondDifferenceCV.centroid_value_gradient_hvp,
+}
+_ORIG_PERIODIC_ANGLE_METHODS = {
+    "value": cv_module.CollectiveVariable.value,
+    "value_and_jacobian": cv_module.CollectiveVariable.value_and_jacobian,
+    "centroid_value_gradient": _PeriodicAngleCV.centroid_value_gradient,
+    "centroid_value_gradient_hvp": _PeriodicAngleCV.centroid_value_gradient_hvp,
+}
+_ORIG_DIHEDRAL_METHODS = {
+    "value": cv_module.CollectiveVariable.value,
+    "value_and_jacobian": _DihedralCV.value_and_jacobian,
+    "centroid_value_gradient": _DihedralCV.centroid_value_gradient,
+}
 
 
 class NotNative(ValueError):
@@ -114,6 +156,35 @@ def _pair(atoms, natoms):
     return weights
 
 
+def _cell_descriptor(geometry):
+    if geometry is None or geometry.basis is None or not len(geometry.basis):
+        return None
+    desc = {
+        "basis": np.asarray(geometry.basis, dtype=float).ravel().tolist(),
+        "squared_lengths": np.asarray(geometry.squared_lengths, dtype=float).tolist(),
+    }
+    if geometry.triangular is not None:
+        desc["orthogonal"] = np.asarray(geometry.orthogonal, dtype=float).ravel().tolist()
+        desc["triangular"] = np.asarray(geometry.triangular, dtype=float).ravel().tolist()
+    return desc
+
+
+def _check_unmodified(cv, originals, label):
+    if (any(name in getattr(cv, "__dict__", {}) for name in originals)
+            or any(getattr(type(cv), name, None) is not original
+                   for name, original in originals.items())):
+        raise NotNative(f"overridden {label} methods require the Python path")
+
+
+def _validate_atoms(atoms, natoms, count, label):
+    if len(atoms) != count:
+        raise ValueError(f"{label} requires {count} atom indices")
+    ids = [int(a) for a in atoms]
+    if min(ids) < 0 or max(ids) >= natoms:
+        raise ValueError(f"{label} atom indices are out of range")
+    return ids
+
+
 def cv_descriptor(cv, natoms, memo=None):
     """A value/derivative-preserving lowering; subclasses deliberately fall back.
 
@@ -129,7 +200,18 @@ def cv_descriptor(cv, natoms, memo=None):
         memo[key] = (cv, descriptor)  # retain cv: its id stays unique
         return descriptor
     from .propagation import _check_cv_methods
-    from .cv_periodic import FractionalCoordinate, LinearProjection
+    from .workflows.surface import (
+        DistanceSurface, DistanceSurfaceCoordinate, SurfaceCoordinate, _AffineSurface,
+        _ORIG_AFFINE_SURFACE_METHODS, _ORIG_DISTANCE_SURFACE_METHODS,
+    )
+    from .workflows.site_rate import SiteSurface, _ORIG_SITE_SURFACE_METHODS
+    if type(cv) is SiteSurface:
+        _check_unmodified(cv, _ORIG_SITE_SURFACE_METHODS, "site surface")
+        inner = dict(cv_descriptor(cv.cv, natoms))
+        if inner.get("estimator") != "centroid":
+            raise NotNative("site surface requires a centroid CV")
+        inner["constant"] = float(inner.get("constant", 0.0)) - float(cv.value)
+        return inner
     _check_cv_methods(cv)
     tag = {"estimator": getattr(cv, "estimator", "centroid")}
     if type(cv) is cv_module.Distance:
@@ -143,28 +225,78 @@ def cv_descriptor(cv, natoms, memo=None):
             raise ValueError("Cartesian CV atom out of range")
         weights = np.zeros((natoms, 3)); weights[cv.atom, cv.axis] = 1.0
         return dict(tag, kind="linear", weights=weights.ravel().tolist())
-    if type(cv) in (LinearProjection, FractionalCoordinate):
+    if type(cv) in (_LinearProjectionCV, _FractionalCoordinateCV):
         # A fixed-cell projection is affine in the Cartesian centroid.  The
         # tagged native descriptor carries the offset separately so nonzero
         # ``origin`` values preserve the Python CV exactly.  Restrict this to
         # the exact built-in classes and reject instance/class overrides.
-        from .cv import CollectiveVariable, _AffineCoordinate
-        inherited = {
-            "value": CollectiveVariable.value,
-            "value_and_jacobian": CollectiveVariable.value_and_jacobian,
-            "centroid_value_gradient": _AffineCoordinate.centroid_value_gradient,
-            "centroid_value_gradient_hessian": _AffineCoordinate.centroid_value_gradient_hessian,
-            "centroid_value_gradient_hvp": _AffineCoordinate.centroid_value_gradient_hvp,
-            "_affine_gradient": LinearProjection._affine_gradient,
-        }
-        if (any(name in getattr(cv, "__dict__", {}) for name in inherited)
-                or any(getattr(type(cv), name, None) is not original
-                       for name, original in inherited.items())):
-            raise NotNative("overridden projection methods require the Python path")
-        return dict(tag, kind="linear", weights=np.asarray(cv._affine_gradient(), float).ravel().tolist(),
+        _check_unmodified(cv, _ORIG_LINEAR_PROJ_METHODS, "projection")
+        gradient = np.asarray(cv._affine_gradient(), float)
+        if gradient.shape != (natoms, 3):
+            raise ValueError("Projection coordinate shape does not match System")
+        return dict(tag, kind="linear", weights=gradient.ravel().tolist(),
                     constant=-float(cv.origin))
+    if type(cv) in (cv_module.SurfaceHeight, cv_module.SurfaceLateral):
+        _check_unmodified(cv, _ORIG_SURFACE_PROJ_METHODS, "surface projection")
+        gradient = np.asarray(cv._affine_gradient(), float)
+        if gradient.shape != (natoms, 3):
+            raise ValueError("surface CV coordinates do not match its System")
+        return dict(tag, kind="linear", weights=gradient.ravel().tolist(),
+                    constant=-float(cv.origin))
+    if type(cv) in (_AffineSurface, SurfaceCoordinate):
+        _check_unmodified(cv, _ORIG_AFFINE_SURFACE_METHODS, "surface")
+        gradient = np.asarray(cv.gradient, float)
+        if gradient.shape != (natoms, 3):
+            raise ValueError("surface coordinate atom count mismatch")
+        return dict(tag, kind="linear", weights=gradient.ravel().tolist(),
+                    constant=float(cv.offset))
+    if type(cv) in (DistanceSurface, DistanceSurfaceCoordinate):
+        _check_unmodified(cv, _ORIG_DISTANCE_SURFACE_METHODS, "distance surface")
+        if type(cv.cv) not in (cv_module.Distance, cv_module.PeriodicDistance):
+            raise NotNative("custom distance surface CV requires the Python path")
+        if len(cv.system.geometry) != natoms:
+            raise ValueError("surface coordinate atom count mismatch")
+        inner = dict(cv_descriptor(cv.cv, natoms))
+        inner["estimator"] = "centroid"
+        inner["scale"] = float(cv.sign)
+        inner["constant"] = float(-cv.sign * cv.dividing)
+        if cv.system.fixed_atoms:
+            inner["zero_atoms"] = [int(a) for a in cv.system.fixed_atoms]
+            inner["fixed_positions"] = np.asarray(cv.system.geometry, float).ravel().tolist()
+        return inner
     if type(cv) is cv_module.BondDifference:
         return dict(tag, kind="difference", weights=_pair(cv.bonds[0], natoms), other=_pair(cv.bonds[1], natoms))
+    if type(cv) is cv_module.PeriodicDistance:
+        ids = _validate_atoms(cv.atoms, natoms, 2, "periodic distance")
+        if ids[0] == ids[1]:
+            raise ValueError("periodic distance atoms must be distinct")
+        return dict(tag, kind="periodic_norm", atoms=ids, cell=_cell_descriptor(cv._geometry))
+    if type(cv) is _PeriodicBondDifferenceCV:
+        _check_unmodified(cv, _ORIG_PERIODIC_BOND_DIFF_METHODS, "periodic bond difference")
+        b0 = _validate_atoms(cv.bonds[0], natoms, 2, "periodic bond difference")
+        b1 = _validate_atoms(cv.bonds[1], natoms, 2, "periodic bond difference")
+        if b0[0] == b0[1] or b1[0] == b1[1]:
+            raise ValueError("periodic bond difference atoms must be distinct")
+        return dict(tag, kind="periodic_difference", bonds=b0 + b1, cell=_cell_descriptor(cv._geometry))
+    if type(cv) is cv_module.Angle:
+        ids = _validate_atoms(cv.atoms, natoms, 3, "angle")
+        if len(set(ids)) != 3:
+            raise ValueError("angle needs three distinct atoms")
+        return dict(tag, kind="angle", atoms=ids, cell=None)
+    if type(cv) is _PeriodicAngleCV:
+        _check_unmodified(cv, _ORIG_PERIODIC_ANGLE_METHODS, "periodic angle")
+        if hasattr(cv, "centroid_value_gradient_hessian"):
+            raise NotNative("custom periodic angle Hessian requires the Python path")
+        ids = _validate_atoms(cv.atoms, natoms, 3, "periodic angle")
+        if len(set(ids)) != 3:
+            raise ValueError("angle needs three distinct atoms")
+        return dict(tag, kind="angle", atoms=ids, cell=_cell_descriptor(cv._geometry))
+    if type(cv) is _DihedralCV:
+        _check_unmodified(cv, _ORIG_DIHEDRAL_METHODS, "dihedral")
+        ids = _validate_atoms(cv.atoms, natoms, 4, "dihedral")
+        if len(set(ids)) != 4:
+            raise ValueError("dihedral needs four distinct atoms")
+        return dict(tag, kind="dihedral", atoms=ids, cell=_cell_descriptor(cv._geometry))
     if type(cv) is cv_module.RPMDrateCoordinate:
         if type(cv.com) is not cv_module.COMDistance:
             raise NotNative("custom rate-coordinate COM requires the Python path")
@@ -207,7 +339,10 @@ def bias_descriptors(bias, dynamics, memo=None):
     if type(bias) is FluxMetricBias:
         if bias.beta != dynamics.beta or not np.array_equal(bias.masses, dynamics.masses):
             raise NotNative("flux metric masses/beta differ from the integrator")
-        return [{"kind": "flux", "cvs": [cv_descriptor(bias.cv, len(dynamics.masses), memo)]}]
+        descriptor = cv_descriptor(bias.cv, len(dynamics.masses), memo)
+        if descriptor.get("kind") == "dihedral":
+            raise NotNative("Dihedral has no analytic flux-metric HVP")
+        return [{"kind": "flux", "cvs": [descriptor]}]
     history_api = getattr(getattr(dynamics.integrator, "_native", None),
                           "NATIVE_HISTORY_BIAS_API", 0)
     if type(bias) is WallBias:
@@ -277,9 +412,7 @@ def _native_plan(dynamics, bias, cv, constraint, fragment_data, tolerance, recor
     if binding.natoms != len(dynamics.masses):
         raise ValueError("invalid native binding or atom count")
     native_constraint = None if constraint is None else cv_descriptor(constraint, len(dynamics.masses))
-    if constraint is not None and dynamics.fixed_atoms:
-        raise NotNative("fixed-atom RATTLE uses the Python constraint operator")
-    if constraint is not None and (getattr(constraint, "estimator", None) != "centroid" or bias is not None or fragment_data):
+    if constraint is not None and (getattr(constraint, "estimator", "centroid") != "centroid" or bias is not None or fragment_data):
         raise NotNative("combined constraints/biases require the Python path")
     fragments = []
     for indices, masses, total, reference in fragment_data:
@@ -569,6 +702,76 @@ def _endpoint_force(dynamics, q, force, bias=None):
     if dynamics.fixed_atoms:
         force[:, dynamics._fixed_indices, :] = 0.0
     return float(np.sum(result.energy)), bias_energy
+
+
+def _fast_python_constrained_supported(dynamics, bias, constraint, fragment_data, composed):
+    """Whether Python centroid RATTLE can reuse its endpoint PES force."""
+    if composed or constraint is None or bias is not None or fragment_data:
+        return False
+    from .dynamics import (Dynamics, CayleyIntegrator, _BLOCK_DYNAMICS_METHODS,
+                           _BLOCK_INTEGRATOR_METHODS)
+    from .propagation import _original_methods
+    from .workflows import rate as rate_wf, rate_constraints as rc
+    if (rate_wf.constrained_step is not rc.constrained_step
+            or rc.constrained_step.__module__ != "pyrpmd.workflows.rate_constraints"):
+        return False
+    if (type(dynamics) is not Dynamics or dynamics.bond_constraints
+            or type(dynamics.integrator) is not CayleyIntegrator
+            or not _original_methods(dynamics, _BLOCK_DYNAMICS_METHODS)
+            or not _original_methods(dynamics.integrator, _BLOCK_INTEGRATOR_METHODS)):
+        return False
+    return _stateless_provider(dynamics)
+
+
+def _fast_python_constrained_step(dynamics, state, surface, tolerance, force, force_valid, max_iterations=50):
+    """Centroid Cayley-RATTLE on live arrays with FSAL force reuse; caller owns rollback."""
+    from .dynamics import _state_clock
+    from .workflows.rate_constraints import _normal, project_momenta
+    step, time = _state_clock(state.step, state.time)
+    next_time = time + dynamics.dt
+    if not np.isfinite(next_time):
+        raise FloatingPointError("nonfinite integration clock")
+    q, p = state.q, state.p
+    m = dynamics.masses[:, None]
+    dt = dynamics.dt
+    integrator = dynamics.integrator
+    initial, g0, _ = _normal(surface, q, dynamics.masses)
+    if dynamics.fixed_atoms and np.any(g0[list(dynamics.fixed_atoms)] != 0):
+        raise ValueError("constrained surface gradients must exclude fixed atoms")
+    if abs(initial) > max(1e-8, 10 * tolerance):
+        raise ValueError("parent state is not on the dividing surface")
+    if not force_valid:
+        _endpoint_force(dynamics, q, force, None)
+    integrator.kick(p, force, 0.5 * dt)
+    integrator.free_step(q, p)
+    dynamics._project_fixed(q, p)
+    free = q.copy()
+    direction = g0 / m
+    lam = 0.0
+    for _ in range(max_iterations):
+        value, g, _ = _normal(surface, q, dynamics.masses)
+        if dynamics.fixed_atoms and np.any(g[list(dynamics.fixed_atoms)] != 0):
+            raise ValueError("constrained surface gradients must exclude fixed atoms")
+        if abs(value) < tolerance:
+            break
+        derivative = float(np.sum(g * direction))
+        if abs(derivative) < 1e-25:
+            raise RuntimeError("RATTLE old/new normals became orthogonal")
+        lam -= value / derivative
+        q[:] = free + lam * direction[None]
+    else:
+        raise RuntimeError(
+            "Cayley-RATTLE constraint failed to converge; reduce timestep"
+        )
+    p += lam / dt * g0[None]
+    energies = _endpoint_force(dynamics, q, force, None)
+    integrator.kick(p, force, 0.5 * dt)
+    project_momenta(p, q, surface, dynamics.masses)
+    dynamics._project_fixed(q, p)
+    if not np.isfinite(q).all() or not np.isfinite(p).all():
+        raise FloatingPointError("nonfinite parent state")
+    state.step, state.time = step + 1, next_time
+    return energies
 
 
 def _fast_python_step(dynamics, state, force, force_valid, bias=None):
@@ -949,8 +1152,10 @@ def propagate_block(dynamics, state, steps, *, bias=None, cv=None, constraint=No
     elif steps:
         cache = {}
         fast = _fast_python_step_supported(dynamics, bias, constraint, fragment_data, composed)
-        reuse = fast and bool(reuse_forces)
-        force = np.empty_like(state.q) if fast else None
+        fast_constrained = (not fast) and _fast_python_constrained_supported(
+            dynamics, bias, constraint, fragment_data, composed)
+        reuse = (fast or fast_constrained) and bool(reuse_forces)
+        force = np.empty_like(state.q) if (fast or fast_constrained) else None
         force_valid = False
         if _force_cache is not None:
             if (reuse and _force_cache.get("valid")
@@ -988,6 +1193,10 @@ def propagate_block(dynamics, state, steps, *, bias=None, cv=None, constraint=No
                 potential = bias_energy = None
                 if fast:
                     potential, bias_energy = _fast_python_step(dynamics, state, force, force_valid, bias)
+                    force_valid = reuse
+                elif fast_constrained:
+                    potential, bias_energy = _fast_python_constrained_step(
+                        dynamics, state, constraint, constraint_tolerance, force, force_valid)
                     force_valid = reuse
                 elif composed:
                     dynamics._composition.step(state, bias, fragment_data, cache=cache, backend=backend)
