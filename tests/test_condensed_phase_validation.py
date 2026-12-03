@@ -9,10 +9,42 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 MODEL_PATH = ROOT / "benchmarks" / "condensed_phase"
-sys.path.insert(0, str(MODEL_PATH))
-from models import HarmonicCrystal, LennardJonesSolid, build_lj, fcc, piglet_parameters
-from validate import finite_bead_crystal, gaussian_estimator_moments, save_csv, save_provenance, load_csv
-sys.path.pop(0)
+
+
+def _load_condensed_phase_benchmarks():
+    models_spec = importlib.util.spec_from_file_location(
+        "_pyrpmd_condensed_phase_models", MODEL_PATH / "models.py"
+    )
+    models_mod = importlib.util.module_from_spec(models_spec)
+    models_spec.loader.exec_module(models_mod)
+
+    validate_spec = importlib.util.spec_from_file_location(
+        "_pyrpmd_condensed_phase_validate", MODEL_PATH / "validate.py"
+    )
+    validate_mod = importlib.util.module_from_spec(validate_spec)
+    previous = sys.modules.get("models")
+    sys.modules["models"] = models_mod
+    try:
+        validate_spec.loader.exec_module(validate_mod)
+    finally:
+        if previous is None:
+            sys.modules.pop("models", None)
+        else:
+            sys.modules["models"] = previous
+    return models_mod, validate_mod
+
+
+_models_mod, _validate_mod = _load_condensed_phase_benchmarks()
+HarmonicCrystal = _models_mod.HarmonicCrystal
+LennardJonesSolid = _models_mod.LennardJonesSolid
+build_lj = _models_mod.build_lj
+fcc = _models_mod.fcc
+piglet_parameters = _models_mod.piglet_parameters
+finite_bead_crystal = _validate_mod.finite_bead_crystal
+gaussian_estimator_moments = _validate_mod.gaussian_estimator_moments
+save_csv = _validate_mod.save_csv
+save_provenance = _validate_mod.save_provenance
+load_csv = _validate_mod.load_csv
 
 
 def test_coupled_crystal_force_and_full_cell_derivative():
@@ -129,7 +161,7 @@ def test_resume_requires_matching_source_protocol_and_raw_identity(tmp_path):
 
 
 def test_numerical_identity_ignores_source_line_shifts_but_detects_physics_edits(monkeypatch):
-    import validate
+    validate = _validate_mod
     source_path=Path(validate.__file__).resolve()
     source=source_path.read_text()
     baseline=validate.numerical_source_identity()

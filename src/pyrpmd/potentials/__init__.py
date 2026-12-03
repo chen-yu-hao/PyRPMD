@@ -518,7 +518,11 @@ def _make_potential(config, system=None):
         _validate_live_periodic(config.potential, cell, pbc)
         return config
     if hasattr(config, "evaluate"):
-        if not periodic or isinstance(config, PythonPotential):
+        if (
+            not periodic
+            or isinstance(config, PythonPotential)
+            or (type(config) is FreePotential and "evaluate" not in config.__dict__)
+        ):
             return config
         metadata = getattr(config, "metadata", {})
         if metadata.get("supports_pbc") is True:

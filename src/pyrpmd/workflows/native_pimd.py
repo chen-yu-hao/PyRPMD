@@ -277,6 +277,13 @@ def _native_potential(provider, *, natoms=None, cell=None, allow_python=False):
         return provider, False
     if callable(getattr(provider, "native_binding", None)):
         probe_natoms = natoms if natoms is not None else getattr(provider, "_native_natoms", None)
+        if cell is not None and not allow_python:
+            try:
+                mol_binding = resolve_native_binding(provider, probe_natoms, cell=None)
+            except (NativeUnavailableError, TypeError, ValueError):
+                mol_binding = None
+            if mol_binding is not None:
+                raise ValueError("molecular native PES bindings do not carry cell/virial data")
         try:
             binding = resolve_native_binding(provider, probe_natoms, cell=cell)
         except (NativeUnavailableError, TypeError, ValueError):

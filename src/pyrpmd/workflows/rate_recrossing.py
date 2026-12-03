@@ -323,6 +323,11 @@ def _child_task(task):
             weight = sign * velocity / fs
             initial = dyn.energy(state)
             if child_dynamics == "rpmd":
+                child_backend = (
+                    block_backend
+                    if block_backend is not None
+                    else (None if dyn.can_fuse(observe=surface) else "python")
+                )
                 completed = 0
                 while completed < nsteps:
                     count = min(dyn.block_steps, 4096, nsteps - completed)
@@ -332,7 +337,7 @@ def _child_task(task):
                     block = dyn.propagate_block(
                         state, count, cv=surface, check_energy=True,
                         record_energy=False,
-                        backend=block_backend,
+                        backend=child_backend,
                     )
                     numerator[completed:completed + count] += weight * (block.values[:, 0] > 0)
                     completed += count

@@ -157,12 +157,22 @@ def resolve_sampling(d, runtime, *, selected, materials, native_pimd):
                 fallback = "cuda" if kind in ("torch", "jaxpip") else "cpu"
                 params = potential_spec.get("params")
                 param_device = params.get("device", fallback) if isinstance(params, Mapping) else fallback
-                default_device = potential_spec.get("device", param_device)
+                raw_dev = potential_spec.get("device", param_device)
+                default_device = str(raw_dev) if raw_dev is not None else "cpu"
+            else:
+                inner = getattr(potential_spec, "potential", potential_spec)
+                live_dev = getattr(potential_spec, "device", None)
+                if live_dev is None:
+                    live_dev = getattr(inner, "device", None)
+                if live_dev is not None:
+                    default_device = str(live_dev)
             sampling.setdefault("device", default_device if isinstance(default_device, str) else "cpu")
             sampling.setdefault("normal_mode_layout", "rfft")
         if native_pimd and sampling["thermostat"] == "nhc" and sampler is not None:
             from .workflows.native_pimd import sampling_splitting
-            sampler = sampling_splitting(integrator, "nhc", d.get("barostat", {}).get("mode", "none"))
+            baro = d.get("barostat") if isinstance(d.get("barostat"), Mapping) else {}
+            bmode = baro.get("mode", baro.get("method", "none"))
+            sampler = sampling_splitting(integrator, "nhc", bmode)
         expected_sampler = sampler if native_pimd or sampling["thermostat"] == "pile-l" else integrator + "-" + sampling["thermostat"]
         if method == "steered":
             expected_sampler = "steered-symmetric"
@@ -320,6 +330,8 @@ def resolve_parallel(d, potential):
         and parallel["trajectory_workers"] != parallel["trajectory_groups"]
     ):
         raise InputError("trajectory_workers and trajectory_groups disagree")
+    from .potentials import _LivePotentialSpec
+
     # 'mode' names per-trajectory work; backend names task transport.
     parallel.setdefault("bead_workers", 1)
     parallel.setdefault(
@@ -327,7 +339,8 @@ def resolve_parallel(d, potential):
         (
             "gpu"
             if (str(potential.get("device", "")).startswith("cuda")
-                and d.get("sampling", {}).get("engine") != "torch")
+                and d.get("sampling", {}).get("engine") != "torch"
+                and not isinstance(potential, _LivePotentialSpec))
             else ("bead" if parallel["bead_workers"] > 1 else "serial")
         ),
     )

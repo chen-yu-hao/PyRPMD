@@ -105,6 +105,21 @@ class WindingMoments:
     second_moment: np.ndarray
 
 
+_TRI_I = (0, 0, 0, 1, 1, 2)
+_TRI_J = (0, 1, 2, 1, 2, 2)
+
+
+def _expand_sym3(tri):
+    out = np.empty((tri.shape[0], 3, 3), dtype=np.float64)
+    out[:, 0, 0] = tri[:, 0]
+    out[:, 0, 1] = out[:, 1, 0] = tri[:, 1]
+    out[:, 0, 2] = out[:, 2, 0] = tri[:, 2]
+    out[:, 1, 1] = tri[:, 3]
+    out[:, 1, 2] = out[:, 2, 1] = tri[:, 4]
+    out[:, 2, 2] = tri[:, 5]
+    return out
+
+
 class _LatticePlan:
     """One k-dimensional periodic subspace, in dimensionless coordinates."""
 
@@ -163,8 +178,8 @@ class _LatticePlan:
         if self.representation == "direct":
             self.vectors = np.ascontiguousarray(self.indices @ self._scaled_basis)
             self._vec_sq = np.ascontiguousarray(np.sum(self.vectors * self.vectors, axis=1))
-            self._vec_outer = np.ascontiguousarray(
-                (self.vectors[:, :, None] * self.vectors[:, None, :]).reshape(self.terms, 9)
+            self._vec_outer_tri = np.ascontiguousarray(
+                self.vectors[:, _TRI_I] * self.vectors[:, _TRI_J]
             )
             self._n_1d = np.arange(-cutoff, cutoff + 1, dtype=np.float64) if self.k == 1 else None
         elif cutoff:
@@ -176,9 +191,8 @@ class _LatticePlan:
             self._pos_indices = np.ascontiguousarray(self.indices[mid + 1:])
             self._pos_vectors = np.ascontiguousarray(self.vectors[mid + 1:])
             self._pos_w2 = np.ascontiguousarray(2.0 * self.weights[mid + 1:])
-            self._pos_w2_outer = np.ascontiguousarray(
-                (self._pos_vectors[:, :, None] * self._pos_vectors[:, None, :]).reshape(mid, 9)
-                * self._pos_w2[:, None]
+            self._pos_w2_outer_tri = np.ascontiguousarray(
+                self._pos_vectors[:, _TRI_I] * self._pos_vectors[:, _TRI_J] * self._pos_w2[:, None]
             )
             self._pos_w2_vec = np.ascontiguousarray(self._pos_vectors * self._pos_w2[:, None])
             if self.k == 1:
@@ -300,13 +314,15 @@ class _LatticePlan:
                 weights = np.exp(-(exponent - offset[:, None]))
                 total = weights.sum(axis=1)
                 weights /= total[:, None]
-                v_mean = weights @ self.vectors
+                v_mean = np.einsum("bt,tj->bj", weights, self.vectors, optimize=False)
                 parallel_mean = r0 + v_mean
-                v_second = (weights @ self._vec_outer).reshape(-1, 3, 3)
+                v_second = _expand_sym3(
+                    np.einsum("bt,tj->bj", weights, self._vec_outer_tri, optimize=False)
+                )
+                cross = r0[:, :, None] * v_mean[:, None, :]
                 parallel_second = (
                     r0[:, :, None] * r0[:, None, :]
-                    + r0[:, :, None] * v_mean[:, None, :]
-                    + v_mean[:, :, None] * r0[:, None, :]
+                    + (cross + cross.swapaxes(1, 2))
                     + v_second
                 )
                 logarithm = -offset + np.log(total)
@@ -317,15 +333,20 @@ class _LatticePlan:
             else:
                 phase = (2.0 * math.pi) * (t @ self._pos_indices.T)
                 c = np.cos(phase)
-                denominator = 1.0 + c @ self._pos_w2
+                denominator = 1.0 + np.einsum("bt,t->b", c, self._pos_w2, optimize=False)
                 if not np.isfinite(denominator).all() or np.any(denominator <= 0):
                     raise ValueError("reciprocal winding kernel lost its positive denominator")
                 s = np.sin(phase)
                 inv_denom = 1.0 / denominator
-                parallel_mean = (s @ self._pos_w2_vec) * inv_denom[:, None]
+                parallel_mean = (
+                    np.einsum("bt,tj->bj", s, self._pos_w2_vec, optimize=False)
+                    * inv_denom[:, None]
+                )
                 parallel_second = (
                     0.5 * self.projector
-                    - (c @ self._pos_w2_outer).reshape(-1, 3, 3) * inv_denom[:, None, None]
+                    - _expand_sym3(
+                        np.einsum("bt,tj->bj", c, self._pos_w2_outer_tri, optimize=False)
+                    ) * inv_denom[:, None, None]
                 )
                 logarithm = self.log_prefactor + np.log(denominator)
             if has_perp:

@@ -166,7 +166,9 @@ def _validate_runtime(runtime, options):
     device = runtime.get("device")
     cuda = isinstance(device, str) and re.fullmatch(r"cuda:[0-9]+", device) is not None
     if (set(runtime) != required | ({"cuda_device"} if cuda else set())
-            or runtime.get("dtype") != options["dtype"] or (device != "cpu" and not cuda)
+            or runtime.get("dtype") not in _DTYPES
+            or ("dtype" in options and runtime.get("dtype") != options["dtype"])
+            or (device != "cpu" and not cuda)
             or runtime.get("normal_mode_layout") != options["normal_mode_layout"]
             or runtime.get("deterministic_algorithms") is not True
             or any(not isinstance(runtime.get(key), str) or not runtime[key]

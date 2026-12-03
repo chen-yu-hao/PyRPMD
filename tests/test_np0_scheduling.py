@@ -79,20 +79,39 @@ def test_materials_andersen_blocks_are_e0_and_bound_native_calls(
 
 
 def test_materials_periodic_cell_keeps_step_path(tmp_path, monkeypatch):
+    # Fixed-cell periodic Andersen now fuses natively and matches the step-by-step path.
     config = _materials_config(andersen_interval=7)
     config["task"] = "pimd"
     config["potential"] = {"provider": "free"}
     config["sampling"]["production_steps"] = 10
     config["sampling"]["equilibration_steps"] = 0
-    task = _materials_task(
-        config, tmp_path / "periodic", cell=np.eye(3) * 20.0, pbc=(True, True, True)
+    cell = np.eye(3) * 20.0
+    pbc = (True, True, True)
+    with monkeypatch.context() as patch:
+        patch.setattr(Dynamics, "can_fuse", lambda self, **kwargs: False)
+        reference = _sample_replica(
+            _materials_task(copy.deepcopy(config), tmp_path / "periodic_ref", cell=cell, pbc=pbc)
+        )
+    actual = _sample_replica(
+        _materials_task(copy.deepcopy(config), tmp_path / "periodic_nat", cell=cell, pbc=pbc)
     )
+    assert actual["elapsed"] == 10
+    assert actual["propagation"]["sampling"]["native_steps"] == 10
+    for key in ("q", "p"):
+        np.testing.assert_allclose(
+            getattr(actual["state"], key), getattr(reference["state"], key), rtol=1e-13, atol=1e-13
+        )
+
+    # Barostatted (NPT) periodic cells retain the step path.
+    npt_config = copy.deepcopy(config)
+    npt_config["barostat"] = {"method": "bzp", "pressure": "1 bar"}
+    npt_task = _materials_task(npt_config, tmp_path / "periodic_npt", cell=cell, pbc=pbc)
 
     def unexpected_block(*args, **kwargs):
-        raise AssertionError("periodic materials must keep the step path")
+        raise AssertionError("barostatted periodic materials must keep the step path")
 
     monkeypatch.setattr(Dynamics, "propagate_block", unexpected_block)
-    result = _sample_replica(task)
+    result = _sample_replica(npt_task)
     assert result["elapsed"] == 10
 
 

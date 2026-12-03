@@ -190,7 +190,10 @@ def _torch_info(data):
     runtime = _json(data, "runtime")
     if runtime.get("normal_mode_layout") not in ("rfft", "rpmdrate"):
         raise CheckpointError("Invalid Torch PIMD normal-mode layout")
+    if runtime.get("dtype") not in ("float32", "float64"):
+        raise CheckpointError("Invalid Torch PIMD dtype")
     runtime = _validate_runtime(runtime, {"device": runtime.get("device"),
+                                         "dtype": runtime.get("dtype"),
                                          "normal_mode_layout": runtime.get("normal_mode_layout")})
     for name in ("rng_sampling", "rng_production"):
         value = data[name]

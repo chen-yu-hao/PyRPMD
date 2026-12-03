@@ -120,7 +120,13 @@ def test_mobile_constraint_with_fixed_substrate_retains_python_fallback(native_l
     reference, _ = _system(CompiledPotential(native_library), native=False)
     reference.propagate_block(expected, 3, constraint=constraint, backend="python")
     result = dynamics.propagate_block(actual, 3, constraint=constraint, backend="auto")
-    assert result.backend == "python"
+    assert result.backend == "native"
     _assert_fixed(dynamics, actual)
     np.testing.assert_allclose(actual.q, expected.q, atol=3e-13, rtol=3e-13)
     np.testing.assert_allclose(actual.p, expected.p, atol=5e-12, rtol=5e-13)
+
+    # A constraint whose gradient touches a fixed substrate atom must still be rejected.
+    fixed_constraint = Cartesian(0, "x")
+    bad_dyn, bad_state = _system(CompiledPotential(native_library))
+    with pytest.raises(RuntimeError, match="fixed"):
+        bad_dyn.propagate_block(bad_state, 1, constraint=fixed_constraint, backend="native")

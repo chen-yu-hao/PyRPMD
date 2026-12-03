@@ -1081,3 +1081,77 @@ def test_slotted_custom_potential_fingerprint_distinguishes_slot_state():
     assert fp1 == fingerprint(scientific_config({"task": "pimd", "potential": s1}), sys_h2)
     assert fp1 != fingerprint({"task": "pimd", "potential": s3}, sys_h2)
     assert fp1 != fingerprint({"task": "pimd", "potential": s4}, sys_h2)
+
+
+def test_live_cuda_potential_device_inference_and_serial_parallel_default():
+    """Cross-branch regression: JobSpec.resolve() preserves live potential device for
+    sampling.engine='torch' and does not auto-default parallel.mode='gpu' for live potentials.
+    """
+    class _FakeCudaTorchPotential(Potential):
+        metadata = {"provider": "torch", "batch_independent": True}
+        device = "cuda:0"
+
+        def evaluate(self, positions):
+            q = np.asarray(positions, dtype=np.float64)
+            return PESResult(0.5 * np.sum(q * q, axis=(1, 2)), -q)
+
+    live_cuda = _FakeCudaTorchPotential()
+
+    # 1. task="pimd", sampling.engine="torch" without explicit sampling.device
+    pimd_job = {
+        "task": "pimd",
+        "temperature": "300 K",
+        "beads": 2,
+        "seed": 11,
+        "system": _h2_system_dict(),
+        "potential": live_cuda,
+        "dynamics": {"timestep": "0.1 fs", "integrator": "cayley-bcb"},
+        "sampling": {
+            "engine": "torch",
+            "dtype": "float32",
+            "thermostat": "pile-l",
+            "equilibration_steps": 2,
+            "production_steps": 6,
+            "sample_interval": 2,
+            "replicas": 1,
+        },
+    }
+    cfg_pimd, _ = JobSpec.from_mapping(pimd_job).resolve()
+    assert cfg_pimd["sampling"]["device"] == "cuda:0"
+    assert cfg_pimd["parallel"]["mode"] == "serial"
+
+    # 2. Non-torch engine task (path_sampling) with live CUDA potential defaults to serial
+    ps_job = {
+        "task": "path_sampling",
+        "temperature": "300 K",
+        "beads": 1,
+        "seed": 13,
+        "system": {
+            "symbols": ["H"],
+            "masses": [1.0],
+            "geometry": [[-0.3, 0.0, 0.0]],
+            "geometry_unit": "bohr",
+        },
+        "potential": live_cuda,
+        "dynamics": {"timestep": "0.04 au", "native": False},
+        "cvs": [{"name": "x", "kind": "cartesian", "atom": 0, "axis": "x"}],
+        "path_sampling": {
+            "method": "retis",
+            "cv": "x",
+            "basin_a": -1.0,
+            "basin_b": 1.0,
+            "interfaces": [-1.0, -0.5],
+            "samples": 4,
+            "burn_in": 1,
+            "max_path_steps": 100,
+            "seeds": [{"q": [[-0.3, 0.0, 0.0]], "p": [[1.4, 0.0, 0.0]]}] * 2,
+            "minus_seed": {"q": [[-1.1, 0.0, 0.0]], "p": [[-0.7, 0.0, 0.0]]},
+        },
+    }
+    cfg_ps, _ = JobSpec.from_mapping(ps_job).resolve()
+    assert cfg_ps["parallel"]["mode"] == "serial"
+    assert cfg_ps["parallel"]["backend"] == "serial"
+
+    # 3. Explicit parallel.mode="gpu" with a live potential must still be rejected
+    with pytest.raises(InputError, match="serial"):
+        JobSpec.from_mapping({**ps_job, "parallel": {"mode": "gpu"}}).resolve()

@@ -64,7 +64,8 @@ def test_explicit_definition_checks_saddle_without_refining_or_inferring_channel
     assert result["ts_action"] == "validate"
     assert not result["refinement_performed"]
     assert "refinement" not in result and "trace_endpoints" not in result
-    assert provider.evaluate.call_count >= 1 + 2 * geometry.size
+    evaluated_frames = sum(len(call.args[0]) for call in provider.evaluate.call_args_list)
+    assert evaluated_frames >= 1 + 2 * geometry.size
     np.testing.assert_array_equal(result["transition_state"], geometry)
     np.testing.assert_array_equal(system.geometry, geometry)
     assert job == original
