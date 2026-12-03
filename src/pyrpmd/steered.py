@@ -19,19 +19,73 @@ adequate work-distribution overlap remain the caller's scientific obligation.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import copy
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
 
 import numpy as np
 from scipy.optimize import brentq
-from scipy.special import expit, log_expit, logsumexp
+from scipy.special import expit, log_expit
 
+from .block_propagation import _stateless_provider
 from .checkpoint import load_checkpoint, save_metadata_npz
-from .dynamics import Dynamics, State
+from .dynamics import (
+    CayleyIntegrator,
+    Dynamics,
+    State,
+    _BLOCK_DYNAMICS_METHODS,
+    _BLOCK_INTEGRATOR_METHODS,
+)
 from .io import jsonable
+from .opes import _logsumexp as logsumexp
+from .potentials import builtin as _builtin_potentials
+from .potentials.base import Potential as _BasePotential, evaluate_checked
+from .propagation import _original_methods
+from .sampling_block import _ring_energy_from_potential
 from .validation import checked_integer, finite_real
+from .ves import _is_trusted_centroid_cv
+from .workflows.biased_sampling import _copy_rng_state
+
+_BUILTIN_EVALUATE = {
+    cls: cls.evaluate
+    for cls in vars(_builtin_potentials).values()
+    if (isinstance(cls, type)
+        and issubclass(cls, _BasePotential)
+        and cls.__module__ == _builtin_potentials.__name__
+        and not cls.__name__.startswith("_"))
+}
+
+
+def _resolved_potential_identity(dynamics):
+    """Return explicit potential_identity, or derive one for unmodified built-ins / .identity providers."""
+    if dynamics.potential_identity is not None:
+        return dynamics.potential_identity
+    pot = dynamics.potential
+    explicit = getattr(pot, "identity", None)
+    if isinstance(explicit, str) and explicit.strip():
+        return explicit
+    meta = getattr(pot, "metadata", None)
+    if isinstance(meta, Mapping) and meta.get("identity"):
+        return str(meta["identity"])
+    cls = type(pot)
+    expected_eval = _BUILTIN_EVALUATE.get(cls)
+    if (expected_eval is not None
+            and "evaluate" not in pot.__dict__
+            and cls.evaluate is expected_eval):
+        params = {
+            k: v for k, v in vars(pot).items()
+            if not k.startswith("_") and not callable(v)
+        }
+        try:
+            return "builtin:" + cls.__name__ + ":" + json.dumps(
+                jsonable(params), sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+        except Exception:
+            return None
+    return None
 
 
 def _array(value, name, *, ndim=None):
@@ -276,6 +330,14 @@ class SteeredBias:
         return self._center.copy()
 
     def physical_energy(self, values, *, center=None):
+        if isinstance(values, np.ndarray) and values.dtype == np.float64 and values.ndim == 1:
+            if values.shape != (self.dimension,) or not np.isfinite(values).all():
+                raise ValueError("CV values must end with the steering dimension")
+            c = self._center if center is None else _array(center, "center", ndim=1)
+            if c.shape != (self.dimension,):
+                raise ValueError("center must contain one value per CV")
+            delta = values - c
+            return float(0.5 * (delta @ self.stiffness @ delta))
         values = _array(values, "CV values")
         if values.shape[-1:] != (self.dimension,):
             raise ValueError("CV values must end with the steering dimension")
@@ -285,17 +347,28 @@ class SteeredBias:
         delta = values - center
         return 0.5 * np.einsum("...i,ij,...j->...", delta, self.stiffness, delta)
 
+    def _energy_force_from_geometry(self, nbeads, shape, value, jacobian):
+        delta = value - self._center
+        kdelta = self.stiffness @ delta
+        energy = nbeads * 0.5 * float(delta @ kdelta)
+        if _is_trusted_centroid_cv(self.cv):
+            if self.dimension == 1:
+                fc = (-nbeads * float(kdelta[0])) * jacobian[0, 0]
+            else:
+                fc = -nbeads * np.tensordot(kdelta, jacobian[:, 0], axes=([0], [0]))
+            return energy, np.broadcast_to(fc, shape).copy()
+        return energy, -nbeads * np.einsum("d,dpnc->pnc", kdelta, jacobian)
+
     def energy_force(self, q):
-        q = _array(q, "coordinates", ndim=3)
+        if not (isinstance(q, np.ndarray) and q.dtype == np.float64 and q.ndim == 3 and q.size and np.isfinite(q).all()):
+            q = _array(q, "coordinates", ndim=3)
         if q.shape[-1] != 3:
             raise ValueError("coordinates must have shape [P,N,3]")
         result = self.cv.value_and_jacobian(q)
         value, jacobian = _array(result.value, "CV values"), _array(result.jacobian, "CV Jacobian")
         if value.shape != (self.dimension,) or jacobian.shape != (self.dimension,) + q.shape:
             raise ValueError("CV contract requires value[D] and jacobian[D,P,N,3]")
-        delta = value - self._center
-        return (len(q) * 0.5 * float(delta @ self.stiffness @ delta),
-                -len(q) * np.einsum("d,dpnc->pnc", self.stiffness @ delta, jacobian))
+        return self._energy_force_from_geometry(len(q), q.shape, value, jacobian)
 
 
 class SteeredMD:
@@ -346,6 +419,43 @@ class SteeredMD:
         self._initial_clock = (self.state.step, self.state.time)
         self._records = [self._record(0.0, 0.0, 0.0)]
         self._identity = self._current_identity()
+        # Reusable scratch/FSAL buffers to avoid per-step allocation and achieve 1.0 PES/step.
+        self._inv_2m = 1.0 / (2.0 * dynamics.masses[None, :, None])
+        self._bath_c = math.exp(-0.5 * gamma * dynamics.dt) if thermostat == "langevin" else 1.0
+        self._bath_scale = (
+            np.sqrt((-math.expm1(-gamma * dynamics.dt)) * dynamics.nbeads
+                    * dynamics.masses[None, :, None] / dynamics.beta)
+            if thermostat == "langevin" else None
+        )
+        self._backup_q = np.empty_like(self.state.q)
+        self._backup_p = np.empty_like(self.state.p)
+        self._trial_q = np.empty_like(self.state.q)
+        self._trial_p = np.empty_like(self.state.p)
+        self._cached_q = np.empty_like(self.state.q)
+        self._pot_f = np.empty_like(self.state.q)
+        self._pot_f2 = np.empty_like(self.state.q)
+        self._force_buf = np.empty_like(self.state.q)
+        self._pot_e = np.nan
+        self._pot_valid = False
+        self._cv_val = None
+        self._cv_jac = None
+
+    def _invalidate_cache(self):
+        self._pot_valid = False
+        self._cv_val = None
+        self._cv_jac = None
+
+    def _fsal_eligible(self):
+        dyn = self.dynamics
+        kernel = dyn.integrator
+        return (
+            type(dyn) is Dynamics
+            and type(kernel) is CayleyIntegrator
+            and type(self.bias) is SteeredBias
+            and _original_methods(dyn, _BLOCK_DYNAMICS_METHODS)
+            and _original_methods(kernel, _BLOCK_INTEGRATOR_METHODS)
+            and _stateless_provider(dyn)
+        )
 
     def _current_identity(self):
         if self.cv_identity is None:
@@ -355,12 +465,17 @@ class SteeredMD:
         else:
             cv = {"explicit_cv_identity": self.cv_identity, "dimension": self.bias.dimension,
                   "units": self.bias.cv.units, "periods": self.bias.cv.periods}
-        return _json({"algorithm": "symmetric_steering_shadow_work_v1",
-                      "dynamics": self.dynamics.operator_state_dict()["composition"]["identity"],
-                      "cv": cv, "centers": self.bias.centers, "stiffness": self.bias.stiffness,
-                      "thermostat": self.thermostat, "gamma": self.gamma,
-                      "equilibration_steps": self.equilibration_steps,
-                      "initial_equilibrium": self.initial_equilibrium})
+        ident = {"algorithm": "symmetric_steering_shadow_work_v1",
+                 "dynamics": self.dynamics.operator_state_dict()["composition"]["identity"],
+                 "cv": cv, "centers": self.bias.centers, "stiffness": self.bias.stiffness,
+                 "thermostat": self.thermostat, "gamma": self.gamma,
+                 "equilibration_steps": self.equilibration_steps,
+                 "initial_equilibrium": self.initial_equilibrium}
+        if self.dynamics.potential_identity is None:
+            auto_id = _resolved_potential_identity(self.dynamics)
+            if auto_id is not None:
+                ident["auto_potential_identity"] = auto_id
+        return _json(ident)
 
     @property
     def fingerprint(self):
@@ -371,74 +486,203 @@ class SteeredMD:
     def complete(self):
         return self.elapsed == len(self.bias.centers) - 1
 
-    def _record(self, protocol, shadow, heat):
-        values = _array(self.bias.cv.value(self.state.q), "CV values", ndim=1)
+    def _record(self, protocol, shadow, heat, *, value=None):
+        if value is None:
+            values = _array(self.bias.cv.value(self.state.q), "CV values", ndim=1)
+        else:
+            values = value
         if values.shape != (self.bias.dimension,):
             raise ValueError("CV value must have shape [D]")
         return [self.state.time, *values, protocol, shadow, heat]
 
     def _kinetic(self):
-        return float(np.sum(self.state.p**2 / (2 * self.dynamics.masses[None, :, None])) /
+        return float(np.sum(self.state.p * self.state.p * self._inv_2m) /
                      self.dynamics.nbeads)
 
     def _bath(self):
         if self.thermostat == "none":
             return 0.0
         before = self._kinetic()
-        c = np.exp(-0.5 * self.gamma * self.dynamics.dt)
-        variance = -np.expm1(-self.gamma * self.dynamics.dt)
-        self.state.p[:] = c * self.state.p + np.sqrt(
-            variance * self.dynamics.nbeads * self.dynamics.masses[None, :, None] / self.dynamics.beta
-        ) * self.dynamics.rng.normal(size=self.state.p.shape)
+        self.state.p[:] = self._bath_c * self.state.p + self._bath_scale * self.dynamics.rng.normal(
+            size=self.state.p.shape
+        )
         if self.dynamics.fixed_atoms:
             self.state.p[:, self.dynamics._fixed_indices] = 0.0
         return self._kinetic() - before
 
-    def _switch(self, center):
-        value = self.bias.cv.value(self.state.q)
-        work = float(self.bias.physical_energy(value, center=center) - self.bias.physical_energy(value))
+    def _switch(self, center, *, value=None):
+        val = self.bias.cv.value(self.state.q) if value is None else value
+        work = float(self.bias.physical_energy(val, center=center) - self.bias.physical_energy(val))
         self.bias._center = np.array(center, copy=True)
         return work
+
+    def _ensure_cached_endpoint(self, q):
+        if not (self._pot_valid and np.array_equal(q, self._cached_q)):
+            res = evaluate_checked(self.dynamics.potential, q)
+            self._pot_e = float(np.sum(res.energy))
+            np.copyto(self._pot_f, res.forces)
+            geom = self.bias.cv.value_and_jacobian(q)
+            val = _array(geom.value, "CV values")
+            jac = _array(geom.jacobian, "CV Jacobian")
+            if val.shape != (self.bias.dimension,) or jac.shape != (self.bias.dimension,) + q.shape:
+                raise ValueError("CV contract requires value[D] and jacobian[D,P,N,3]")
+            self._cv_val = val
+            self._cv_jac = jac
+            np.copyto(self._cached_q, q)
+            self._pot_valid = True
+
+    def _fsal_nve_step(self):
+        """Run one NVE step of self.dynamics with self.bias using FSAL (1.0 PES/step).
+
+        Returns (before_energy_per_bead, after_energy_per_bead, trial_q, trial_p,
+                 next_time, pot_e2, cv_val2, cv_jac2).
+        Does not mutate self.state until caller commits or rejects.
+        """
+        dyn = self.dynamics
+        kernel = dyn.integrator
+        state = self.state
+        dyn._check_parameters()
+        next_time = state.time + dyn.dt
+        if not math.isfinite(next_time):
+            raise FloatingPointError("nonfinite integration clock")
+        np.copyto(self._trial_q, state.q)
+        np.copyto(self._trial_p, state.p)
+        kernel._check(self._trial_q, self._trial_p)
+        dyn._check_fixed(self._trial_q, self._trial_p)
+        self._ensure_cached_endpoint(self._trial_q)
+        be1, bf1 = self.bias._energy_force_from_geometry(
+            dyn.nbeads, self._trial_q.shape, self._cv_val, self._cv_jac
+        )
+        if np.shape(bf1) != self._trial_q.shape or not np.isfinite(bf1).all():
+            raise ValueError("bias returned invalid forces")
+        before = _ring_energy_from_potential(
+            dyn, self._trial_q, self._trial_p, self._pot_e, be1
+        ) / dyn.nbeads
+        np.add(self._pot_f, bf1, out=self._force_buf)
+        has_fixed = bool(dyn.fixed_atoms)
+        if has_fixed:
+            self._force_buf[:, dyn._fixed_indices, :] = 0.0
+        h = 0.5 * dyn.dt
+        kernel.kick(self._trial_p, self._force_buf, h)
+        if has_fixed:
+            dyn._project_fixed(self._trial_q, self._trial_p)
+        kernel.free_step(self._trial_q, self._trial_p)
+        if has_fixed:
+            dyn._project_fixed(self._trial_q, self._trial_p)
+        res2 = evaluate_checked(dyn.potential, self._trial_q)
+        pot_e2 = float(np.sum(res2.energy))
+        np.copyto(self._pot_f2, res2.forces)
+        geom2 = self.bias.cv.value_and_jacobian(self._trial_q)
+        cv_val2 = _array(geom2.value, "CV values")
+        cv_jac2 = _array(geom2.jacobian, "CV Jacobian")
+        if cv_val2.shape != (self.bias.dimension,) or cv_jac2.shape != (self.bias.dimension,) + self._trial_q.shape:
+            raise ValueError("CV contract requires value[D] and jacobian[D,P,N,3]")
+        be2, bf2 = self.bias._energy_force_from_geometry(
+            dyn.nbeads, self._trial_q.shape, cv_val2, cv_jac2
+        )
+        if np.shape(bf2) != self._trial_q.shape or not np.isfinite(bf2).all():
+            raise ValueError("bias returned invalid forces")
+        np.add(self._pot_f2, bf2, out=self._force_buf)
+        if has_fixed:
+            self._force_buf[:, dyn._fixed_indices, :] = 0.0
+        kernel.kick(self._trial_p, self._force_buf, h)
+        if has_fixed:
+            dyn._project_fixed(self._trial_q, self._trial_p)
+        if not np.isfinite(self._trial_q).all() or not np.isfinite(self._trial_p).all():
+            raise FloatingPointError("nonfinite integration state")
+        after = _ring_energy_from_potential(
+            dyn, self._trial_q, self._trial_p, pot_e2, be2
+        ) / dyn.nbeads
+        return before, after, next_time, pot_e2, cv_val2, cv_jac2
 
     def step(self):
         """Commit one complete equilibration or pulling step, or roll it back."""
         if self.complete:
             raise ValueError("steering protocol is already complete")
-        old_state = self.state.copy()
-        old_rng = copy.deepcopy(self.dynamics.rng.bit_generator.state)
-        old_center = self.bias.center
+        np.copyto(self._backup_q, self.state.q)
+        np.copyto(self._backup_p, self.state.p)
+        old_step, old_time = self.state.step, self.state.time
+        old_rng = _copy_rng_state(self.dynamics.rng)
+        old_center = self.bias._center.copy()
+        use_fsal = self._fsal_eligible()
         try:
             if self.equilibrated < self.equilibration_steps:
                 self._bath()
-                proposal_start = self.state.copy()
-                before = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
-                self.dynamics.step(self.state, self.bias)
-                after = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
-                accepted = np.log(self.dynamics.rng.random()) < -self.dynamics.beta * (after - before)
-                if not accepted:
-                    self.state.q[:] = proposal_start.q
-                    self.state.p[:] = -proposal_start.p
-                self._bath()
-                record = self._record(0.0, 0.0, 0.0)
+                if use_fsal:
+                    before, after, next_time, pot_e2, cv_val2, cv_jac2 = self._fsal_nve_step()
+                    u = self.dynamics.rng.random()
+                    accepted = (-math.inf if u == 0.0 else math.log(u)) < -self.dynamics.beta * (after - before)
+                    if accepted:
+                        np.copyto(self.state.q, self._trial_q)
+                        np.copyto(self.state.p, self._trial_p)
+                        self.state.step = old_step + 1
+                        self.state.time = next_time
+                        self._pot_e = pot_e2
+                        self._pot_f, self._pot_f2 = self._pot_f2, self._pot_f
+                        self._cv_val = cv_val2
+                        self._cv_jac = cv_jac2
+                        np.copyto(self._cached_q, self.state.q)
+                    else:
+                        self.state.p[:] = -self.state.p
+                        self.state.step = old_step + 1
+                        self.state.time = next_time
+                    self._bath()
+                    record = self._record(0.0, 0.0, 0.0, value=self._cv_val)
+                else:
+                    proposal_start = self.state.copy()
+                    before = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
+                    self.dynamics.step(self.state, self.bias)
+                    after = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
+                    accepted = np.log(self.dynamics.rng.random()) < -self.dynamics.beta * (after - before)
+                    if not accepted:
+                        self.state.q[:] = proposal_start.q
+                        self.state.p[:] = -proposal_start.p
+                    self._bath()
+                    record = self._record(0.0, 0.0, 0.0)
             else:
                 start = self.bias.centers[self.elapsed]
                 end = self.bias.centers[self.elapsed + 1]
-                protocol = self._switch(0.5 * start + 0.5 * end)
-                heat = self._bath()
-                before = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
-                self.dynamics.step(self.state, self.bias)
-                shadow = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads - before
-                heat += self._bath()
-                protocol += self._switch(end)
-                previous = self._records[-1][-3:]
-                record = self._record(previous[0] + protocol, previous[1] + shadow, previous[2] + heat)
+                if use_fsal:
+                    cur_val = self._cv_val if (self._pot_valid and np.array_equal(self.state.q, self._cached_q)) else None
+                    protocol = self._switch(0.5 * start + 0.5 * end, value=cur_val)
+                    heat = self._bath()
+                    before, after, next_time, pot_e2, cv_val2, cv_jac2 = self._fsal_nve_step()
+                    shadow = after - before
+                    np.copyto(self.state.q, self._trial_q)
+                    np.copyto(self.state.p, self._trial_p)
+                    self.state.step = old_step + 1
+                    self.state.time = next_time
+                    self._pot_e = pot_e2
+                    self._pot_f, self._pot_f2 = self._pot_f2, self._pot_f
+                    self._cv_val = cv_val2
+                    self._cv_jac = cv_jac2
+                    np.copyto(self._cached_q, self.state.q)
+                    heat += self._bath()
+                    protocol += self._switch(end, value=cv_val2)
+                    previous = self._records[-1][-3:]
+                    record = self._record(
+                        previous[0] + protocol, previous[1] + shadow, previous[2] + heat,
+                        value=cv_val2,
+                    )
+                else:
+                    protocol = self._switch(0.5 * start + 0.5 * end)
+                    heat = self._bath()
+                    before = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
+                    self.dynamics.step(self.state, self.bias)
+                    shadow = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads - before
+                    heat += self._bath()
+                    protocol += self._switch(end)
+                    previous = self._records[-1][-3:]
+                    record = self._record(previous[0] + protocol, previous[1] + shadow, previous[2] + heat)
             if not np.isfinite(record).all():
                 raise FloatingPointError("nonfinite steering work or observable")
         except BaseException:
-            self.state.q[:], self.state.p[:] = old_state.q, old_state.p
-            self.state.step, self.state.time = old_state.step, old_state.time
+            np.copyto(self.state.q, self._backup_q)
+            np.copyto(self.state.p, self._backup_p)
+            self.state.step, self.state.time = old_step, old_time
             self.dynamics.rng.bit_generator.state = old_rng
             self.bias._center = old_center
+            self._invalidate_cache()
             raise
         if self.equilibrated < self.equilibration_steps:
             self.equilibrated += 1
@@ -452,7 +696,7 @@ class SteeredMD:
 
     def run(self, steps=None, *, checkpoint=None, checkpoint_interval=1000):
         """Advance a prefix or the remaining protocol, saving complete steps."""
-        if checkpoint is not None and self.dynamics.potential_identity is None:
+        if checkpoint is not None and _resolved_potential_identity(self.dynamics) is None:
             raise ValueError("checkpointed steering requires an explicit potential_identity")
         if self._current_identity() != self._identity:
             raise ValueError("steering scientific parameters changed after construction")
@@ -483,7 +727,7 @@ class SteeredMD:
 
     def save(self, path):
         """Atomically save protocol prefix, RNG, identity and physical state."""
-        if self.dynamics.potential_identity is None:
+        if _resolved_potential_identity(self.dynamics) is None:
             raise ValueError("checkpointed steering requires an explicit potential_identity")
         if self._current_identity() != self._identity:
             raise ValueError("steering scientific parameters changed after construction")
@@ -497,7 +741,7 @@ class SteeredMD:
 
     def load(self, path):
         """Validate an entire prefix before atomically replacing live state."""
-        if self.dynamics.potential_identity is None:
+        if _resolved_potential_identity(self.dynamics) is None:
             raise ValueError("checkpointed steering requires an explicit potential_identity")
         if self._current_identity() != self._identity:
             raise ValueError("steering scientific parameters changed after construction")
@@ -540,6 +784,7 @@ class SteeredMD:
         self._initial_clock = (first_step, first_time)
         self._records = records.tolist()
         self.bias._center = self.bias.centers[elapsed].copy()
+        self._invalidate_cache()
         return self
 
 

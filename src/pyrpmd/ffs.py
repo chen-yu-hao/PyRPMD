@@ -378,7 +378,9 @@ class ForwardFluxSampler:
         return self
 
     def _flux_step(self):
-        rng_before = copy.deepcopy(self.rng.bit_generator.state)
+        from .workflows.biased_sampling import _copy_rng_state
+
+        rng_before = _copy_rng_state(self.rng)
         try:
             state = self._propagate(self._state.copy())
             value = self.value(state.q)
@@ -408,20 +410,33 @@ class ForwardFluxSampler:
         return value > self.interfaces[stage + 1]
 
     def _trial(self):
+        from .workflows.biased_sampling import _copy_rng_state
+
         i = self._stage
-        rng_before = copy.deepcopy(self.rng.bit_generator.state)
+        rng_before = _copy_rng_state(self.rng)
         try:
             parent = int(self.rng.integers(len(self._banks[i])))
             state = self._banks[i][parent].copy()
             root = self._bank_roots[i][parent]
             value = self.value(state.q)
             steps = 0
-            while not self._target_reached(value, i) and value > self.basin_a:
-                if steps == self.max_trial_steps:
+            trial_runner = getattr(self._step_callback, "_ffs_trial_runner", None)
+            if trial_runner is not None and not self._target_reached(value, i) and value > self.basin_a:
+                is_product = i == len(self.interfaces) - 1
+                target = self.basin_b if is_product else float(self.interfaces[i + 1])
+                hit, state, value, steps = trial_runner(
+                    state, self.rng, self.max_trial_steps,
+                    self.basin_a, target, is_product, self.basin_b,
+                )
+                if not hit:
                     raise FFSUnresolvedError(i, parent, state, steps)
-                state = self._propagate(state)
-                value = self.value(state.q)
-                steps += 1
+            else:
+                while not self._target_reached(value, i) and value > self.basin_a:
+                    if steps == self.max_trial_steps:
+                        raise FFSUnresolvedError(i, parent, state, steps)
+                    state = self._propagate(state)
+                    value = self.value(state.q)
+                    steps += 1
             success = self._target_reached(value, i)
         except Exception:
             self.rng.bit_generator.state = rng_before

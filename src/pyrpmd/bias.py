@@ -249,6 +249,14 @@ class MetadynamicsBias:
         self._hills = []
         self._centers = np.empty((16, cv.dimension))
         self._heights = np.empty(16)
+        self._history_hasher = None
+        self._hashed_count = 0
+        self._centers_tuples = []
+        self._heights_floats = []
+        self._initial_centers_tuples = ()
+        self._initial_heights_floats = ()
+        self._version = 0
+        self._descriptor_cache = None
         self._set_initial_hills(initial_hills)
         for hill in ([] if hills is None else hills):
             self._append(hill)
@@ -275,6 +283,30 @@ class MetadynamicsBias:
         centers.flags.writeable = False
         heights.flags.writeable = False
         self._initial_centers, self._initial_heights = centers, heights
+        self._initial_centers_tuples = tuple(tuple(row) for row in centers.tolist())
+        self._initial_heights_floats = tuple(heights.tolist())
+        self._version += 1
+        self._descriptor_cache = None
+
+    def _history_sha256(self):
+        hasher = self._history_hasher
+        if hasher is None:
+            hasher = hashlib.sha256(b"[")
+            self._history_hasher = hasher
+            self._hashed_count = 0
+        synced = self._hashed_count
+        hills = self._hills
+        if synced < len(hills):
+            for idx in range(synced, len(hills)):
+                if idx > 0:
+                    hasher.update(b",")
+                hasher.update(
+                    json.dumps(hills[idx], sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+                )
+            self._hashed_count = len(hills)
+        out = hasher.copy()
+        out.update(b"]")
+        return out.hexdigest()
 
     @property
     def initial_hills(self):
@@ -293,18 +325,30 @@ class MetadynamicsBias:
 
     def native_descriptor(self):
         """Return an immutable, detached snapshot of the current hill history."""
-        centers, heights = self._history_arrays()
-        return {
+        periods_raw = tuple(self.cv.periods)
+        key = (self._version, periods_raw)
+        cached = self._descriptor_cache
+        if cached is not None and cached[0] == key:
+            return dict(cached[1])
+        if self._initial_heights_floats:
+            centers = self._initial_centers_tuples + tuple(self._centers_tuples)
+            heights = self._initial_heights_floats + tuple(self._heights_floats)
+        else:
+            centers = tuple(self._centers_tuples)
+            heights = tuple(self._heights_floats)
+        descriptor = {
             "kind": "hills",
             "hill_count": int(self.hill_count),
-            "centers": tuple(tuple(float(x) for x in row) for row in centers),
-            "heights": tuple(float(x) for x in heights),
-            "sigma": tuple(float(x) for x in self.sigma),
+            "centers": centers,
+            "heights": heights,
+            "sigma": tuple(self.sigma.tolist()),
             "periods": tuple(0.0 if period is None else float(period)
-                             for period in self.cv.periods),
+                             for period in periods_raw),
             "mode": self.mode,
             "bias_factor": None if self.bias_factor is None else float(self.bias_factor),
         }
+        self._descriptor_cache = (key, descriptor)
+        return dict(descriptor)
 
     @staticmethod
     def _kernel(delta, sigma, period, *, gradient=True):
@@ -427,15 +471,29 @@ class MetadynamicsBias:
             centers[:count], heights[:count] = self._centers, self._heights
             self._centers, self._heights = centers, heights
         self._centers[count], self._heights[count] = center, height
-        self._hills.append({"center": center.tolist(), "height": height,
-                           "step": int(step), "time": time, "bias_before": before, **extra})
+        entry = {"center": center.tolist(), "height": height,
+                 "step": int(step), "time": time, "bias_before": before, **extra}
+        self._hills.append(entry)
+        self._centers_tuples.append(tuple(entry["center"]))
+        self._heights_floats.append(float(height))
+        self._version += 1
+        self._descriptor_cache = None
 
     def truncate_history(self, count):
         """Discard hills after ``count``, for transactional step rollback."""
         if (isinstance(count, (bool, np.bool_)) or not isinstance(count, (int, np.integer))
                 or not 0 <= count <= len(self._hills)):
             raise ValueError("history count must be an integer between zero and the current hill count")
+        if count == len(self._hills):
+            return
         del self._hills[count:]
+        del self._centers_tuples[count:]
+        del self._heights_floats[count:]
+        if count < self._hashed_count:
+            self._history_hasher = None
+            self._hashed_count = 0
+        self._version += 1
+        self._descriptor_cache = None
 
     def truncate_hills(self, count):
         """Compatibility name for :meth:`truncate_history`."""
@@ -525,6 +583,14 @@ class GridMetadynamicsBias(MetadynamicsBias):
             array.flags.writeable = False
         self._grid = np.zeros((1 << cv.dimension, *nodes))
         self._grid.flags.writeable = False
+        self._grid_ranges_list = self.grid_ranges.tolist()
+        self._grid_bins_list = self.grid_bins.tolist()
+        self._sigma_list = self.sigma.tolist()
+        self._grid_ranges_tuple = tuple(tuple(row) for row in self._grid_ranges_list)
+        self._grid_bins_tuple = tuple(int(x) for x in self._grid_bins_list)
+        self._grid_nodes_tuple = tuple(len(axis) for axis in self.grid_axes)
+        self._grid_meta_cache = None
+        self._grid_descriptor_cache = None
         if grid_state is None:
             for hill in [] if hills is None else hills:
                 self._append(hill)
@@ -543,18 +609,57 @@ class GridMetadynamicsBias(MetadynamicsBias):
                 raise ValueError("metadynamics grid cache disagrees with its settings or hill history")
             self._grid = np.array(values, dtype=float, copy=True)
             self._grid.flags.writeable = False
+            self._version += 1
+            self._grid_meta_cache = None
+            self._grid_descriptor_cache = None
 
     def _grid_metadata(self, values=None):
-        history = json.dumps(self.hills, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        coefficients = self._grid if values is None else values
-        # Fixed little-endian float64/C ordering makes direct-API cache checks
-        # independent of the array layout and the machine's native byte order.
-        encoded = np.asarray(coefficients, dtype="<f8").tobytes(order="C")
-        return {"algorithm": self.grid_algorithm, "ranges": self.grid_ranges.tolist(),
-                "bins": self.grid_bins.tolist(), "sigma": self.sigma.tolist(),
-                "periods": list(self.cv.periods), "hills": len(self.hills),
-                "history_sha256": hashlib.sha256(history.encode("utf-8")).hexdigest(),
-                "values_sha256": hashlib.sha256(encoded).hexdigest()}
+        if values is None:
+            periods_raw = tuple(self.cv.periods)
+            key = (self._version, id(self._grid), periods_raw)
+            cached = self._grid_meta_cache
+            if cached is not None and cached[0] == key:
+                meta = cached[1]
+                return {
+                    **meta,
+                    "ranges": [r.copy() for r in meta["ranges"]],
+                    "bins": meta["bins"].copy(),
+                    "sigma": meta["sigma"].copy(),
+                    "periods": meta["periods"].copy(),
+                }
+            # Fixed little-endian float64/C ordering makes direct-API cache checks
+            # independent of the array layout and the machine's native byte order.
+            encoded = np.asarray(self._grid, dtype="<f8").tobytes(order="C")
+            meta = {
+                "algorithm": self.grid_algorithm,
+                "ranges": [r.copy() for r in self._grid_ranges_list],
+                "bins": self._grid_bins_list.copy(),
+                "sigma": self._sigma_list.copy(),
+                "periods": list(periods_raw),
+                "hills": self.hill_count,
+                "history_sha256": self._history_sha256(),
+                "values_sha256": hashlib.sha256(encoded).hexdigest(),
+            }
+            meta_json = json.dumps(meta, sort_keys=True, separators=(",", ":"), allow_nan=False)
+            self._grid_meta_cache = (key, meta, meta_json)
+            return {
+                **meta,
+                "ranges": [r.copy() for r in meta["ranges"]],
+                "bins": meta["bins"].copy(),
+                "sigma": meta["sigma"].copy(),
+                "periods": meta["periods"].copy(),
+            }
+        encoded = np.asarray(values, dtype="<f8").tobytes(order="C")
+        return {
+            "algorithm": self.grid_algorithm,
+            "ranges": self.grid_ranges.tolist(),
+            "bins": self.grid_bins.tolist(),
+            "sigma": self.sigma.tolist(),
+            "periods": list(self.cv.periods),
+            "hills": self.hill_count,
+            "history_sha256": self._history_sha256(),
+            "values_sha256": hashlib.sha256(encoded).hexdigest(),
+        }
 
     def grid_state(self):
         """Read-only values and history-bound metadata for an atomic checkpoint."""
@@ -562,20 +667,29 @@ class GridMetadynamicsBias(MetadynamicsBias):
 
     def native_descriptor(self):
         """Return a detached, versioned snapshot of the Hermite grid."""
-        state = self.grid_state()
-        return {
+        periods_raw = tuple(self.cv.periods)
+        key = (self._version, id(self._grid), periods_raw)
+        cached = self._grid_descriptor_cache
+        if cached is not None and cached[0] == key:
+            return dict(cached[1])
+        meta_cached = self._grid_meta_cache
+        if meta_cached is None or meta_cached[0] != key:
+            self._grid_metadata()
+            meta_cached = self._grid_meta_cache
+        descriptor = {
             "kind": "grid",
             "hill_count": int(self.hill_count),
             "grid_algorithm": self.grid_algorithm,
-            "grid_ranges": tuple(tuple(float(x) for x in row) for row in self.grid_ranges),
-            "grid_bins": tuple(int(x) for x in self.grid_bins),
-            "grid_nodes": tuple(len(axis) for axis in self.grid_axes),
+            "grid_ranges": self._grid_ranges_tuple,
+            "grid_bins": self._grid_bins_tuple,
+            "grid_nodes": self._grid_nodes_tuple,
             "periods": tuple(0.0 if period is None else float(period)
-                             for period in self.cv.periods),
-            "values": tuple(float(x) for x in np.asarray(state["values"], dtype=float).ravel()),
-            "grid_metadata": json.dumps(state["metadata"], sort_keys=True,
-                                         separators=(",", ":"), allow_nan=False),
+                             for period in periods_raw),
+            "values": tuple(np.asarray(self._grid, dtype=float).ravel().tolist()),
+            "grid_metadata": meta_cached[2],
         }
+        self._grid_descriptor_cache = (key, descriptor)
+        return dict(descriptor)
 
     def _coordinates(self, values):
         values = np.asarray(values, dtype=float)
@@ -663,6 +777,8 @@ class GridMetadynamicsBias(MetadynamicsBias):
             super().truncate_history(previous_count)
             raise
         self._grid = updated
+        self._grid_meta_cache = None
+        self._grid_descriptor_cache = None
 
     def truncate_history(self, count):
         previous_count = self.hill_count
@@ -676,6 +792,8 @@ class GridMetadynamicsBias(MetadynamicsBias):
             restored += self._hill_values(hill)
         restored.flags.writeable = False
         self._grid = restored
+        self._grid_meta_cache = None
+        self._grid_descriptor_cache = None
 
 
 # Keep the native-dispatch guard aware of every exact built-in bias.  Subclasses

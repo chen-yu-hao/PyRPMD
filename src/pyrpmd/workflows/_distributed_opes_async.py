@@ -8,12 +8,29 @@ import numpy as np
 from ..checkpoint import atomic_savez
 from ..dynamics import Dynamics, State
 from ..parallel import make_task_potential
-from ..propagation import loop_options
+from ..propagation import _original_methods, loop_options
+from ..sampling_block import _ring_energy_from_potential
 from ..walker_exchange import AsyncWalkerStore, make_record
-from .opes import resolve_opes, _distributed_fes_sampler as fes_sampler
+from .opes import (
+    _DistributedFESSampler,
+    _distributed_fes_sampler as fes_sampler,
+    resolve_opes,
+)
 from ..warm_start import initial_ring
-from .biased_sampling import supersede_failure
+from .biased_sampling import (
+    SamplingRuntime,
+    _copy_propagation_stats,
+    _copy_rng_state,
+    _make_history_fsal,
+    _restore_rollback_token,
+    _rollback_token,
+    supersede_failure,
+)
+from .abf import _fsal_integrate
+from ._distributed_meta_async import _peer_logs_changed
 from ._walker_failures import walker_failure_path, record_async_checkpoint_failure
+
+_DISTRIBUTED_SAMPLER_METHODS = {"step": _DistributedFESSampler.step}
 
 MPI_KIND = "PyRPMD.shared-opes.mpi.v1"
 ASYNC_KIND = "PyRPMD.shared-opes.async-walker.v1"
@@ -78,11 +95,13 @@ def _run_async(config, system, output, *, return_data=False):
                     "asynchronous OPES log exists without its walker checkpoint")
             bias.merge_records(exchange.poll().records)
 
+            walker_fp = _shared_fingerprint(
+                config, system, "async-files", walker=walker)
+
             def save():
                 atomic_savez(
                     checkpoint, kind=ASYNC_KIND,
-                    fingerprint=_shared_fingerprint(
-                        config, system, "async-files", walker=walker),
+                    fingerprint=walker_fp,
                     elapsed=elapsed, step=elapsed, time=state.time,
                     q=state.q, p=state.p,
                     rng=json.dumps(dynamics.rng.bit_generator.state),
@@ -105,18 +124,57 @@ def _run_async(config, system, output, *, return_data=False):
                 save()
             else:
                 save()
-            while elapsed < options["neq"] + options["nprod"]:
-                bias.merge_records(exchange.poll().records)
-                previous = state.copy()
-                old_rng = copy.deepcopy(dynamics.rng.bit_generator.state)
-                old_stats = copy.deepcopy(dynamics.propagation_stats)
-                old_operator = (dynamics.operator_state_dict()
-                                if sampler.operator_checkpoint else None)
-                production = elapsed + 1 - options["neq"]
-                record = production > 0 and production % options["interval"] == 0
-                due = production > 0 and production % options["pace"] == 0
+            sampling = config["sampling"]
+            checkpoint_steps = config.get("output", {}).get("checkpoint_steps", 1000)
+            total_steps = options["neq"] + options["nprod"]
+            neq = options["neq"]
+            interval = options["interval"]
+            pace = options["pace"]
+            poll_stride = max(1, min(pace, 10))
+            pile_gamma = sampler.gamma_centroid if sampler.thermostat == "pile-l" else 0.0
+            andersen_interval = (
+                sampler._interval if type(sampler) is _DistributedFESSampler
+                else sampling.get("andersen_interval", 10)
+            )
+            fsal_sampler = (
+                sampler._delegate
+                if (type(sampler) is _DistributedFESSampler
+                    and _original_methods(sampler, _DISTRIBUTED_SAMPLER_METHODS))
+                else sampler
+            )
+            fsal = _make_history_fsal(
+                SamplingRuntime(state, operator_checkpoint=sampler.operator_checkpoint),
+                dynamics, sampling, fsal_sampler,
+                getattr(dynamics, "plan", None) is not None and dynamics.plan.active,
+                pile_gamma,
+            )
+            while elapsed < total_steps:
+                if elapsed % poll_stride == 0 and _peer_logs_changed(exchange):
+                    if bias.merge_records(exchange.poll().records) and fsal is not None:
+                        fsal.bias_valid = False
+                if fsal is not None:
+                    np.copyto(fsal.backup_q, state.q)
+                    np.copyto(fsal.backup_p, state.p)
+                    step0, time0 = state.step, state.time
+                    old_rng = _copy_rng_state(dynamics.rng)
+                    old_operator = None
+                    old_stats = None
+                else:
+                    previous = state.copy()
+                    old_rng = _copy_rng_state(dynamics.rng)
+                    old_stats = _copy_propagation_stats(dynamics.propagation_stats)
+                    old_operator = (_rollback_token(dynamics)
+                                    if sampler.operator_checkpoint else None)
+                production = elapsed + 1 - neq
+                record = production > 0 and production % interval == 0
+                due = production > 0 and production % pace == 0
                 try:
-                    sampler.step(dynamics, state, bias)
+                    if fsal is not None:
+                        if sampler.thermostat == "andersen" and state.step % andersen_interval == 0:
+                            state.p[:] = dynamics.sample_momenta()
+                        _fsal_integrate(fsal, state, bias)
+                    else:
+                        sampler.step(dynamics, state, bias)
                     value = (np.asarray(cv.value(state.q), dtype=np.float64)
                              if record or due else None)
                     if value is not None and (value.shape != (cv.dimension,)
@@ -124,15 +182,26 @@ def _run_async(config, system, output, *, return_data=False):
                         raise ValueError("CV returned invalid OPES observation")
                     if record:
                         observed = float(bias.physical_energy(value))
-                        energy = float(dynamics.energy(state, bias))
-                        if not np.isfinite([observed, energy]).all():
+                        if fsal is not None:
+                            energy = _ring_energy_from_potential(
+                                dynamics, state.q, state.p, fsal.pot_e, fsal.bias_e
+                            )
+                        else:
+                            energy = float(dynamics.energy(state, bias))
+                        if not np.isfinite(observed) or not np.isfinite(energy):
                             raise ValueError("asynchronous OPES observables must be finite")
                 except BaseException:
-                    state = previous
+                    if fsal is not None:
+                        np.copyto(state.q, fsal.backup_q)
+                        np.copyto(state.p, fsal.backup_p)
+                        state.step, state.time = step0, time0
+                        fsal.invalidate()
+                    else:
+                        state = previous
+                        dynamics.propagation_stats = old_stats
+                        if old_operator is not None:
+                            _restore_rollback_token(dynamics, old_operator)
                     dynamics.rng.bit_generator.state = old_rng
-                    dynamics.propagation_stats = old_stats
-                    if old_operator is not None:
-                        dynamics.load_operator_state_dict(old_operator)
                     save()
                     raise
                 elapsed += 1
@@ -149,11 +218,12 @@ def _run_async(config, system, output, *, return_data=False):
                         step=state.step, time=state.time, payload=payload)
                     save()
                     exchange.ensure_record(pending_record)
-                    bias.merge_records(exchange.poll().records)
+                    if bias.merge_records(exchange.poll().records) and fsal is not None:
+                        fsal.bias_valid = False
                     pending_record = None
-                    save()
-                elif elapsed % config.get("output", {}).get(
-                        "checkpoint_steps", 1000) == 0:
+                    if elapsed % checkpoint_steps == 0:
+                        save()
+                elif elapsed % checkpoint_steps == 0:
                     save()
             bias.merge_records(exchange.poll().records)
             save()

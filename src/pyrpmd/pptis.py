@@ -284,16 +284,21 @@ class PPTISSampler(TransitionInterfaceSampler):
             and ((start_left and np.any(v > center)) or (start_right and np.any(v < center)))
         )
 
-    def _propagate_local(self, state, index, budget):
+    def _propagate_local(self, state, index, budget, *, initial_force=None):
+        from .transition_interface import _propagate_until
+
         left, right = self._bounds[index], self._bounds[index + 2]
-        states, values = [], []
-        for _ in range(budget):
-            self.dynamics.step(state)
-            value = self.value(state.q)
-            states.append(state.copy())
-            values.append(value)
-            if value <= left or value >= right:
-                return states, values
+        hit, states, values, _ = _propagate_until(
+            self.dynamics, state, budget,
+            cv_obj=self._cv_obj,
+            value_fn=self.value,
+            stop_fn=lambda v: v <= left or v >= right,
+            stop_mask_fn=lambda vals: (vals <= left) | (vals >= right),
+            record_states=True,
+            initial_force=initial_force,
+        )
+        if hit:
+            return states, values
         raise PathGenerationError("max_path_steps")
 
     def _generate_path(self, shooting_state, interface_index, role):

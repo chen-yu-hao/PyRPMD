@@ -24,9 +24,37 @@ from .adaptive_string import _real_array, _positive_real, _positive_integer, _va
 from .analysis.fes_statistics import cv_statistical_inefficiency
 from .bias import UmbrellaBias
 from .checkpoint import atomic_savez, load_checkpoint
+from .cv import Cartesian, CVStack, _BUILTIN_CV_METHODS
 from .dynamics import Dynamics, State
 from .engine import _json
+from .propagation import _original_methods
+from .sampling_block import _SAMPLING_STEP_METHODS, propagate_sampling_block
+from .steered import _resolved_potential_identity
 from .validation import checked_integer, finite_real
+
+
+def _is_constant_metric_centroid_cv(cv):
+    """Whether unmodified built-in CV has a position-independent centroid Jacobian."""
+    from .cv_periodic import FractionalCoordinate, LinearProjection
+
+    kind = type(cv)
+    if kind is CVStack:
+        methods = _BUILTIN_CV_METHODS.get(CVStack, {})
+        if any(name in cv.__dict__ or getattr(CVStack, name, None) is not orig
+               for name, orig in methods.items()):
+            return False
+        return all(_is_constant_metric_centroid_cv(c) for c in cv.cvs)
+    if kind is Cartesian:
+        methods = _BUILTIN_CV_METHODS.get(Cartesian, {})
+        if any(name in cv.__dict__ or getattr(Cartesian, name, None) is not orig
+               for name, orig in methods.items()):
+            return False
+        return getattr(cv, "estimator", None) == "centroid"
+    if kind in (LinearProjection, FractionalCoordinate):
+        return (getattr(cv, "estimator", None) == "centroid"
+                and "value_and_jacobian" not in cv.__dict__
+                and "value" not in cv.__dict__)
+    return False
 
 
 def _centroid_cv(cv):
@@ -174,9 +202,10 @@ class RestrainedStringSampler:
             if (dynamics.beta != first.beta or dynamics.nbeads != first.nbeads
                     or not np.array_equal(dynamics.masses, first.masses)):
                 raise ValueError("string images must share temperature, masses and bead count")
+            first_id = _resolved_potential_identity(first)
+            dyn_id = _resolved_potential_identity(dynamics)
             if (dynamics.potential is not first.potential
-                    and (dynamics.potential_identity is None
-                         or dynamics.potential_identity != first.potential_identity)):
+                    and (dyn_id is None or dyn_id != first_id)):
                 raise ValueError("string images need a common PES object or a matching explicit potential_identity")
         if (isinstance(equilibration_steps, (bool, np.bool_))
                 or not isinstance(equilibration_steps, (int, np.integer)) or equilibration_steps < 0):
@@ -204,23 +233,90 @@ class RestrainedStringSampler:
         previous = self.snapshot()
         values, metrics = [], []
         try:
+            const_metric_cv = _is_constant_metric_centroid_cv(self.cv)
+            total_steps = self.equilibration_steps + self.sampling_steps
+            nsamples = self.sampling_steps // self.sample_interval
             for image, dynamics, state in zip(images, self.dynamics, self.states):
                 bias = UmbrellaBias(self.cv, image, self.stiffness)
-                window_values, window_metrics = [], []
-                for index in range(self.equilibration_steps + self.sampling_steps):
-                    dynamics.sample_step(state, bias, gamma_centroid=self.gamma_centroid)
-                    production = index + 1 - self.equilibration_steps
-                    if production > 0 and production % self.sample_interval == 0:
+                can_block = (
+                    not dynamics.plan.active
+                    and not dynamics.bond_constraints
+                    and getattr(dynamics.plan, "sampling_integrator", None) is None
+                    and _original_methods(dynamics, _SAMPLING_STEP_METHODS)
+                )
+                if can_block and const_metric_cv:
+                    # Constant Jacobian: compute metric once and propagate entire window
+                    # via propagate_sampling_block (native C++ + Python FSAL = 1.0 PES/st).
+                    probe = self.cv.value_and_jacobian(state.q)
+                    jac0 = _real_array(probe.jacobian, "CV Jacobian")
+                    if jac0.shape != (self.cv.dimension,) + state.q.shape:
+                        raise ValueError("string CV violates value[D]/Jacobian[D,P,N,3] contract")
+                    const_metric = _metric(jac0, dynamics.masses)
+                    window_values = []
+                    done = 0
+                    while done < total_steps:
+                        count = min(total_steps - done, int(dynamics.block_steps), 4096)
+                        production = done + np.arange(1, count + 1) - self.equilibration_steps
+                        observe = (production > 0) & (production % self.sample_interval == 0)
+                        block = propagate_sampling_block(
+                            dynamics, state, count, thermostat="pile-l",
+                            gamma_centroid=self.gamma_centroid, bias=bias, cv=self.cv,
+                            observe=observe, record_energy=False, check_energy=False,
+                            raise_on_error=True,
+                        )
+                        if len(block.values):
+                            window_values.extend(block.values.copy())
+                        done += count
+                    window_metrics = [const_metric] * len(window_values)
+                elif can_block:
+                    # General nonlinear CV: block equilibration + interval blocks.
+                    eq_done = 0
+                    while eq_done < self.equilibration_steps:
+                        count = min(self.equilibration_steps - eq_done, int(dynamics.block_steps), 4096)
+                        propagate_sampling_block(
+                            dynamics, state, count, thermostat="pile-l",
+                            gamma_centroid=self.gamma_centroid, bias=bias, cv=None,
+                            observe=np.zeros(count, dtype=bool), record_energy=False,
+                            check_energy=False, raise_on_error=True,
+                        )
+                        eq_done += count
+                    window_values, window_metrics = [], []
+                    for _ in range(nsamples):
+                        rem = self.sample_interval
+                        while rem > 0:
+                            count = min(rem, int(dynamics.block_steps), 4096)
+                            propagate_sampling_block(
+                                dynamics, state, count, thermostat="pile-l",
+                                gamma_centroid=self.gamma_centroid, bias=bias, cv=None,
+                                observe=np.zeros(count, dtype=bool), record_energy=False,
+                                check_energy=False, raise_on_error=True,
+                            )
+                            rem -= count
                         result = self.cv.value_and_jacobian(state.q)
                         value = _real_array(result.value, "CV value")
                         jac = _real_array(result.jacobian, "CV Jacobian")
                         if value.shape != (self.cv.dimension,) or jac.shape != (self.cv.dimension,) + state.q.shape:
                             raise ValueError("string CV violates value[D]/Jacobian[D,P,N,3] contract")
-                        # A centroid declaration must agree with its bead derivatives.
                         if not np.allclose(jac, jac[:, :1], rtol=1e-10, atol=1e-13):
                             raise ValueError("centroid string CV has bead-dependent derivatives")
                         window_values.append(value)
                         window_metrics.append(_metric(jac, dynamics.masses))
+                else:
+                    window_values, window_metrics = [], []
+                    for index in range(total_steps):
+                        dynamics.sample_step(state, bias, gamma_centroid=self.gamma_centroid)
+                        production = index + 1 - self.equilibration_steps
+                        if production > 0 and production % self.sample_interval == 0:
+                            result = self.cv.value_and_jacobian(state.q)
+                            value = _real_array(result.value, "CV value")
+                            jac = _real_array(result.jacobian, "CV Jacobian")
+                            if value.shape != (self.cv.dimension,) or jac.shape != (self.cv.dimension,) + state.q.shape:
+                                raise ValueError("string CV violates value[D]/Jacobian[D,P,N,3] contract")
+                            # A centroid declaration must agree with its bead derivatives.
+                            if not np.allclose(jac, jac[:, :1], rtol=1e-10, atol=1e-13):
+                                raise ValueError("centroid string CV has bead-dependent derivatives")
+                            window_values.append(value)
+                            window_metrics.append(_metric(jac, dynamics.masses))
                 values.append(window_values)
                 metrics.append(window_metrics)
             statistics = restrained_string_statistics(images, values, metrics, self.stiffness,
@@ -239,9 +335,10 @@ class RestrainedStringSampler:
         cv = self.cv_identity if self.cv_identity is not None else _checkpoint_cv_identity(self.cv)
         physics = []
         for dynamics in self.dynamics:
-            if dynamics.potential_identity is None:
+            pid = _resolved_potential_identity(dynamics)
+            if pid is None:
                 raise ValueError("string checkpoint requires Dynamics.potential_identity for every image")
-            physics.append({"potential": dynamics.potential_identity, "masses": dynamics.masses,
+            physics.append({"potential": pid, "masses": dynamics.masses,
                             "beta": dynamics.beta, "beads": dynamics.nbeads, "dt": dynamics.dt,
                             "integrator": dynamics.integrator_name, "cell": dynamics.cell,
                             "pbc": dynamics.pbc})

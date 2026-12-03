@@ -20,22 +20,43 @@ from __future__ import annotations
 
 from itertools import product
 from collections.abc import Mapping
+import math
 
 import numpy as np
 from numpy.polynomial.legendre import leggauss, legvander
-from scipy.special import logsumexp
 
-from .cv import CVStack
+from .cv import CVStack, _BUILTIN_CV_METHODS
+from .opes import _logsumexp
 from .validation import checked_integer, finite_positive
 
 
-def _array(value, name, shape=None):
+def _is_trusted_centroid_cv(cv):
+    """Whether cv is an unmodified built-in CV guaranteed to have bead-uniform centroid Jacobian."""
+    kind = type(cv)
+    methods = _BUILTIN_CV_METHODS.get(kind)
+    if methods is None:
+        return False
+    if any(name in cv.__dict__ or getattr(kind, name, None) is not orig
+           for name, orig in methods.items()):
+        return False
+    if kind is CVStack:
+        return all(_is_trusted_centroid_cv(c) for c in cv.cvs)
+    return getattr(cv, "estimator", None) == "centroid"
+
+
+def _array(value, name, shape=None, *, copy=True):
+    if isinstance(value, np.ndarray) and value.dtype == np.float64:
+        if not np.isfinite(value).all():
+            raise ValueError(f"{name} must contain finite real numbers")
+        if shape is not None and value.shape != shape:
+            raise ValueError(f"{name} must have shape {shape}")
+        return value.copy() if copy else value
     raw = np.asarray(value)
     if raw.dtype.kind not in "fiu" or not np.isfinite(raw).all():
         raise ValueError(f"{name} must contain finite real numbers")
     if shape is not None and raw.shape != shape:
         raise ValueError(f"{name} must have shape {shape}")
-    return np.array(raw, dtype=np.float64, copy=True)
+    return np.array(raw, dtype=np.float64, copy=copy)
 
 
 def _counts(values, dimension, name, minimum=1, maximum=64):
@@ -75,20 +96,60 @@ class LegendreBasis:
         self.ranges.flags.writeable = False
         self.indices.flags.writeable = False
 
-    def _points(self, values):
-        values = _array(values, "VES CV values")
+    def _points(self, values, *, copy=True):
+        values = _array(values, "VES CV values", copy=copy)
         if values.ndim < 1 or values.shape[-1] != self.dimension:
             raise ValueError("VES CV values must have shape [..., dimension]")
         return values
 
     def contains(self, values):
-        values = self._points(values)
+        values = self._points(values, copy=False)
+        if values.ndim == 1:
+            if self.dimension == 1:
+                v0 = float(values[0])
+                return np.bool_(self.ranges[0, 0] <= v0 <= self.ranges[0, 1])
+            return np.bool_(
+                self.ranges[0, 0] <= values[0] <= self.ranges[0, 1]
+                and self.ranges[1, 0] <= values[1] <= self.ranges[1, 1]
+            )
         return np.all((values >= self.ranges[:, 0]) & (values <= self.ranges[:, 1]), axis=-1)
+
+    @staticmethod
+    def _axis_scalar(z_val, order, gradient):
+        z_f = float(z_val)
+        exterior = abs(z_f) > 1.0
+        clipped = 1.0 if z_f > 1.0 else (-1.0 if z_f < -1.0 else z_f)
+        values = np.empty(order + 1, dtype=np.float64)
+        values[0] = 1.0
+        if order:
+            values[1] = clipped
+            for n in range(1, order):
+                values[n + 1] = ((2 * n + 1) * clipped * values[n] - n * values[n - 1]) / (n + 1)
+        if not gradient and not exterior:
+            return values, None
+        deriv = np.empty(order + 1, dtype=np.float64)
+        deriv[0] = 0.0
+        if order:
+            deriv[1] = 1.0
+            for n in range(1, order):
+                deriv[n + 1] = ((2 * n + 1) * (values[n] + clipped * deriv[n])
+                                - n * deriv[n - 1]) / (n + 1)
+        if exterior:
+            d = z_f - clipped
+            mag = abs(d)
+            bounded = (1.0 if d > 0.0 else -1.0) * (1.0 - 1.0 / (1.0 + mag))
+            values += deriv * bounded
+            if gradient:
+                deriv /= (1.0 + mag) ** 2
+        return values, deriv if gradient else None
 
     def _axis(self, z, order, gradient):
         clipped = np.clip(z, -1.0, 1.0)
         values = legvander(clipped, order).reshape(clipped.shape + (order + 1,))
         exterior = np.abs(z) > 1.0
+        has_exterior = bool(np.any(exterior))
+        if not gradient and not has_exterior:
+            return values, None
         deriv = np.zeros_like(values)
         # The differentiated three-term recurrence is regular at +/-1.
         if order:
@@ -96,17 +157,45 @@ class LegendreBasis:
         for n in range(1, order):
             deriv[..., n + 1] = ((2 * n + 1) * (values[..., n] + clipped * deriv[..., n])
                                 - n * deriv[..., n - 1]) / (n + 1)
-        if np.any(exterior):
+        if has_exterior:
             d = z - clipped
             magnitude = np.abs(d)
             # d/(1+|d|) written this way stays finite for very large values.
             bounded = np.sign(d) * (1.0 - 1.0 / (1.0 + magnitude))
             values = values + deriv * bounded[..., None]
-            deriv = deriv / (1.0 + magnitude[..., None])**2
+            if gradient:
+                deriv = deriv / (1.0 + magnitude[..., None])**2
         return values, deriv if gradient else None
 
     def _evaluate(self, values, gradient):
-        points = self._points(values)
+        points = self._points(values, copy=False)
+        if points.ndim == 1:
+            if self.dimension == 1:
+                z0 = (float(points[0]) - float(self.ranges[0, 0])) * float(self._scale[0]) - 1.0
+                if not math.isfinite(z0):
+                    raise ValueError("VES scaled CV values overflow")
+                v0, d0 = self._axis_scalar(z0, self.orders[0], gradient)
+                basis = v0[1:].copy()
+                if not gradient:
+                    return basis
+                return basis, (d0[1:] * float(self._scale[0]))[:, None]
+            z0 = (float(points[0]) - float(self.ranges[0, 0])) * float(self._scale[0]) - 1.0
+            z1 = (float(points[1]) - float(self.ranges[1, 0])) * float(self._scale[1]) - 1.0
+            if not (math.isfinite(z0) and math.isfinite(z1)):
+                raise ValueError("VES scaled CV values overflow")
+            v0, d0 = self._axis_scalar(z0, self.orders[0], gradient)
+            v1, d1 = self._axis_scalar(z1, self.orders[1], gradient)
+            idx0 = self.indices[:, 0]
+            idx1 = self.indices[:, 1]
+            s0 = v0[idx0]
+            s1 = v1[idx1]
+            basis = s0 * s1
+            if not gradient:
+                return basis
+            derivatives = np.empty((self.size, 2), dtype=np.float64)
+            derivatives[:, 0] = (d0[idx0] * float(self._scale[0])) * s1
+            derivatives[:, 1] = (d1[idx1] * float(self._scale[1])) * s0
+            return basis, derivatives
         z = (points - self.ranges[:, 0]) * self._scale - 1.0
         if not np.isfinite(z).all():
             raise ValueError("VES scaled CV values overflow")
@@ -225,7 +314,7 @@ class VESBias:
 
     def _target_statistics(self, coefficients):
         logs = self._quadrature_basis @ coefficients
-        log_z = float(logsumexp(logs + self._quadrature_log_weights))
+        log_z = float(_logsumexp(logs + self._quadrature_log_weights))
         mass = np.exp(logs + self._quadrature_log_weights - log_z)
         mean = mass @ self._quadrature_basis
         if not np.isfinite(log_z) or not np.isfinite(mean).all():
@@ -238,13 +327,56 @@ class VESBias:
     def _refresh_target(self):
         self.target_log_normalization, self.target_mean = self._target_statistics(self.target_coefficients)
 
+    def _fast_snapshot(self):
+        if self.pending_count + 1 < self.pace:
+            return (
+                False,
+                self._mean.copy(),
+                self._m2.copy(),
+                self.observations,
+                self.outside,
+                self.pending_count,
+                self.pending_inside,
+            )
+        return (
+            True,
+            self._mean.copy(),
+            self._m2.copy(),
+            self.observations,
+            self.outside,
+            self.pending_count,
+            self.pending_inside,
+            self.coefficients.copy(),
+            self.instantaneous.copy(),
+            self.target_coefficients.copy(),
+            self.reconstruction_target.copy(),
+            self.updates,
+            self.target_updates,
+            self.target_log_normalization,
+            self.target_mean.copy(),
+            self.last_gradient.copy(),
+            self.last_covariance.copy(),
+        )
+
+    def _fast_restore(self, snap):
+        if not snap[0]:
+            (_, self._mean, self._m2, self.observations, self.outside,
+             self.pending_count, self.pending_inside) = snap
+            return
+        (_, self._mean, self._m2, self.observations, self.outside,
+         self.pending_count, self.pending_inside,
+         self.coefficients, self.instantaneous, self.target_coefficients,
+         self.reconstruction_target, self.updates, self.target_updates,
+         self.target_log_normalization, self.target_mean,
+         self.last_gradient, self.last_covariance) = snap
+
     def log_target(self, values):
         """Normalized target log density; exactly -inf outside its domain."""
         value = self.basis.evaluate(values) @ self.target_coefficients - self.target_log_normalization
         return np.where(self.basis.contains(values), value, -np.inf)
 
     def _walls(self, values):
-        points = self.basis._points(values)
+        points = self.basis._points(values, copy=False)
         displacement = points - np.clip(points, self.basis.ranges[:, 0], self.basis.ranges[:, 1])
         return 0.5 * np.sum(self.wall_stiffness * displacement**2, axis=-1), self.wall_stiffness * displacement
 
@@ -255,18 +387,27 @@ class VESBias:
         return energy
 
     def energy_force(self, q):
-        q = _array(q, "VES coordinates")
+        q = _array(q, "VES coordinates", copy=False)
         if q.ndim != 3 or q.shape[-1] != 3 or min(q.shape) < 1:
             raise ValueError("VES coordinates must have nonempty [P,N,3] shape")
         geometry = self.cv.value_and_jacobian(q)
-        values = _array(geometry.value, "VES CV values", (self.cv.dimension,))
-        jac = _array(geometry.jacobian, "VES CV Jacobian", (self.cv.dimension,) + q.shape)
-        if not np.allclose(jac, jac.sum(axis=1)[:, None] / len(q), rtol=1e-11, atol=1e-13):
+        values = _array(geometry.value, "VES CV values", (self.cv.dimension,), copy=False)
+        jac = _array(geometry.jacobian, "VES CV Jacobian", (self.cv.dimension,) + q.shape, copy=False)
+        trusted = _is_trusted_centroid_cv(self.cv)
+        if not trusted and not np.allclose(jac, jac.sum(axis=1)[:, None] / len(q), rtol=1e-11, atol=1e-13):
             raise ValueError("VES centroid CV Jacobian must be identical on every bead")
         basis, gradient = self.basis.values_and_gradients(values)
         wall, wall_gradient = self._walls(values)
         energy = len(q) * float(basis @ self.coefficients + wall)
-        force = -len(q) * np.einsum("d,dpac->pac", self.coefficients @ gradient + wall_gradient, jac)
+        dv_ds = self.coefficients @ gradient + wall_gradient
+        if trusted:
+            if self.cv.dimension == 1:
+                force_c = (-len(q) * float(dv_ds[0])) * jac[0, 0]
+            else:
+                force_c = -len(q) * (float(dv_ds[0]) * jac[0, 0] + float(dv_ds[1]) * jac[1, 0])
+            force = np.broadcast_to(force_c, q.shape).copy()
+        else:
+            force = -len(q) * np.einsum("d,dpac->pac", dv_ds, jac)
         if not np.isfinite(energy) or not np.isfinite(force).all():
             raise FloatingPointError("VES bias energy or force overflow")
         return energy, force

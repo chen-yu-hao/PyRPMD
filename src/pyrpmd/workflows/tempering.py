@@ -12,8 +12,12 @@ temperature ladder input/output is kelvin.
 
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import ProcessPoolExecutor
 import copy
 import json
+import multiprocessing as mp
+import pickle
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,8 +30,10 @@ from ..checkpoint import CheckpointError, atomic_savez, load_checkpoint
 from ..constants import KB_AU
 from ..dynamics import Dynamics, State
 from ..parallel import root_call, run_tasks, task_potential
+from ..parallel.execution import execution_plan
 from ..potentials.base import PESResult, evaluate_checked, validate_result
 from ..potentials.contraction import SplitPotential
+from ..propagation import _original_methods
 from ..replica_exchange import (
     _static,
     exchange_pairs,
@@ -36,8 +42,10 @@ from ..replica_exchange import (
     state_space_diffusion,
     temperature_momentum_scale,
 )
+from ..sampling_block import _SAMPLING_STEP_METHODS, propagate_sampling_block
 from ..units import parse_quantity, time_steps
 from ..validation import checked_integer, finite_real
+from .biased_sampling import _copy_propagation_stats, _copy_rng_state
 from .common import _fingerprint, fes_method, write_json
 from .sampling import middle_sampling_method
 
@@ -371,8 +379,13 @@ def resolve_tempering(config, system):
     scheme = dynamics.get("integrator", "cayley-bcb")
     if thermostat == "pile-l":
         sampling_method = middle_sampling_method(scheme, sampling.get("integrator"))
+        raw_gamma = sampling.get("gamma_centroid", 1.0)
+        if isinstance(raw_gamma, (bool, np.bool_)):
+            raise ValueError("sampling.gamma_centroid must be positive and finite")
         gamma = finite_real(
-            sampling.get("gamma_centroid", 1.0), "sampling.gamma_centroid", positive=True
+            parse_quantity(raw_gamma, "frequency"),
+            "sampling.gamma_centroid",
+            positive=True,
         )
     else:
         expected = scheme + "-andersen"
@@ -906,6 +919,141 @@ def _advance_one(dynamics, state, bias, options):
     dynamics.propagate(state, 1, bias=bias, record_centroids=False)
 
 
+def _next_segment_event(step, stop, options, method_options):
+    nxt = stop
+    if step < options.analysis_start:
+        first_sample = options.analysis_start + options.sample_interval
+        if first_sample < nxt:
+            nxt = first_sample
+    else:
+        rem = (step - options.analysis_start) % options.sample_interval
+        next_sample = step + (options.sample_interval - rem)
+        if next_sample < nxt:
+            nxt = next_sample
+    if options.fes_method == "metadynamics":
+        freeze_abs = options.neq + method_options["freeze"]
+        if step < freeze_abs:
+            pace = method_options["pace"]
+            if step < options.neq:
+                next_dep = options.neq + pace
+            else:
+                rem = (step - options.neq) % pace
+                next_dep = step + (pace - rem)
+            if next_dep <= freeze_abs and next_dep < nxt:
+                nxt = next_dep
+    return nxt
+
+
+def _advance_block_steps(dynamics, state, bias, count, options, endpoint_potential):
+    if count <= 0:
+        return
+    if options.thermostat == "pile-l":
+        if _original_methods(dynamics, _SAMPLING_STEP_METHODS):
+            done = 0
+            while done < count:
+                chunk = min(count - done, int(dynamics.block_steps), 4096)
+                ep = endpoint_potential if (done + chunk == count) else None
+                propagate_sampling_block(
+                    dynamics, state, chunk, thermostat="pile-l",
+                    method=options.sampling_method,
+                    gamma_centroid=options.gamma_centroid,
+                    bias=bias, cv=None, observe=np.zeros(chunk, dtype=bool),
+                    record_energy=False, check_energy=False, raise_on_error=True,
+                    _endpoint_potential=ep,
+                )
+                done += chunk
+        else:
+            for _ in range(count):
+                _advance_one(dynamics, state, bias, options)
+        return
+    done = 0
+    interval = options.andersen_interval
+    while done < count:
+        if state.step % interval == 0:
+            state.p[:] = dynamics.sample_momenta()
+        chunk = min(count - done, interval - state.step % interval, int(dynamics.block_steps), 4096)
+        dynamics.propagate_block(
+            state, chunk, bias=bias, record_energy=False, raise_on_error=True,
+        )
+        done += chunk
+
+
+def _propagate_segment(
+    dynamics, state, active_bias, active_base_bias, base_biases, cv,
+    provider, config, system, options, method_options, stop,
+    *, need_exchange_u=True,
+):
+    sample_steps, positions, reduced, estimators, cvs = [], [], [], [], []
+    ep = {}
+    while state.step < stop:
+        target_step = _next_segment_event(state.step, stop, options, method_options)
+        ep.clear()
+        _advance_block_steps(
+            dynamics, state, active_bias, target_step - state.step, options,
+            ep if (target_step == stop and options.thermostat == "pile-l") else None,
+        )
+        if options.fes_method == "metadynamics":
+            production = state.step - options.neq
+            if (production > 0
+                    and production % method_options["pace"] == 0
+                    and production <= method_options["freeze"]):
+                active_base_bias.deposit(
+                    cv.value(state.q), step=state.step, time=state.time
+                )
+        if (state.step > options.analysis_start
+                and (state.step - options.analysis_start) % options.sample_interval == 0):
+            values = evaluate_thermodynamic_states(
+                provider, state.q, config, system, options, base_biases, cv
+            )
+            sample_steps.append(state.step)
+            positions.append(state.q.copy())
+            reduced.append(values[0])
+            estimators.append(values[1])
+            cvs.append(values[2])
+    if sample_steps and sample_steps[-1] == stop:
+        exchange_u = reduced[-1].copy()
+    elif not need_exchange_u:
+        exchange_u = np.zeros(options.nstates, dtype=float)
+    elif (options.mode == "temperature" and options.target == "none"
+          and all(b is None for b in base_biases) and "potential" in ep):
+        p_beads = config["beads"]
+        masses = np.asarray(system.masses)[None, :, None]
+        disp = state.q - np.roll(state.q, -1, axis=0)
+        spring_quad = float(np.sum(masses * disp * disp))
+        pot_e = float(ep["potential"])
+        exchange_u = np.empty(options.nstates, dtype=float)
+        for idx, beta in enumerate(options.betas):
+            spring = 0.5 * (p_beads / beta) ** 2 * spring_quad
+            exchange_u[idx] = beta / p_beads * (spring + pot_e)
+        if not np.isfinite(exchange_u).all():
+            raise FloatingPointError("tempering reduced energies are nonfinite")
+    else:
+        exchange_u, _, _ = evaluate_thermodynamic_states(
+            provider, state.q, config, system, options, base_biases, cv
+        )
+    bias_state = (
+        active_base_bias.hills if options.fes_method == "metadynamics" else []
+    )
+    count = len(sample_steps)
+    return {
+        "q": state.q.copy(),
+        "p": state.p.copy(),
+        "rng": _copy_rng_state(dynamics.rng),
+        "propagation": _copy_propagation_stats(dynamics.propagation_stats),
+        "bias_state": bias_state,
+        "exchange_u": exchange_u,
+        "sample_steps": np.asarray(sample_steps, dtype=np.int64),
+        "sample_positions": np.asarray(positions, dtype=float).reshape(
+            count, config["beads"], system.natoms, 3
+        ),
+        "sample_u": np.asarray(reduced, dtype=float).reshape(count, options.nstates),
+        "sample_estimators": np.asarray(estimators, dtype=float).reshape(
+            count, options.nstates, len(ESTIMATOR_NAMES)
+        ),
+        "sample_cv": np.asarray(cvs, dtype=float).reshape(count, options.cv_dimension),
+    }
+
+
 def _propagate_replica(task):
     config, system = task["config"], task["system"]
     output = Path(task["output"])
@@ -923,7 +1071,6 @@ def _propagate_replica(task):
     )
     active_base_bias = base_biases[slot]
     active_bias = _effective_bias(active_base_bias, options.lambdas[slot], options.target)
-    sample_steps, positions, reduced, estimators, cvs = [], [], [], [], []
     with task_potential(
         config["potential"], system,
         reuse=config.get("parallel", {}).get("reuse_potentials", True),
@@ -942,33 +1089,11 @@ def _propagate_replica(task):
             saved["q"][walker], saved["p"][walker], saved["elapsed"],
             saved["elapsed"] * options.dt,
         )
-        while state.step < stop:
-            _advance_one(dynamics, state, active_bias, options)
-            if options.fes_method == "metadynamics":
-                production = state.step - options.neq
-                if (production > 0
-                        and production % method_options["pace"] == 0
-                        and production <= method_options["freeze"]):
-                    active_base_bias.deposit(
-                        cv.value(state.q), step=state.step, time=state.time
-                    )
-            if (state.step > options.analysis_start
-                    and (state.step - options.analysis_start) % options.sample_interval == 0):
-                values = evaluate_thermodynamic_states(
-                    provider, state.q, config, system, options, base_biases, cv
-                )
-                sample_steps.append(state.step)
-                positions.append(state.q.copy())
-                reduced.append(values[0])
-                estimators.append(values[1])
-                cvs.append(values[2])
-        exchange_u, _, _ = evaluate_thermodynamic_states(
-            provider, state.q, config, system, options, base_biases, cv
+        seg = _propagate_segment(
+            dynamics, state, active_bias, active_base_bias, base_biases, cv,
+            provider, config, system, options, method_options, stop,
+            need_exchange_u=True,
         )
-    bias_state = (
-        active_base_bias.hills if options.fes_method == "metadynamics" else []
-    )
-    count = len(sample_steps)
     stage = _stage_path(output, saved["generation"], walker)
     atomic_savez(
         stage,
@@ -979,21 +1104,17 @@ def _propagate_replica(task):
         slot=np.asarray(slot, dtype=np.int64),
         start=np.asarray(saved["elapsed"], dtype=np.int64),
         stop=np.asarray(stop, dtype=np.int64),
-        q=state.q,
-        p=state.p,
-        rng=np.asarray(_json(rng.bit_generator.state)),
-        propagation=np.asarray(_json(dynamics.propagation_stats)),
-        bias_state=np.asarray(_json(bias_state)),
-        sample_steps=np.asarray(sample_steps, dtype=np.int64),
-        sample_positions=np.asarray(positions, dtype=float).reshape(
-            count, config["beads"], system.natoms, 3
-        ),
-        sample_u=np.asarray(reduced, dtype=float).reshape(count, options.nstates),
-        sample_estimators=np.asarray(estimators, dtype=float).reshape(
-            count, options.nstates, len(ESTIMATOR_NAMES)
-        ),
-        sample_cv=np.asarray(cvs, dtype=float).reshape(count, options.cv_dimension),
-        exchange_u=exchange_u,
+        q=seg["q"],
+        p=seg["p"],
+        rng=np.asarray(_json(seg["rng"])),
+        propagation=np.asarray(_json(seg["propagation"])),
+        bias_state=np.asarray(_json(seg["bias_state"])),
+        sample_steps=seg["sample_steps"],
+        sample_positions=seg["sample_positions"],
+        sample_u=seg["sample_u"],
+        sample_estimators=seg["sample_estimators"],
+        sample_cv=seg["sample_cv"],
+        exchange_u=seg["exchange_u"],
     )
     return {
         "walker": walker,
@@ -1002,8 +1123,70 @@ def _propagate_replica(task):
         "stop": stop,
         "generation": saved["generation"],
         "stage": str(stage),
-        "exchange_u": exchange_u.tolist(),
+        "exchange_u": seg["exchange_u"].tolist(),
     }
+
+
+_ORIGINAL_PROPAGATE_REPLICA = _propagate_replica
+_TEMPERING_WORKER_STATE = {}
+
+
+def _close_tempering_worker():
+    cm = _TEMPERING_WORKER_STATE.pop("provider_cm", None)
+    _TEMPERING_WORKER_STATE.clear()
+    if cm is not None:
+        cm.__exit__(None, None, None)
+
+
+def _init_tempering_worker(config, system):
+    _close_tempering_worker()
+    options = resolve_tempering(config, system)
+    cm = task_potential(
+        config["potential"], system,
+        reuse=config.get("parallel", {}).get("reuse_potentials", True),
+    )
+    provider = cm.__enter__()
+    _static(provider)
+    _TEMPERING_WORKER_STATE.update(
+        config=config,
+        system=system,
+        options=options,
+        provider_cm=cm,
+        provider=provider,
+        dynamics_by_slot={},
+    )
+    atexit.register(_close_tempering_worker)
+
+
+def _run_tempering_worker_chunk(payload):
+    walker, slot, q, p, elapsed, stop, rng_state, stats, bias_states, need_exchange_u = payload
+    ws = _TEMPERING_WORKER_STATE
+    config, system, options, provider = ws["config"], ws["system"], ws["options"], ws["provider"]
+    base_biases, cv, method_options = _slot_biases(config, system, options, bias_states)
+    active_base_bias = base_biases[slot]
+    active_bias = _effective_bias(active_base_bias, options.lambdas[slot], options.target)
+    dyn = ws["dynamics_by_slot"].get(slot)
+    if dyn is None:
+        active_provider = (
+            _ScaledPotential(provider, options.lambdas[slot], options.target)
+            if options.target in ("potential", "split_slow")
+            else provider
+        )
+        dyn = _dynamics(config, system, active_provider, options.betas[slot],
+                        np.random.default_rng(0), options)
+        ws["dynamics_by_slot"][slot] = dyn
+    dyn.rng.bit_generator.state = rng_state
+    dyn.propagation_stats = stats
+    state = State(np.array(q, dtype=float, copy=True), np.array(p, dtype=float, copy=True),
+                  int(elapsed), int(elapsed) * options.dt)
+    seg = _propagate_segment(
+        dyn, state, active_bias, active_base_bias, base_biases, cv,
+        provider, config, system, options, method_options, stop,
+        need_exchange_u=need_exchange_u,
+    )
+    seg["walker"] = walker
+    seg["slot"] = slot
+    return seg
 
 
 def _stage_result_from_path(path, options):
@@ -1500,6 +1683,196 @@ def _analyze(config, system, output, options, *, return_data=False):
     return result
 
 
+def _run_tempering_fast(config, system, output, options, plan):
+    """Persistent in-memory / persistent-pool coordinator with buffered checkpointing.
+
+    Produces bitwise identical checkpoints and trajectories to the per-generation
+    staged path while avoiding per-exchange process respawns, per-exchange stage
+    fsyncs, and O(N_gen^2) full-history checkpoint rewrites.
+    """
+    current = _read_checkpoint(config, system, output, options, history=True)
+    r = options.nstates
+    elapsed = int(current["elapsed"])
+    generation = int(current["generation"])
+    q = current["q"].copy()
+    momenta = current["p"].copy()
+    rngs = [copy.deepcopy(s) for s in current["rng"]]
+    propagations = [copy.deepcopy(s) for s in current["propagation"]]
+    slots = current["slot_of_walker"].copy()
+    attempts = current["attempts"].copy()
+    accepts = current["accepts"].copy()
+    exchange_rng = np.random.default_rng(0)
+    exchange_rng.bit_generator.state = copy.deepcopy(current["exchange_rng"])
+    sweep = int(current["sweep"])
+    bias_states = copy.deepcopy(current["bias_states"])
+
+    sample_steps_chunks = [current["sample_steps"]]
+    sample_slots_chunks = [current["sample_slots"]]
+    sample_pos_chunks = [current["sample_positions"]]
+    sample_u_chunks = [current["sample_u"]]
+    sample_est_chunks = [current["sample_estimators"]]
+    sample_cv_chunks = [current["sample_cv"]]
+    exchange_steps_chunks = [current["exchange_steps"]]
+    assignment_chunks = [current["assignment_history"]]
+
+    def flush():
+        data = {
+            "elapsed": elapsed,
+            "generation": generation,
+            "q": q,
+            "p": momenta,
+            "rng": rngs,
+            "slot_of_walker": slots,
+            "attempts": attempts,
+            "accepts": accepts,
+            "exchange_rng": _copy_rng_state(exchange_rng),
+            "sweep": sweep,
+            "propagation": propagations,
+            "bias_states": bias_states,
+            "exchange_steps": np.concatenate(exchange_steps_chunks),
+            "assignment_history": np.concatenate(assignment_chunks, axis=0),
+            "sample_steps": np.concatenate(sample_steps_chunks),
+            "sample_slots": np.concatenate(sample_slots_chunks, axis=0),
+            "sample_positions": np.concatenate(sample_pos_chunks, axis=0),
+            "sample_u": np.concatenate(sample_u_chunks, axis=0),
+            "sample_estimators": np.concatenate(sample_est_chunks, axis=0),
+            "sample_cv": np.concatenate(sample_cv_chunks, axis=0),
+        }
+        _write_checkpoint(_checkpoint_path(output), config, system, options, data)
+
+    use_pool = (
+        plan.backend == "process"
+        and plan.trajectory_workers > 1
+        and r > 1
+        and not mp.current_process().daemon
+    )
+    if use_pool:
+        try:
+            pickle.dumps((config, system))
+        except Exception:
+            use_pool = False
+
+    pool = None
+    provider_cm = None
+    provider = None
+    dynamics_by_slot = {}
+    try:
+        if use_pool:
+            pool = ProcessPoolExecutor(
+                max_workers=min(r, plan.trajectory_workers),
+                mp_context=mp.get_context("spawn"),
+                initializer=_init_tempering_worker,
+                initargs=(config, system),
+            )
+        else:
+            provider_cm = task_potential(
+                config["potential"], system,
+                reuse=config.get("parallel", {}).get("reuse_potentials", True),
+            )
+            provider = provider_cm.__enter__()
+            _static(provider)
+
+        while elapsed < options.total:
+            stop = _next_boundary(elapsed, options)
+            due = _exchange_due(stop, options)
+            if pool is not None:
+                payloads = [
+                    (walker, int(slots[walker]), q[walker], momenta[walker],
+                     elapsed, stop, rngs[walker], propagations[walker],
+                     bias_states, due)
+                    for walker in range(r)
+                ]
+                stages = list(pool.map(_run_tempering_worker_chunk, payloads))
+            else:
+                base_biases, cv, method_options = _slot_biases(
+                    config, system, options, bias_states
+                )
+                stages = []
+                for walker in range(r):
+                    slot = int(slots[walker])
+                    dyn = dynamics_by_slot.get(slot)
+                    if dyn is None:
+                        active_provider = (
+                            _ScaledPotential(provider, options.lambdas[slot], options.target)
+                            if options.target in ("potential", "split_slow")
+                            else provider
+                        )
+                        dyn = _dynamics(config, system, active_provider, options.betas[slot],
+                                        np.random.default_rng(0), options)
+                        dynamics_by_slot[slot] = dyn
+                    dyn.rng.bit_generator.state = rngs[walker]
+                    dyn.propagation_stats = propagations[walker]
+                    state = State(q[walker].copy(), momenta[walker].copy(),
+                                  elapsed, elapsed * options.dt)
+                    active_base_bias = base_biases[slot]
+                    active_bias = _effective_bias(
+                        active_base_bias, options.lambdas[slot], options.target
+                    )
+                    seg = _propagate_segment(
+                        dyn, state, active_bias, active_base_bias, base_biases, cv,
+                        provider, config, system, options, method_options, stop,
+                        need_exchange_u=due,
+                    )
+                    seg["walker"] = walker
+                    seg["slot"] = slot
+                    stages.append(seg)
+
+            clocks = stages[0]["sample_steps"]
+            if any(not np.array_equal(stage["sample_steps"], clocks) for stage in stages[1:]):
+                raise ValueError("tempering replica sample clocks diverged")
+            q = np.stack([stage["q"] for stage in stages])
+            momenta = np.stack([stage["p"] for stage in stages])
+            rngs = [stage["rng"] for stage in stages]
+            propagations = [stage["propagation"] for stage in stages]
+            for stage in stages:
+                bias_states[stage["slot"]] = stage["bias_state"]
+            old_slots = slots.copy()
+            exchanged = False
+            if due:
+                energy = np.stack([stage["exchange_u"] for stage in stages])
+                for left, right in exchange_pairs(r, options.pairing, sweep):
+                    walker_at_slot = np.empty(r, dtype=np.int64)
+                    walker_at_slot[slots] = np.arange(r, dtype=np.int64)
+                    first, second = int(walker_at_slot[left]), int(walker_at_slot[right])
+                    log_ratio = float(
+                        energy[first, left] + energy[second, right]
+                        - energy[first, right] - energy[second, left]
+                    )
+                    attempts[left] += 1
+                    if metropolis_accept(log_ratio, exchange_rng):
+                        if options.mode == "temperature":
+                            momenta[first] *= temperature_momentum_scale(
+                                options.betas[left], options.betas[right]
+                            )
+                            momenta[second] *= temperature_momentum_scale(
+                                options.betas[right], options.betas[left]
+                            )
+                        slots[first], slots[second] = right, left
+                        accepts[left] += 1
+                    exchanged = True
+                sweep += 1
+            count = len(clocks)
+            if count:
+                sample_steps_chunks.append(clocks)
+                sample_slots_chunks.append(np.broadcast_to(old_slots, (count, r)).copy())
+                sample_pos_chunks.append(np.stack([s["sample_positions"] for s in stages], axis=1))
+                sample_u_chunks.append(np.stack([s["sample_u"] for s in stages], axis=1))
+                sample_est_chunks.append(np.stack([s["sample_estimators"] for s in stages], axis=1))
+                sample_cv_chunks.append(np.stack([s["sample_cv"] for s in stages], axis=1))
+            if exchanged:
+                exchange_steps_chunks.append(np.asarray([stop], dtype=np.int64))
+                assignment_chunks.append(slots[None, :].copy())
+            elapsed = stop
+            generation += 1
+            if elapsed % options.checkpoint_interval == 0 or elapsed == options.total:
+                flush()
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
+        if provider_cm is not None:
+            provider_cm.__exit__(None, None, None)
+
+
 def run_tempering(config, system, output, *, return_data=False):
     """Run or resume the validated tempering ensemble."""
     options = resolve_tempering(config, system)
@@ -1508,29 +1881,40 @@ def run_tempering(config, system, output, *, return_data=False):
         status = root_call(
             _recover_staged, config, system, Path(output), options, status["staged"]
         )
-    while not status["complete"]:
-        stop = _next_boundary(status["elapsed"], options)
-        tasks = [
-            {
-                "config": copy.deepcopy(config),
-                "system": system,
-                "output": str(output),
-                "walker": walker,
-                "start": status["elapsed"],
-                "stop": stop,
-                "generation": status["generation"],
-            }
-            for walker in range(options.nstates)
-        ]
-        results = run_tasks(_propagate_replica, tasks, config.get("parallel", {}))
-        status = root_call(
-            _commit_generation,
-            config,
-            system,
-            Path(output),
-            options,
-            results,
-        )
+    plan = execution_plan(config.get("parallel", {}))
+    use_fast = (
+        not status["complete"]
+        and _propagate_replica is _ORIGINAL_PROPAGATE_REPLICA
+        and plan.backend != "mpi"
+        and plan.mode == "serial"
+        and plan.bead_workers == 1
+    )
+    if use_fast:
+        _run_tempering_fast(config, system, Path(output), options, plan)
+    else:
+        while not status["complete"]:
+            stop = _next_boundary(status["elapsed"], options)
+            tasks = [
+                {
+                    "config": copy.deepcopy(config),
+                    "system": system,
+                    "output": str(output),
+                    "walker": walker,
+                    "start": status["elapsed"],
+                    "stop": stop,
+                    "generation": status["generation"],
+                }
+                for walker in range(options.nstates)
+            ]
+            results = run_tasks(_propagate_replica, tasks, config.get("parallel", {}))
+            status = root_call(
+                _commit_generation,
+                config,
+                system,
+                Path(output),
+                options,
+                results,
+            )
     return root_call(
         _analyze,
         config,

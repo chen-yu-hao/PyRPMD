@@ -174,8 +174,10 @@ class CommittorSampler:
             if any(p is not None for p in getattr(coordinate, "periods", (None,))):
                 raise ValueError("committor requires ordered nonperiodic CV")
             self._coordinate = coordinate.value
+            self._cv_obj = coordinate
         elif callable(coordinate):
             self._coordinate = coordinate
+            self._cv_obj = None
         else:
             raise TypeError("coordinate must be a scalar CV or callable on q")
         self.rng = np.random.default_rng(seed)
@@ -245,21 +247,30 @@ class CommittorSampler:
 
     def shoot(self, configuration):
         """Unbiased single shot; failed PES/CV calls do not become censoring."""
+        from .transition_interface import _propagate_until
+        from .workflows.biased_sampling import _copy_rng_state
+
         self._check_dynamics()
         state = self._initial_state(configuration)
         value = self._value(state.q)
         initial = self._basin(value)
         if initial:
             return CommittorShot(initial, 0, value, state)
-        saved = copy.deepcopy(self.rng.bit_generator.state)
+        saved = _copy_rng_state(self.rng)
         try:
             state.p[:] = self._momenta()
-            for _ in range(self.max_steps):
-                self.dynamics.step(state)
-                value = self._value(state.q)
-                basin = self._basin(value)
-                if basin:
-                    break
+            hit, _, _, last_val = _propagate_until(
+                self.dynamics, state, self.max_steps,
+                cv_obj=self._cv_obj,
+                value_fn=self._value,
+                stop_fn=lambda v: self._basin(v) is not None,
+                stop_mask_fn=lambda vals: (vals <= self.basin_a) | (vals >= self.basin_b),
+                record_states=False,
+                initial_chunk=32,
+            )
+            if last_val is not None:
+                value = last_val
+            basin = self._basin(value) if hit else None
             return CommittorShot(basin or "unresolved", state.step, value, state)
         except Exception:
             self.rng.bit_generator.state = saved

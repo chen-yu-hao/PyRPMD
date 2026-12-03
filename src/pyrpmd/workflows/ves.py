@@ -205,21 +205,26 @@ def _new_bias(cv, options, beta, state=None):
 
 
 class _VESUpdate:
+    _version_tracks_mutation = True
+
     def __init__(self, bias, cv, options, beta):
         self.bias, self.cv, self.options, self.beta = bias, cv, options, beta
+
+    def bias_version(self):
+        return self.bias.updates
 
     def due(self, production):
         # Even observations between coefficient updates mutate partial moments.
         return self.options["freeze"] is None or production <= self.options["freeze"]
 
     def snapshot(self):
-        return self.bias.state_dict()
+        return self.bias._fast_snapshot()
 
     def apply(self, value, state):
         self.bias.observe(value)
 
     def restore(self, snapshot):
-        self.bias = _new_bias(self.cv, self.options, self.beta, snapshot)
+        self.bias._fast_restore(snapshot)
 
 
 def _identity(config, system, replica):

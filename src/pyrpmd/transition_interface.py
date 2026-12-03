@@ -18,6 +18,7 @@ from typing import Callable
 import numpy as np
 
 from .analysis.fes import statistical_inefficiency
+from .block_propagation import PropagationError
 from .constants import ATOMIC_TIME_S
 from .dynamics import (
     _BLOCK_DYNAMICS_METHODS,
@@ -26,8 +27,133 @@ from .dynamics import (
     Dynamics,
     State,
 )
+from .potentials.base import evaluate_checked
 from .validation import finite_real
 from .validation import integer_count as _integer
+
+
+def _propagate_until(
+    dynamics, state, budget, *, cv_obj, value_fn, stop_fn, stop_mask_fn,
+    record_states=True, initial_force=None, initial_chunk=16, max_chunk=256,
+):
+    """Advance ``state`` up to ``budget`` NVE steps until ``stop_fn`` triggers.
+
+    Uses adaptive chunked native C++ ``propagate_block`` when eligible (checking
+    hits BEFORE overshoot errors so physical stopping states are exact), and
+    falls back to a Python FSAL loop (1.0 PES/step, zero overshoot).
+    Returns ``(hit, states, values, last_value)``.
+    """
+    states = [] if record_states else None
+    values = [] if record_states else None
+    last_value = None
+    if budget <= 0:
+        return False, states, values, last_value
+
+    can_native = cv_obj is not None and dynamics.can_fuse(bias=None, observe=cv_obj)
+    if dynamics.loop_backend == "native" and not can_native:
+        raise RuntimeError(
+            "native path propagation required but unsupported for this potential/CV"
+        )
+    if can_native:
+        remaining = int(budget)
+        chunk = min(remaining, initial_chunk)
+        limit = min(int(dynamics.block_steps), max_chunk, 4096)
+        while remaining > 0:
+            count = min(remaining, chunk)
+            block = dynamics.propagate_block(
+                state, count, cv=cv_obj, record_energy=False,
+                record_states=True, backend="native", raise_on_error=False,
+            )
+            completed = int(block.completed)
+            if completed > 0:
+                vals = block.values[:completed, 0]
+                hits = np.flatnonzero(stop_mask_fn(vals))
+                if len(hits):
+                    hit_idx = int(hits[0])
+                    if record_states:
+                        for k in range(hit_idx + 1):
+                            states.append(State(
+                                block.q[k].copy(), block.p[k].copy(),
+                                int(block.steps[k]), float(block.times[k]),
+                            ))
+                            values.append(float(vals[k]))
+                    np.copyto(state.q, block.q[hit_idx])
+                    np.copyto(state.p, block.p[hit_idx])
+                    state.step = int(block.steps[hit_idx])
+                    state.time = float(block.times[hit_idx])
+                    overshoot = completed - (hit_idx + 1)
+                    if overshoot:
+                        dynamics.propagation_stats["native_steps"] = max(
+                            0, dynamics.propagation_stats["native_steps"] - overshoot
+                        )
+                    return True, states, values, float(vals[hit_idx])
+                if record_states:
+                    for k in range(completed):
+                        states.append(State(
+                            block.q[k].copy(), block.p[k].copy(),
+                            int(block.steps[k]), float(block.times[k]),
+                        ))
+                        values.append(float(vals[k]))
+                last_value = float(vals[completed - 1])
+            if block.error is not None:
+                # Error happened before any stopping condition was reached.
+                # Re-run the single failing step in Python to preserve the exact
+                # original exception type/message expected by callers.
+                dynamics.step(state)
+                raise PropagationError(block)
+            remaining -= completed
+            chunk = min(chunk * 2, limit)
+        return False, states, values, last_value
+
+    # Python FSAL loop: 1.0 PES/step, zero overshoot, bitwise identical to Dynamics.step.
+    kernel = dynamics.integrator
+    dynamics._check_parameters()
+    dt = float(dynamics.dt)
+    h = 0.5 * dt
+    has_fixed = bool(dynamics.fixed_atoms)
+    fixed_idx = dynamics._fixed_indices
+    trial_q = state.q.copy()
+    trial_p = state.p.copy()
+    kernel._check(trial_q, trial_p)
+    dynamics._check_fixed(trial_q, trial_p)
+    if initial_force is not None:
+        force = initial_force.copy()
+    else:
+        res0 = evaluate_checked(dynamics.potential, trial_q)
+        force = res0.forces.copy()
+        if has_fixed:
+            force[:, fixed_idx, :] = 0.0
+    for _ in range(budget):
+        next_time = state.time + dt
+        if not math.isfinite(next_time):
+            raise FloatingPointError("nonfinite integration clock")
+        kernel.kick(trial_p, force, h)
+        if has_fixed:
+            dynamics._project_fixed(trial_q, trial_p)
+        kernel.free_step(trial_q, trial_p)
+        if has_fixed:
+            dynamics._project_fixed(trial_q, trial_p)
+        res = evaluate_checked(dynamics.potential, trial_q)
+        np.copyto(force, res.forces)
+        if has_fixed:
+            force[:, fixed_idx, :] = 0.0
+        kernel.kick(trial_p, force, h)
+        if has_fixed:
+            dynamics._project_fixed(trial_q, trial_p)
+        if not np.isfinite(trial_q).all() or not np.isfinite(trial_p).all():
+            raise FloatingPointError("nonfinite integration state")
+        np.copyto(state.q, trial_q)
+        np.copyto(state.p, trial_p)
+        state.step += 1
+        state.time = next_time
+        val = value_fn(state.q)
+        last_value = val
+        if record_states:
+            states.append(State(trial_q.copy(), trial_p.copy(), state.step, state.time))
+            values.append(val)
+        if stop_fn(val):
+            return True, states, values, val
+    return False, states, values, last_value
 
 _finite = partial(finite_real, coerce=True, message='{name} must be finite')
 
@@ -201,8 +327,10 @@ class TransitionInterfaceSampler:
             if any(period is not None for period in getattr(coordinate, "periods", (None,))):
                 raise ValueError("TIS requires an ordered, nonperiodic scalar coordinate")
             self._coordinate = coordinate.value
+            self._cv_obj = coordinate
         elif callable(coordinate):
             self._coordinate = coordinate
+            self._cv_obj = None
         else:
             raise TypeError("coordinate must be a scalar CV or callable on q")
         self.dynamics = dynamics
@@ -312,24 +440,79 @@ class TransitionInterfaceSampler:
             raise ValueError("initial path is outside the requested interface ensemble")
         state = path.state(0)
         self.dynamics._check_fixed(state.q, state.p)
-        for frame in range(1, len(path)):
-            self.dynamics.step(state)
-            if not (
-                np.allclose(state.q, path.q[frame], rtol=2e-10, atol=2e-11)
-                and np.allclose(state.p, path.p[frame], rtol=2e-10, atol=2e-11)
-            ):
-                raise ValueError("initial path is not a trajectory of the configured Dynamics")
+        total_steps = len(path) - 1
+        if total_steps > 0:
+            if self.dynamics.can_fuse(bias=None, observe=None):
+                frame_offset = 1
+                remaining = total_steps
+                limit = min(int(self.dynamics.block_steps), 4096)
+                while remaining > 0:
+                    count = min(remaining, limit)
+                    block = self.dynamics.propagate_block(
+                        state, count, record_energy=False, record_states=True,
+                        backend="native", raise_on_error=True,
+                    )
+                    if not (
+                        np.allclose(block.q, path.q[frame_offset:frame_offset + count], rtol=2e-10, atol=2e-11)
+                        and np.allclose(block.p, path.p[frame_offset:frame_offset + count], rtol=2e-10, atol=2e-11)
+                    ):
+                        raise ValueError("initial path is not a trajectory of the configured Dynamics")
+                    frame_offset += count
+                    remaining -= count
+            else:
+                dyn = self.dynamics
+                kernel = dyn.integrator
+                dt = float(dyn.dt)
+                h = 0.5 * dt
+                has_fixed = bool(dyn.fixed_atoms)
+                fixed_idx = dyn._fixed_indices
+                force = evaluate_checked(dyn.potential, state.q).forces.copy()
+                if has_fixed:
+                    force[:, fixed_idx, :] = 0.0
+                for frame in range(1, len(path)):
+                    next_time = state.time + dt
+                    if not math.isfinite(next_time):
+                        raise FloatingPointError("nonfinite integration clock")
+                    kernel.kick(state.p, force, h)
+                    if has_fixed:
+                        dyn._project_fixed(state.q, state.p)
+                    kernel.free_step(state.q, state.p)
+                    if has_fixed:
+                        dyn._project_fixed(state.q, state.p)
+                    np.copyto(force, evaluate_checked(dyn.potential, state.q).forces)
+                    if has_fixed:
+                        force[:, fixed_idx, :] = 0.0
+                    kernel.kick(state.p, force, h)
+                    if has_fixed:
+                        dyn._project_fixed(state.q, state.p)
+                    if not np.isfinite(state.q).all() or not np.isfinite(state.p).all():
+                        raise FloatingPointError("nonfinite integration state")
+                    state.step += 1
+                    state.time = next_time
+                    if not (
+                        np.allclose(state.q, path.q[frame], rtol=2e-10, atol=2e-11)
+                        and np.allclose(state.p, path.p[frame], rtol=2e-10, atol=2e-11)
+                    ):
+                        raise ValueError("initial path is not a trajectory of the configured Dynamics")
         return path
 
-    def _propagate_to_basin(self, state, budget):
-        states, values = [], []
-        for _ in range(budget):
-            self.dynamics.step(state)
-            value = self.value(state.q)
-            states.append(state.copy())
-            values.append(value)
-            if self._basin(value):
-                return states, values
+    def _stop_mask(self, values):
+        if type(self)._basin is TransitionInterfaceSampler._basin:
+            return (values <= self.basin_a) | (values >= self.basin_b)
+        return np.fromiter((bool(self._basin(float(x))) for x in values), dtype=bool, count=len(values))
+
+    def _propagate_to_basin(self, state, budget, *, initial_force=None):
+        hit, states, values, _ = _propagate_until(
+            self.dynamics, state, budget,
+            cv_obj=self._cv_obj,
+            value_fn=self.value,
+            stop_fn=lambda v: bool(self._basin(v)),
+            stop_mask_fn=self._stop_mask,
+            record_states=True,
+            initial_force=initial_force,
+        )
+        if hit:
+            return states, values
         raise PathGenerationError("max_path_steps")
 
     def generate_path(self, shooting_state, interface_index=0):
@@ -352,15 +535,25 @@ class TransitionInterfaceSampler:
         value = self.value(center.q)
         if role == "interior" and self._basin(value):
             raise ValueError("shooting configuration must lie outside both basins")
+        initial_force = None
+        if (role == "interior"
+                and not (self._cv_obj is not None and self.dynamics.can_fuse(bias=None, observe=self._cv_obj))):
+            initial_force = evaluate_checked(self.dynamics.potential, center.q).forces.copy()
+            if self.dynamics.fixed_atoms:
+                initial_force[:, self.dynamics._fixed_indices, :] = 0.0
         back, bv, forward, fv = [], [], [], []
         if role != "start":
             backward = State(center.q, -center.p)
             reserved_forward_step = int(role == "interior")
-            back, bv = self._propagate_to_basin(backward, self.max_path_steps - reserved_forward_step)
+            back, bv = self._propagate_to_basin(
+                backward, self.max_path_steps - reserved_forward_step, initial_force=initial_force
+            )
             if bv[-1] > self.basin_a:
                 raise PathGenerationError("backward_not_A")
         if role != "end":
-            forward, fv = self._propagate_to_basin(center.copy(), self.max_path_steps - len(back))
+            forward, fv = self._propagate_to_basin(
+                center.copy(), self.max_path_steps - len(back), initial_force=initial_force
+            )
         q = [state.q for state in reversed(back)] + [center.q] + [state.q for state in forward]
         p = [-state.p for state in reversed(back)] + [center.p] + [state.p for state in forward]
         path = TISPath(q, p, bv[::-1] + [value] + fv, self.dynamics.dt)

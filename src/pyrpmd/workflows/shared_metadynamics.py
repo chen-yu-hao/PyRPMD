@@ -21,7 +21,14 @@ from ..units import parse_quantity
 from .common import _fingerprint, fingerprint_matches, write_json
 from .metadynamics import resolve_metadynamics, resolve_walls
 from .sampling import legacy_metadynamics_sampling, validate_andersen_schedule
-from .biased_sampling import supersede_failure
+from .biased_sampling import (
+    _HistoryFSAL,
+    _copy_rng_state,
+    _make_history_fsal,
+    SamplingRuntime,
+    supersede_failure,
+)
+from .abf import _fsal_integrate
 from ._walker_failures import record_walker_failure, walker_failure_path
 
 
@@ -175,7 +182,8 @@ def run_shared_metadynamics(config, system, output, *, return_data=False):
         dynamics = []
         for walker in range(walkers):
             provider = make_potential(config["potential"], system)
-            stack.callback(provider.close)
+            if hasattr(provider, "close"):
+                stack.callback(provider.close)
             dynamics.append(Dynamics(provider, system.masses, config["beta"], config["beads"],
                 config["sampling"].get("dt_au", config["dt_au"]),
                 seed=np.random.SeedSequence([config.get("seed",0), 2267, walker]),
@@ -196,8 +204,9 @@ def run_shared_metadynamics(config, system, output, *, return_data=False):
         walls = resolve_walls(config,system)
         total_bias = CompositeBias(bias,walls)
         shape = (walkers,config["beads"],system.natoms,3)
+        fingerprint = _fingerprint(config,system,{"shared_metadynamics":1})
         def save():
-            atomic_savez(path,kind=KIND,fingerprint=_fingerprint(config,system,{"shared_metadynamics":1}),
+            atomic_savez(path,kind=KIND,fingerprint=fingerprint,
                 elapsed=elapsed,time=states[0].time,q=np.stack([s.q for s in states]),p=np.stack([s.p for s in states]),
                 rng=json.dumps([d.rng.bit_generator.state for d in dynamics]),hills=json.dumps(bias.hills),
                 sample_steps=np.asarray(saved["sample_steps"],dtype=np.int64),
@@ -206,32 +215,74 @@ def run_shared_metadynamics(config, system, output, *, return_data=False):
                 configurations=np.asarray(saved["configurations"]).reshape(-1,*shape))
         save()
         sampling = config["sampling"]
-        while elapsed < options["neq"]+options["nprod"]:
-            previous = [state.copy() for state in states]
-            rng = [copy.deepcopy(dyn.rng.bit_generator.state) for dyn in dynamics]
+        thermostat = sampling.get("thermostat", "andersen")
+        pile_gamma = (
+            parse_quantity(sampling.get("gamma_centroid", "0.01 fs^-1"), "frequency")
+            if thermostat == "pile-l" else 0.0
+        )
+        pile_method = sampling.get("integrator")
+        andersen_interval = sampling.get("andersen_interval", 10)
+        walls_during_eq = config["metadynamics"].get("walls_during_equilibration", True)
+        checkpoint_steps = config.get("output", {}).get("checkpoint_steps", 1000)
+        total_steps = options["neq"] + options["nprod"]
+        neq = options["neq"]
+        interval = options["interval"]
+        pace = options["pace"]
+        fsals = [
+            _make_history_fsal(
+                SamplingRuntime(st), dyn, sampling, None,
+                getattr(dyn, "plan", None) is not None and dyn.plan.active,
+                pile_gamma,
+            )
+            for dyn, st in zip(dynamics, states)
+        ]
+        use_fsal = all(f is not None for f in fsals)
+        while elapsed < total_steps:
+            if use_fsal:
+                for f, st in zip(fsals, states):
+                    np.copyto(f.backup_q, st.q)
+                    np.copyto(f.backup_p, st.p)
+                prev_clocks = [(st.step, st.time) for st in states]
+            else:
+                previous = [state.copy() for state in states]
+            rng = [_copy_rng_state(dyn.rng) for dyn in dynamics]
             count = bias.hill_count
             try:
-                active = total_bias if elapsed >= options["neq"] or config["metadynamics"].get("walls_during_equilibration",True) else bias
-                for dyn,state in zip(dynamics,states):
-                    if sampling.get("thermostat","andersen") == "pile-l":
-                        dyn.sample_step(state,active,
-                            gamma_centroid=parse_quantity(sampling.get("gamma_centroid","0.01 fs^-1"),"frequency"),
-                            method=sampling.get("integrator"))
-                    else:
-                        if state.step % sampling.get("andersen_interval",10) == 0:
-                            state.p[:]=dyn.sample_momenta()
-                        dyn.step(state,active)
-                production = elapsed+1-options["neq"]
-                record = production > 0 and production % options["interval"] == 0
-                deposit = production > 0 and production % options["pace"] == 0
+                active = total_bias if elapsed >= neq or walls_during_eq else bias
+                if use_fsal:
+                    for f, dyn, st in zip(fsals, dynamics, states):
+                        if thermostat == "andersen" and st.step % andersen_interval == 0:
+                            st.p[:] = dyn.sample_momenta()
+                        _fsal_integrate(f, st, active)
+                else:
+                    for dyn, state in zip(dynamics, states):
+                        if thermostat == "pile-l":
+                            dyn.sample_step(state, active, gamma_centroid=pile_gamma, method=pile_method)
+                        else:
+                            if state.step % andersen_interval == 0:
+                                state.p[:] = dyn.sample_momenta()
+                            dyn.step(state, active)
+                production = elapsed + 1 - neq
+                record = production > 0 and production % interval == 0
+                deposit = production > 0 and production % pace == 0
                 values = np.asarray([cv.value(state.q) for state in states]) if record or deposit else None
                 before = np.asarray(bias.physical_energy(values)) if record else None
                 if deposit:
-                    bias.deposit_walkers(values,step=states[0].step,time=states[0].time)
+                    bias.deposit_walkers(values, step=states[0].step, time=states[0].time)
+                    if use_fsal:
+                        for f in fsals:
+                            f.bias_valid = False
             except BaseException as error:
-                states=previous
-                for dyn,state_rng in zip(dynamics,rng):
-                    dyn.rng.bit_generator.state=state_rng
+                if use_fsal:
+                    for f, st, (st_step, st_time) in zip(fsals, states, prev_clocks):
+                        np.copyto(st.q, f.backup_q)
+                        np.copyto(st.p, f.backup_p)
+                        st.step, st.time = st_step, st_time
+                        f.invalidate()
+                else:
+                    states = previous
+                for dyn, state_rng in zip(dynamics, rng):
+                    dyn.rng.bit_generator.state = state_rng
                 bias.truncate_history(count)
                 save()
                 for walker, (dyn, state) in enumerate(zip(dynamics, states)):
@@ -242,14 +293,14 @@ def run_shared_metadynamics(config, system, output, *, return_data=False):
                         options=options, checkpoint=path,
                         bias_state=lambda: {"hill_count": bias.hill_count})
                 raise
-            elapsed+=1
+            elapsed += 1
             if record:
                 saved["samples"].append(values.copy())
                 saved["sample_steps"].append(elapsed)
                 saved["sample_bias"].append(before.copy())
                 if options["store_configurations"]:
                     saved["configurations"].append(np.stack([state.q for state in states]))
-            if elapsed % config.get("output",{}).get("checkpoint_steps",1000) == 0:
+            if elapsed % checkpoint_steps == 0:
                 save()
         save()
         for walker in range(walkers):

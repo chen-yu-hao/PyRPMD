@@ -74,6 +74,7 @@ class AsynchronousMetadynamicsBias(MetadynamicsBias):
     def __init__(self, *args, walkers, records=None, **kwargs):
         self.walkers = _integer(walkers, "walkers", 2)
         self._records: dict[tuple[int, int], dict] = {}
+        self._last_order_key: tuple | None = None
         super().__init__(*args, **kwargs)
         if records is not None:
             self.merge_records(records)
@@ -97,10 +98,15 @@ class AsynchronousMetadynamicsBias(MetadynamicsBias):
         return {"center": center.tolist(), "height": float(height),
                 "bias_before": before}
 
+    @staticmethod
+    def _record_order_key(record):
+        ev = record["event"]
+        return (ev["step"], ev["time"], ev["walker"], ev["sequence"])
+
     def merge_records(self, records: Iterable[Mapping]) -> int:
         """Transactionally merge complete records and return the number added."""
         candidate = dict(self._records)
-        changed = 0
+        added: list[dict] = []
         for raw in records:
             record = validate_record(raw, method="metadynamics")
             event = record["event"]
@@ -125,19 +131,41 @@ class AsynchronousMetadynamicsBias(MetadynamicsBias):
                     raise ValueError("conflicting duplicate metadynamics event")
                 continue
             candidate[identity] = record
-            changed += 1
-        if not changed:
+            added.append(record)
+        if not added:
             return 0
         self._validate_candidate(candidate)
+        added.sort(key=self._record_order_key)
+        in_order = (
+            self._last_order_key is None
+            or self._record_order_key(added[0]) > self._last_order_key
+        )
         previous = self._records
+        previous_key = self._last_order_key
+        previous_count = self.hill_count
         self._records = candidate
         try:
-            self._rebuild()
+            if in_order:
+                for record in added:
+                    event, payload = record["event"], record["event"]["payload"]
+                    MetadynamicsBias._append(self, {
+                        "center": payload["center"], "height": payload["height"],
+                        "bias_before": payload["bias_before"],
+                        "step": event["step"], "time": event["time"],
+                        "walker": event["walker"],
+                    })
+                self._last_order_key = self._record_order_key(added[-1])
+            else:
+                self._rebuild()
         except BaseException:
             self._records = previous
-            self._rebuild()
+            self._last_order_key = previous_key
+            if in_order:
+                self.truncate_history(previous_count)
+            else:
+                self._rebuild()
             raise
-        return changed
+        return len(added)
 
     def _validate_candidate(self, candidate):
         for walker in range(self.walkers):
@@ -152,15 +180,12 @@ class AsynchronousMetadynamicsBias(MetadynamicsBias):
                     raise ValueError("metadynamics walker clocks must strictly increase")
 
     def _ordered_records(self):
-        return sorted(self._records.values(), key=lambda record: (
-            record["event"]["step"], record["event"]["time"],
-            record["event"]["walker"], record["event"]["sequence"]))
+        return sorted(self._records.values(), key=self._record_order_key)
 
     def _rebuild(self):
-        self._hills = []
-        self._centers = np.empty((16, self.cv.dimension))
-        self._heights = np.empty(16)
-        for record in self._ordered_records():
+        self.truncate_history(0)
+        ordered = self._ordered_records()
+        for record in ordered:
             event, payload = record["event"], record["event"]["payload"]
             MetadynamicsBias._append(self, {
                 "center": payload["center"], "height": payload["height"],
@@ -168,6 +193,9 @@ class AsynchronousMetadynamicsBias(MetadynamicsBias):
                 "step": event["step"], "time": event["time"],
                 "walker": event["walker"],
             })
+        self._last_order_key = (
+            self._record_order_key(ordered[-1]) if ordered else None
+        )
 
 
 __all__ = ["AsynchronousMetadynamicsBias", "SharedMetadynamicsBias"]

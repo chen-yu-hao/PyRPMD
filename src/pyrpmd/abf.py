@@ -17,6 +17,7 @@ JPCB 121, 3676 (2017), doi:10.1021/acs.jpcb.6b10055.
 from __future__ import annotations
 
 from itertools import product
+import math
 import numpy as np
 from scipy import sparse
 from scipy.sparse.csgraph import connected_components
@@ -25,13 +26,20 @@ from scipy.sparse.linalg import lsmr
 from .analysis.fes_result import FESResult
 from .cv import Cartesian, CVStack, Distance, COMDistance
 from .validation import checked_integer, finite_positive
+from .ves import _is_trusted_centroid_cv
 
 
-def _array(value, name, shape=None):
+def _array(value, name, shape=None, *, copy=True):
+    if isinstance(value, np.ndarray) and value.dtype == np.float64:
+        if not np.isfinite(value).all():
+            raise ValueError(f"{name} must contain finite real numbers")
+        if shape is not None and value.shape != shape:
+            raise ValueError(f"{name} must have shape {shape}")
+        return value.copy() if copy else value
     raw = np.asarray(value)
     if raw.dtype.kind not in "fiu" or not np.isfinite(raw).all():
         raise ValueError(f"{name} must contain finite real numbers")
-    result = np.array(raw, dtype=np.float64, copy=True)
+    result = np.array(raw, dtype=np.float64, copy=copy)
     if shape is not None and result.shape != shape:
         raise ValueError(f"{name} must have shape {shape}")
     return result
@@ -49,34 +57,89 @@ def validate_centroid_cv(cv):
     return cv
 
 
-def _centroid_geometry(cv, q):
-    q = _array(q, "coordinates")
+def _centroid_geometry(cv, q, *, trusted=None):
+    q = _array(q, "coordinates", copy=False)
     if q.ndim != 3 or q.shape[-1] != 3 or min(q.shape) < 1:
         raise ValueError("coordinates must have nonempty [P,N,3] shape")
     result = cv.value_and_jacobian(q)
-    value = _array(result.value, "CV values", (cv.dimension,))
-    jac = _array(result.jacobian, "CV Jacobian", (cv.dimension,) + q.shape)
-    g = jac.sum(axis=1)
-    if not np.allclose(jac, g[:, None] / len(q), rtol=1e-11, atol=1e-13):
-        raise ValueError("centroid CV Jacobian must be identical on every bead")
-    gradient = g.reshape(cv.dimension, -1)
+    value = _array(result.value, "CV values", (cv.dimension,), copy=False)
+    jac = _array(result.jacobian, "CV Jacobian", (cv.dimension,) + q.shape, copy=False)
+    if trusted is None:
+        trusted = _is_trusted_centroid_cv(cv)
+    if trusted:
+        gradient = (len(q) * jac[:, 0]).reshape(cv.dimension, -1)
+    else:
+        g = jac.sum(axis=1)
+        if not np.allclose(jac, g[:, None] / len(q), rtol=1e-11, atol=1e-13):
+            raise ValueError("centroid CV Jacobian must be identical on every bead")
+        gradient = g.reshape(cv.dimension, -1)
     # CZAR needs a regular D-dimensional physical CV density even though
     # auxiliary-coordinate propagation itself does not invert a CV metric.
     # A curved lower-dimensional support can fill every finite histogram bin,
     # so the derivative stencil cannot diagnose redundant CVs.  Normalize rows
     # first: changing one CV's unit must not look like rank loss.
-    scales = np.max(np.abs(gradient), axis=1)
     error = "ABF/eABF CV Jacobian must have full rank for a regular density and metric"
-    if np.any(scales == 0) or not np.isfinite(scales).all():
-        raise ValueError(error)
-    normalized = gradient / scales[:, None]
-    eigenvalues = np.linalg.eigvalsh(normalized @ normalized.T)
-    if eigenvalues[0] <= 1e-12 * eigenvalues[-1]:
-        raise ValueError(error)
+    dim = cv.dimension
+    if dim == 1:
+        s0 = float(np.max(np.abs(gradient[0])))
+        if s0 == 0.0 or not math.isfinite(s0):
+            raise ValueError(error)
+    elif dim == 2:
+        s0 = float(np.max(np.abs(gradient[0])))
+        s1 = float(np.max(np.abs(gradient[1])))
+        if s0 == 0.0 or s1 == 0.0 or not (math.isfinite(s0) and math.isfinite(s1)):
+            raise ValueError(error)
+        n0 = gradient[0] / s0
+        n1 = gradient[1] / s1
+        a = float(np.dot(n0, n0))
+        b = float(np.dot(n0, n1))
+        c = float(np.dot(n1, n1))
+        tr = a + c
+        disc = math.sqrt(max(0.0, (a - c) * (a - c) + 4.0 * b * b))
+        lam_min = 0.5 * (tr - disc)
+        lam_max = 0.5 * (tr + disc)
+        if lam_min <= 1e-12 * lam_max or not (math.isfinite(lam_min) and math.isfinite(lam_max)):
+            raise ValueError(error)
+    else:
+        scales = np.max(np.abs(gradient), axis=1)
+        if np.any(scales == 0) or not np.isfinite(scales).all():
+            raise ValueError(error)
+        normalized = gradient / scales[:, None]
+        eigenvalues = np.linalg.eigvalsh(normalized @ normalized.T)
+        if eigenvalues[0] <= 1e-12 * eigenvalues[-1]:
+            raise ValueError(error)
     return value, gradient, jac
 
 
 def _dual(gradient, inverse_mass):
+    dim = gradient.shape[0]
+    if dim == 1:
+        g0 = gradient[0]
+        w0 = g0 * inverse_mass
+        m00 = float(np.dot(w0, g0))
+        if m00 <= 0.0 or not math.isfinite(m00):
+            raise ValueError("ABF CV mass metric is singular or ill-conditioned")
+        return (w0 / m00)[None, :]
+    if dim == 2:
+        w = gradient * inverse_mass
+        m00 = float(np.dot(w[0], gradient[0]))
+        m01 = float(np.dot(w[0], gradient[1]))
+        m11 = float(np.dot(w[1], gradient[1]))
+        tr = m00 + m11
+        disc = math.sqrt(max(0.0, (m00 - m11) * (m00 - m11) + 4.0 * m01 * m01))
+        lam_min = 0.5 * (tr - disc)
+        lam_max = 0.5 * (tr + disc)
+        if (lam_min <= 0.0 or lam_min <= 1e-12 * lam_max
+                or not (math.isfinite(lam_min) and math.isfinite(lam_max))):
+            raise ValueError("ABF CV mass metric is singular or ill-conditioned")
+        det = m00 * m11 - m01 * m01
+        if det <= 0.0 or not math.isfinite(det):
+            raise ValueError("ABF CV mass metric is singular or ill-conditioned")
+        inv_det = 1.0 / det
+        out = np.empty_like(w)
+        out[0] = inv_det * (m11 * w[0] - m01 * w[1])
+        out[1] = inv_det * (-m01 * w[0] + m00 * w[1])
+        return out
     weighted = gradient * inverse_mass
     metric = weighted @ gradient.T
     eigen = np.linalg.eigvalsh(metric)
@@ -123,12 +186,16 @@ class MeanForceEstimator:
                                  "select derivative='finite_difference' explicitly for other centroid CVs")
         self._inverse_mass = np.repeat(1.0 / self.masses, 3)
 
-    def evaluate(self, q, forces):
-        q = _array(q, "coordinates")
+    def evaluate(self, q, forces, *, _geometry=None):
+        q = _array(q, "coordinates", copy=False)
         if q.ndim != 3 or q.shape[1:] != (len(self.masses), 3):
             raise ValueError("coordinates disagree with ABF masses")
-        forces = _array(forces, "physical forces", q.shape)
-        value, gradient, _ = _centroid_geometry(self.cv, q)
+        forces = _array(forces, "physical forces", q.shape, copy=False)
+        trusted = _is_trusted_centroid_cv(self.cv)
+        if _geometry is not None:
+            value, gradient, _ = _geometry
+        else:
+            value, gradient, _ = _centroid_geometry(self.cv, q, trusted=trusted)
         dual = _dual(gradient, self._inverse_mass)
         if self.derivative == "analytic":
             divergence = np.zeros(self.cv.dimension) if self._cartesian else np.array([2.0 / value[0]])
@@ -137,16 +204,18 @@ class MeanForceEstimator:
             # centroid coordinates and does not introduce an extra P factor.
             divergence = np.zeros(self.cv.dimension)
             centroid = q.mean(axis=0).ravel()
+            buf = q.copy()
             for coordinate in range(gradient.shape[1]):
-                h = self.fd_step * max(1.0, abs(centroid[coordinate]))
+                h = self.fd_step * max(1.0, abs(float(centroid[coordinate])))
                 atom, axis = divmod(coordinate, 3)
-                plus, minus = q.copy(), q.copy()
-                plus[:, atom, axis] += h
-                minus[:, atom, axis] -= h
-                gp = _centroid_geometry(self.cv, plus)[1]
-                gm = _centroid_geometry(self.cv, minus)[1]
+                orig = q[:, atom, axis]
+                buf[:, atom, axis] = orig + h
+                gp = _centroid_geometry(self.cv, buf, trusted=trusted)[1]
+                buf[:, atom, axis] = orig - h
+                gm = _centroid_geometry(self.cv, buf, trusted=trusted)[1]
+                buf[:, atom, axis] = orig
                 divergence += (_dual(gp, self._inverse_mass)[:, coordinate]
-                               - _dual(gm, self._inverse_mass)[:, coordinate]) / (2 * h)
+                               - _dual(gm, self._inverse_mass)[:, coordinate]) / (2.0 * h)
         estimate = -dual @ forces.mean(axis=0).ravel() - divergence / self.beta
         if not np.isfinite(estimate).all():
             raise FloatingPointError("nonfinite ABF local mean force")
@@ -170,16 +239,25 @@ class ForceGrid:
         self.mean = np.zeros(self.shape + (self.dimension,))
         self.m2 = np.zeros_like(self.mean)
         self.outside = 0
+        self._lower = np.array([e[0] for e in self.edges], dtype=np.float64)
+        self._upper = np.array([e[-1] for e in self.edges], dtype=np.float64)
+        self._centers = tuple(0.5 * (e[1:] + e[:-1]) for e in self.edges)
 
     def index(self, value):
-        value = _array(value, "CV values", (self.dimension,))
+        value = _array(value, "CV values", (self.dimension,), copy=False)
+        if self.dimension == 1:
+            x0 = float(value[0])
+            e0 = self.edges[0]
+            if x0 < float(e0[0]) or x0 > float(e0[-1]):
+                return None
+            return (min(len(e0) - 2, int(np.searchsorted(e0, x0, side="right")) - 1),)
         if any(x < e[0] or x > e[-1] for x, e in zip(value, self.edges)):
             return None
-        return tuple(min(len(e) - 2, np.searchsorted(e, x, side="right") - 1)
+        return tuple(min(len(e) - 2, int(np.searchsorted(e, x, side="right")) - 1)
                      for x, e in zip(value, self.edges))
 
     def update(self, value, gradient):
-        force = _array(gradient, "free-energy gradient", (self.dimension,))
+        force = _array(gradient, "free-energy gradient", (self.dimension,), copy=False)
         index = self.index(value)
         if index is None:
             self.outside += 1
@@ -295,16 +373,57 @@ def integrate_mean_force(edges, gradient, *, counts=None, min_count=1):
     }
 
 
-def _interpolate(surface, edges, value):
+def _interpolate(surface, edges, value, *, centers=None):
     """Multilinear scalar interpolation and its exact analytic gradient."""
     dimension = len(edges)
+    if centers is None:
+        centers = tuple(0.5 * (e[1:] + e[:-1]) for e in edges)
+    if dimension == 1:
+        c0 = centers[0]
+        x0 = float(value[0])
+        i = int(np.searchsorted(c0, x0)) - 1
+        if i < 0:
+            i = 0
+        elif i > len(c0) - 2:
+            i = len(c0) - 2
+        dx = float(c0[i + 1] - c0[i])
+        t = (x0 - float(c0[i])) / dx
+        s0 = float(surface[i])
+        s1 = float(surface[i + 1])
+        return (1.0 - t) * s0 + t * s1, np.array([(s1 - s0) / dx], dtype=np.float64)
+    if dimension == 2:
+        c0, c1 = centers[0], centers[1]
+        x0, x1 = float(value[0]), float(value[1])
+        i0 = int(np.searchsorted(c0, x0)) - 1
+        if i0 < 0:
+            i0 = 0
+        elif i0 > len(c0) - 2:
+            i0 = len(c0) - 2
+        i1 = int(np.searchsorted(c1, x1)) - 1
+        if i1 < 0:
+            i1 = 0
+        elif i1 > len(c1) - 2:
+            i1 = len(c1) - 2
+        dx0 = float(c0[i0 + 1] - c0[i0])
+        dx1 = float(c1[i1 + 1] - c1[i1])
+        t0 = (x0 - float(c0[i0])) / dx0
+        t1 = (x1 - float(c1[i1])) / dx1
+        u0 = 1.0 - t0
+        u1 = 1.0 - t1
+        s00 = float(surface[i0, i1])
+        s01 = float(surface[i0, i1 + 1])
+        s10 = float(surface[i0 + 1, i1])
+        s11 = float(surface[i0 + 1, i1 + 1])
+        energy = u0 * (u1 * s00 + t1 * s01) + t0 * (u1 * s10 + t1 * s11)
+        g0 = (u1 * (s10 - s00) + t1 * (s11 - s01)) / dx0
+        g1 = (u0 * (s01 - s00) + t0 * (s11 - s10)) / dx1
+        return energy, np.array([g0, g1], dtype=np.float64)
     lo, t, spacing = [], [], []
-    for axis, edge in enumerate(edges):
-        centers = 0.5 * (edge[1:] + edge[:-1])
-        i = int(np.clip(np.searchsorted(centers, value[axis]) - 1, 0, len(centers) - 2))
-        dx = centers[i + 1] - centers[i]
+    for axis, c in enumerate(centers):
+        i = int(np.clip(np.searchsorted(c, value[axis]) - 1, 0, len(c) - 2))
+        dx = c[i + 1] - c[i]
         lo.append(i)
-        t.append((value[axis] - centers[i]) / dx)
+        t.append((value[axis] - c[i]) / dx)
         spacing.append(dx)
     energy, gradient = 0.0, np.zeros(dimension)
     for corner in product((0, 1), repeat=dimension):
@@ -338,6 +457,20 @@ class ABFBias:
         self.surface = np.zeros(self.grid.shape)
         self.observations = 0
         self.refreshes = 0
+        self._geom_cache = None
+
+    def _geometry(self, q):
+        trusted = _is_trusted_centroid_cv(self.cv)
+        if trusted and self._geom_cache is not None and isinstance(q, np.ndarray):
+            cached_q, geom = self._geom_cache
+            if q.shape == cached_q.shape and np.array_equal(q, cached_q):
+                return geom, True
+        geom = _centroid_geometry(self.cv, q, trusted=trusted)
+        if trusted:
+            self._geom_cache = (np.array(q, dtype=np.float64, copy=True), geom)
+        else:
+            self._geom_cache = None
+        return geom, trusted
 
     def observe(self, value, gradient):
         self.grid.update(value, gradient)
@@ -349,23 +482,33 @@ class ABFBias:
         self.refreshes += 1
 
     def physical_energy_gradient(self, value):
-        value = _array(value, "CV values", (self.cv.dimension,))
-        lower = np.array([e[0] for e in self.grid.edges])
-        upper = np.array([e[-1] for e in self.grid.edges])
+        value = _array(value, "CV values", (self.cv.dimension,), copy=False)
+        lower = self.grid._lower
+        upper = self.grid._upper
         clipped = np.clip(value, lower, upper)
-        energy, gradient = _interpolate(self.surface, self.grid.edges, clipped)
+        energy, gradient = _interpolate(self.surface, self.grid.edges, clipped, centers=self.grid._centers)
         delta = value - clipped
-        gradient[delta != 0] = 0.0
-        return (-energy + 0.5 * np.dot(self.wall_stiffness, delta * delta),
-                -gradient + self.wall_stiffness * delta)
+        if np.any(delta != 0.0):
+            gradient[delta != 0.0] = 0.0
+            return (-energy + 0.5 * float(np.dot(self.wall_stiffness, delta * delta)),
+                    -gradient + self.wall_stiffness * delta)
+        return -energy, -gradient
 
     def physical_energy(self, value):
         return self.physical_energy_gradient(value)[0]
 
     def energy_force(self, q):
-        value, _, jacobian = _centroid_geometry(self.cv, q)
+        (value, _, jacobian), trusted = self._geometry(q)
         energy, gradient = self.physical_energy_gradient(value)
-        return len(q) * energy, -len(q) * np.einsum("d,dpnc->pnc", gradient, jacobian)
+        q_shape = jacobian.shape[1:]
+        nbeads = q_shape[0]
+        if trusted:
+            if self.cv.dimension == 1:
+                fc = (-nbeads * float(gradient[0])) * jacobian[0, 0]
+            else:
+                fc = -nbeads * (float(gradient[0]) * jacobian[0, 0] + float(gradient[1]) * jacobian[1, 0])
+            return nbeads * energy, np.broadcast_to(fc, q_shape).copy()
+        return nbeads * energy, -nbeads * np.einsum("d,dpnc->pnc", gradient, jacobian)
 
     def state_dict(self):
         return {"schema": 1, "method": "abf", "beta": self.beta,
@@ -423,15 +566,38 @@ class ExtendedABF:
         if np.any(self.coupling <= 0) or np.any(self.mass <= 0):
             raise ValueError("extended coupling and mass must be positive")
         self.physical_grid = ForceGrid(edges)
+        self._geom_cache = None
+
+    def _geometry(self, q):
+        trusted = _is_trusted_centroid_cv(self.cv)
+        if trusted and self._geom_cache is not None and isinstance(q, np.ndarray):
+            cached_q, geom = self._geom_cache
+            if q.shape == cached_q.shape and np.array_equal(q, cached_q):
+                return geom, True
+        geom = _centroid_geometry(self.cv, q, trusted=trusted)
+        if trusted:
+            self._geom_cache = (np.array(q, dtype=np.float64, copy=True), geom)
+        else:
+            self._geom_cache = None
+        return geom, trusted
 
     def energy_force(self, q):
-        value, _, jac = _centroid_geometry(self.cv, q)
+        (value, _, jac), trusted = self._geometry(q)
+        q_shape = jac.shape[1:]
+        nbeads = q_shape[0]
         delta = value - self.position
-        return (len(q) * 0.5 * np.dot(self.coupling, delta * delta),
-                -len(q) * np.einsum("d,dpnc->pnc", self.coupling * delta, jac))
+        e = nbeads * 0.5 * float(np.dot(self.coupling, delta * delta))
+        if trusted:
+            cd = self.coupling * delta
+            if self.cv.dimension == 1:
+                fc = (-nbeads * float(cd[0])) * jac[0, 0]
+            else:
+                fc = -nbeads * (float(cd[0]) * jac[0, 0] + float(cd[1]) * jac[1, 0])
+            return e, np.broadcast_to(fc, q_shape).copy()
+        return e, -nbeads * np.einsum("d,dpnc->pnc", self.coupling * delta, jac)
 
     def _force(self, q):
-        value = _centroid_geometry(self.cv, q)[0]
+        value = self._geometry(q)[0][0]
         return self.coupling * (value - self.position) - self.bias.physical_energy_gradient(self.position)[1]
 
     def advance(self, dynamics, state, physical_step):
@@ -443,8 +609,8 @@ class ExtendedABF:
         dt = dynamics.dt
         if not np.isfinite(dt) or dt <= 0 or dynamics.beta != self.beta:
             raise ValueError("eABF requires positive dt and the same physical beta")
-        decay = np.exp(-0.5 * self.friction * dt)
-        noise = np.sqrt(self.mass / self.beta * (-np.expm1(-self.friction * dt)))
+        decay = math.exp(-0.5 * self.friction * dt)
+        noise = np.sqrt(self.mass / self.beta * (-math.expm1(-self.friction * dt)))
         self.momentum = decay * self.momentum + noise * dynamics.rng.normal(size=self.cv.dimension)
         self.momentum += 0.5 * dt * self._force(state.q)
         self.position += 0.5 * dt * self.momentum / self.mass
@@ -456,7 +622,7 @@ class ExtendedABF:
             raise FloatingPointError("nonfinite eABF auxiliary state")
 
     def observe(self, q):
-        value = _centroid_geometry(self.cv, q)[0]
+        value = self._geometry(q)[0][0]
         restraint = self.coupling * (self.position - value)
         self.bias.observe(self.position, restraint)
         self.physical_grid.update(value, restraint)

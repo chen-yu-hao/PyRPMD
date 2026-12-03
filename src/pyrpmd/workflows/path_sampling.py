@@ -115,8 +115,9 @@ def resolve_path_sampling(config, system):
     if config.get("sampling"):
         raise ValueError("path_sampling uses its own budgets and explicit dynamics, not [sampling]")
     dyn = config.get("dynamics", {})
-    if dyn.get("loop_backend", "auto") == "native":
-        raise ValueError("path_sampling uses stepwise path termination; loop_backend='native' is unsupported")
+    if (dyn.get("loop_backend", "auto") == "native"
+            and dyn.get("native", config.get("native", True)) is False):
+        raise ValueError("native loop path_sampling cannot disable the native integrator")
     cv, spec, name = _coordinate(config, system, result.get("cv"))
     unit = cv.units[0]
     input_unit = result.get("interface_unit", spec.get("unit", spec.get("units", unit)))
@@ -419,21 +420,94 @@ def _run_repptis(sampler, options, checkpoint, resume, budget, interval):
 
 
 def _run_ffs(dynamics, coordinate, config, identity, checkpoint, resume, budget, interval):
+    from ..potentials.base import evaluate_checked
+    from ..transition_interface import _propagate_until
+
     options = config["path_sampling"]
     # Reuse the same purity/reversibility guard for the deterministic MD part.
     TransitionInterfaceSampler(dynamics, coordinate, basin_a=options["basin_a"], basin_b=options["basin_b"],
                                interfaces=options["interfaces"], max_path_steps=options["max_trial_steps"])
     probability = -math.expm1(-options.get("collision_rate", 0.0) * dynamics.dt)
     sigma = np.sqrt(dynamics.masses[None, :, None] * dynamics.nbeads / dynamics.beta)
+    is_basin_andersen = options["dynamics"] == "basin-andersen"
+    basin_a, basin_b = options["basin_a"], options["basin_b"]
+    fixed_idx = dynamics._fixed_indices
+    has_fixed = bool(len(fixed_idx))
+    kernel = dynamics.integrator
+    dt = float(dynamics.dt)
+    h = 0.5 * dt
+    # 1-entry FSAL cache for flux/equilibration steps: 2.0 -> 1.0 PES/step even with basin-andersen.
+    fsal_cache = {"q": None, "f": None}
 
-    def forward(state, rng):
-        dynamics.step(state)
-        value = float(np.asarray(coordinate.value(state.q)).reshape(-1)[0])
-        if options["dynamics"] == "basin-andersen" and (value <= options["basin_a"] or value >= options["basin_b"]):
+    def _coord_val(q):
+        return float(np.asarray(coordinate.value(q)).reshape(-1)[0])
+
+    def _maybe_refresh(state, rng, val):
+        if is_basin_andersen and (val <= basin_a or val >= basin_b):
             if rng.random() < probability:
                 state.p[:] = rng.normal(size=state.p.shape) * sigma
-                if dynamics.fixed_atoms:
-                    state.p[:, list(dynamics.fixed_atoms)] = 0
+                if has_fixed:
+                    state.p[:, fixed_idx, :] = 0.0
+
+    def forward(state, rng):
+        next_time = state.time + dt
+        if not math.isfinite(next_time):
+            raise FloatingPointError("nonfinite integration clock")
+        cached_q = fsal_cache["q"]
+        if cached_q is not None and np.array_equal(state.q, cached_q):
+            force = fsal_cache["f"]
+        else:
+            force = evaluate_checked(dynamics.potential, state.q).forces.copy()
+            if has_fixed:
+                force[:, fixed_idx, :] = 0.0
+        trial_q = state.q.copy()
+        trial_p = state.p.copy()
+        kernel.kick(trial_p, force, h)
+        if has_fixed:
+            dynamics._project_fixed(trial_q, trial_p)
+        kernel.free_step(trial_q, trial_p)
+        if has_fixed:
+            dynamics._project_fixed(trial_q, trial_p)
+        next_force = evaluate_checked(dynamics.potential, trial_q).forces.copy()
+        if has_fixed:
+            next_force[:, fixed_idx, :] = 0.0
+        kernel.kick(trial_p, next_force, h)
+        if has_fixed:
+            dynamics._project_fixed(trial_q, trial_p)
+        if not np.isfinite(trial_q).all() or not np.isfinite(trial_p).all():
+            raise FloatingPointError("nonfinite integration state")
+        np.copyto(state.q, trial_q)
+        np.copyto(state.p, trial_p)
+        state.step += 1
+        state.time = next_time
+        fsal_cache["q"] = trial_q
+        fsal_cache["f"] = next_force
+        val = _coord_val(state.q)
+        _maybe_refresh(state, rng, val)
+
+    def _ffs_trial_runner(state, rng, budget_steps, a_bound, target, is_product, b_bound):
+        start_step = state.step
+        if is_product:
+            stop_fn = lambda v: v <= a_bound or v >= target
+            stop_mask_fn = lambda vals: (vals <= a_bound) | (vals >= target)
+        else:
+            stop_fn = lambda v: v <= a_bound or v > target
+            stop_mask_fn = lambda vals: (vals <= a_bound) | (vals > target)
+        hit, _, _, last_val = _propagate_until(
+            dynamics, state, budget_steps,
+            cv_obj=coordinate,
+            value_fn=_coord_val,
+            stop_fn=stop_fn,
+            stop_mask_fn=stop_mask_fn,
+            record_states=False,
+            initial_chunk=32,
+        )
+        steps_taken = state.step - start_step
+        if hit:
+            _maybe_refresh(state, rng, last_val)
+        return hit, state, last_val, steps_taken
+
+    forward._ffs_trial_runner = _ffs_trial_runner
 
     sampler = ForwardFluxSampler(
         forward, coordinate, dt=dynamics.dt, basin_a=options["basin_a"], basin_b=options["basin_b"],
