@@ -147,7 +147,8 @@ def resolve_path_integral(config, system):
         raise ValueError("path_integral saves all sampled configurations; trajectory_stride/diagnostics/store_configurations are unsupported")
     if {"parents", "thermostat_params"}.intersection(config.get("sampling", {})):
         raise ValueError("path_integral does not use sampling.parents or thermostat_params")
-    if config.get("potential", {}).get("contracted_beads") is not None:
+    pot_cfg = config.get("potential")
+    if hasattr(pot_cfg, "get") and pot_cfg.get("contracted_beads") is not None:
         raise ValueError("path_integral requires independent physical configurations, without a contracted potential")
     options = resolve_materials(config, system)
     options["storage"] = "memory"
@@ -326,11 +327,12 @@ def run_path_integral(config, system, output):
                     positions=np.asarray(positions).reshape(-1, config["beads"], system.natoms, 3),
                     potential=np.asarray(values), sample_steps=np.asarray(steps, dtype=np.int64), **extra)
 
+            from ..barostat import _copy_rng_state, _copy_stats
             save()
             while elapsed < total:
-                before, rng = state.copy(), copy.deepcopy(dynamics.rng.bit_generator.state)
+                before, rng = state.copy(), _copy_rng_state(dynamics.rng)
                 before_piston = None if piston is None else piston.snapshot()
-                before_stats = copy.deepcopy(dynamics.propagation_stats)
+                before_stats = _copy_stats(dynamics.propagation_stats)
                 try:
                     if piston is not None:
                         piston.step(state, dynamics, thermostat=options["thermostat"],
@@ -347,24 +349,26 @@ def run_path_integral(config, system, output):
                         dynamics.step(state)
                     record = state.step > options["neq"] and (state.step-options["neq"]) % options["interval"] == 0
                     if record:
-                        if method == "pigs":
-                            observed = state.q[len(state.q)//2:len(state.q)//2+1]
-                        elif method == "suzuki_chin":
-                            observed = state.q[::2]
-                        else:
-                            observed = state.q
-                        physical_result = evaluate_checked(physical, observed)
-                        potential = float(physical_result.energy.mean())
                         if method == "suzuki_chin":
                             estimators = observe_sc(state.q)
-                        elif method in EXCHANGE_METHODS:
-                            estimators = observe_exchange(state.q, physical_result)
-                            _exchange_history([estimators], 1, method, system.pbc,
-                                **({"volumes": [piston.volume], "pressure_au": piston.pressure_au}
-                                   if piston is not None else {}))
-                            if estimator_values and set(estimators) != set(estimator_values[0]):
-                                raise ValueError("exchange estimator columns changed during sampling; "
-                                                 "physical virial availability must remain consistent")
+                            if "operator_potential_energy_hartree" in estimators:
+                                potential = float(estimators["operator_potential_energy_hartree"])
+                            else:
+                                _, phys_sc, _ = action._evaluate_sc(state.q)
+                                potential = float(phys_sc.energy[::2].mean())
+                        else:
+                            observed = (state.q[len(state.q)//2:len(state.q)//2+1]
+                                        if method == "pigs" else state.q)
+                            physical_result = evaluate_checked(physical, observed)
+                            potential = float(physical_result.energy.mean())
+                            if method in EXCHANGE_METHODS:
+                                estimators = observe_exchange(state.q, physical_result)
+                                _exchange_history([estimators], 1, method, system.pbc,
+                                    **({"volumes": [piston.volume], "pressure_au": piston.pressure_au}
+                                       if piston is not None else {}))
+                                if estimator_values and set(estimators) != set(estimator_values[0]):
+                                    raise ValueError("exchange estimator columns changed during sampling; "
+                                                     "physical virial availability must remain consistent")
                 except BaseException:
                     state = before
                     dynamics.rng.bit_generator.state = rng
@@ -421,7 +425,8 @@ def run_path_integral(config, system, output):
                     }
             summaries.append(summary)
         finally:
-            physical.close()
+            if callable(getattr(physical, "close", None)):
+                physical.close()
     return {"task": "pimd", "method": method, "equilibrium_only": True,
         "trajectory_storage": "memory", "status": "complete",
         "replicas": summaries, "samples": sum(x["samples"] for x in summaries),

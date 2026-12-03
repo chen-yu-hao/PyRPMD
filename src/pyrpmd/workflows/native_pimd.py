@@ -71,6 +71,41 @@ def mixed_sampling_method(config):
     return selected if selected != middle_sampling_method(scheme) else None
 
 
+_NATIVE_BAROSTAT_FIELDS = {
+    "mode", "method", "pressure", "tau", "time_constant", "gamma", "friction",
+    "compressibility", "cell_mask", "reference_cell", "reference_cell_unit", "stress",
+}
+
+
+def _normalize_native_barostat(raw_barostat):
+    """Accept both native (mode/tau/gamma) and legacy (method/time_constant/friction) keys."""
+    if not isinstance(raw_barostat, Mapping):
+        raise ValueError("native PIMD barostat requires a configuration table")
+    b = dict(raw_barostat)
+    extra = set(b) - _NATIVE_BAROSTAT_FIELDS
+    if extra:
+        raise ValueError(
+            "native PIMD barostat requires known mode/method and pressure/tau/gamma controls; "
+            f"unknown fields: {', '.join(sorted(extra))}"
+        )
+    if "mode" in b and "method" in b:
+        raise ValueError("native PIMD barostat requires either mode or method, not both")
+    if "tau" in b and "time_constant" in b:
+        raise ValueError("native PIMD barostat requires either tau or time_constant, not both")
+    if "gamma" in b and "friction" in b:
+        raise ValueError("native PIMD barostat requires either gamma or friction, not both")
+    if "mode" not in b and "method" not in b:
+        raise ValueError("native PIMD barostat requires explicit mode or method")
+    normalized = copy.deepcopy(b)
+    if "method" in normalized:
+        normalized["mode"] = normalized.pop("method")
+    if "time_constant" in normalized:
+        normalized["tau"] = normalized.pop("time_constant")
+    if "friction" in normalized:
+        normalized["gamma"] = normalized.pop("friction")
+    return normalized
+
+
 def resolve_native_pimd(config, system):
     """Preflight the opt-in route; the native constructor checks all matrices."""
     from ..trajectory_batch import trajectory_batch_size
@@ -82,6 +117,9 @@ def resolve_native_pimd(config, system):
     if task not in ("pimd", "diffusion"):
         raise ValueError("sampling.engine='native' requires task='pimd' or task='diffusion'")
     s = config.get("sampling", {})
+    allow_python = s.get("allow_python", False)
+    if not isinstance(allow_python, bool):
+        raise ValueError("sampling.allow_python must be boolean")
     loop = loop_options(config)
     if loop["integrator"] not in ("cayley-bcb", "normal-mode-bab"):
         raise ValueError("native PIMD requires Cayley or normal-mode integration")
@@ -90,7 +128,9 @@ def resolve_native_pimd(config, system):
     mode = s.get("thermostat", "pile-l")
     if mode not in _THERMOSTATS or mode in ("none", "trpmd"):
         raise ValueError("equilibrium native PIMD requires a sampling thermostat, not none/TRPMD")
-    expected = (sampling_splitting(loop["integrator"], mode, config.get("barostat", {}).get("mode", "none"))
+    b = _normalize_native_barostat(config["barostat"]) if "barostat" in config else {}
+    bmode_raw = b.get("mode", "none")
+    expected = (sampling_splitting(loop["integrator"], mode, bmode_raw)
                 if mode == "nhc" else "bcocb" if loop["integrator"] == "cayley-bcb" else "baoab")
     if mode == "pile-l":
         from .sampling import middle_sampling_method
@@ -115,53 +155,60 @@ def resolve_native_pimd(config, system):
         "replicas": checked_integer(s.get("replicas", 1), "replicas"),
         "checkpoint_steps": checked_integer(config.get("output", {}).get("checkpoint_steps", 1000), "checkpoint_steps"),
         "thermostat": mode, "sample_dt": dt, "production_dt": dt,
+        "allow_python": allow_python,
     }
     minimum_frames = 3 if task == "diffusion" else 2
     if options["nprod"] // options["interval"] < minimum_frames:
         raise ValueError("native diffusion production needs at least three saved frames" if task == "diffusion"
                          else "native PIMD production needs at least two saved frames")
-    b = config.get("barostat", {})
-    native_barostat_fields = {"mode", "pressure", "tau", "gamma", "compressibility", "cell_mask",
-                              "reference_cell", "reference_cell_unit", "stress"}
-    if "barostat" in config and ("mode" not in b or set(b) - native_barostat_fields):
-        raise ValueError("native PIMD barostat requires explicit mode and native pressure/tau/gamma controls; legacy method/time_constant/friction controls use sampling.engine='legacy'")
-    if b.get("mode", "none") not in ("none", "bzp", "mttk", "mtk", "rgb", "scr", "isotropic", "flexible", "anisotropic", "stochastic-rescaling"):
+    if bmode_raw not in ("none", "bzp", "mttk", "mtk", "rgb", "scr", "isotropic", "flexible", "anisotropic", "stochastic-rescaling"):
         raise ValueError("unsupported native PIMD barostat; select Suzuki-Chin through the legacy path_integral workflow")
-    if b.get("mode", "none") != "none":
+    if bmode_raw != "none":
         if task == "diffusion":
             raise ValueError("native diffusion uses a fixed cell; NPT is available on task='pimd'")
         if not all(system.pbc) or system.fixed_atoms:
             raise ValueError("native NPT requires 3D PBC and all atoms mobile")
         if mode == "piglet":
-            if b.get("mode") not in ("bzp", "isotropic"):
+            if bmode_raw not in ("bzp", "isotropic"):
                 raise ValueError("PIGLET NPT supports only the isotropic BZP barostat")
             from ..native_ensemble import _validate_piglet_npt
             _validate_piglet_npt(s.get("thermostat_params", {}).get("gle", {}), config["beads"])
     if mixed_sampling_method(config) is not None:
         # Workflow units have already been resolved by _engine; only the mode
         # is needed to reject unvalidated flexible-cell middle compositions.
-        bmode = {"isotropic": "bzp"}.get(b.get("mode", "none"), b.get("mode", "none"))
+        bmode = {"isotropic": "bzp"}.get(bmode_raw, bmode_raw)
         if bmode not in ("none", "bzp"):
             raise ValueError("mixed middle NPT requires isotropic BZP; flexible/SCR maps retain their legacy splitting")
     spec = config.get("potential", {})
     if not isinstance(spec, Mapping):
-        resolved_native = _native_potential(spec)
-        if any(system.pbc) and not isinstance(resolved_native, (dict, NativePeriodicPES)):
+        resolved_native, uses_python = _native_potential(
+            spec, natoms=system.natoms, cell=system.cell, allow_python=allow_python,
+        )
+        if any(system.pbc) and not uses_python and not isinstance(resolved_native, (dict, NativePeriodicPES)):
             raise ValueError("molecular native PES bindings do not carry cell/virial data")
+        if uses_python and bmode_raw != "none" and not callable(getattr(resolved_native, "set_cell", None)):
+            raise ValueError("Python NPT requires explicit potential.set_cell(cell) support")
     else:
         kind = spec.get("provider", spec.get("type", "builtin"))
-        if kind not in ("builtin", "free", "harmonic", "periodic_cosine", "cabi", "native", "native_periodic"):
+        native_kinds = (
+            "builtin", "free", "harmonic", "periodic_cosine",
+            "morse_pair", "double_well", "cabi", "native", "native_periodic",
+        )
+        if not allow_python and kind not in native_kinds:
             raise ValueError(
                 "native PIMD requires a compiled PES (cabi, native, native_periodic) or supported builtin; "
-                "Python/ASE/Torch/socket/rpmdrate/f2py callbacks are not native"
+                "Python/ASE/Torch/socket/rpmdrate/f2py callbacks are not native (or set sampling.allow_python=True)"
             )
-        if any(system.pbc) and kind in ("cabi", "native"):
+        if any(system.pbc) and not allow_python and kind in ("cabi", "native", "morse_pair", "double_well"):
             raise ValueError("molecular native PES bindings do not carry cell/virial data")
-        if kind in ("builtin", "free", "harmonic", "periodic_cosine"):
+        if kind in ("builtin", "free", "harmonic", "periodic_cosine", "morse_pair", "double_well"):
             # Constructing an analytic builtin has no external resource side effect
             # and validates all its parameters using the existing provider contract.
             from ..potentials import make_potential
-            _native_potential(make_potential(spec, system))
+            _native_potential(
+                make_potential(spec, system),
+                natoms=system.natoms, cell=system.cell, allow_python=allow_python,
+            )
     if task == "diffusion":
         # Reuse the materials validation contract without selecting its
         # legacy numerical backend. This validates atom/axis/lag choices
@@ -182,32 +229,75 @@ def resolve_native_pimd(config, system):
     return options
 
 
-def _native_potential(provider):
+def _native_potential(provider, *, natoms=None, cell=None, allow_python=False):
     from ..potentials import _LivePotentialSpec
+    from ..potentials._builtin_native import resolve_native_binding
     from ..potentials.builtin import (
         FreePotential,
         HarmonicPotential,
         PeriodicCosinePotential,
+        _BUILTIN_EVALUATE,
     )
+    from ..potentials.native import descriptor_binding
+    from ..propagation import NativeUnavailableError
+
     if isinstance(provider, _LivePotentialSpec):
         provider = provider.potential
-    if type(provider) is FreePotential:
-        return {"kind": "free"}
-    if type(provider) is HarmonicPotential:
-        if provider.k.ndim != 0 or np.any(provider.center != 0):
-            raise ValueError("native harmonic mapping requires scalar k and zero center")
-        return {"kind": "harmonic", "k": float(provider.k)}
-    if type(provider) is PeriodicCosinePotential:
-        if provider.atoms is not None or np.any(provider.repeats != 1) or provider.confinement != 0:
-            raise ValueError("native cosine mapping requires all atoms, unit repeats and no confinement")
-        return {"kind": "periodic_cosine", "heights": provider.height.tolist()}
-    if isinstance(provider, NativePeriodicPES) or callable(getattr(provider, "native_binding", None)):
-        return provider
+    kind = type(provider)
+    unmodified_builtin = (
+        kind in _BUILTIN_EVALUATE
+        and "evaluate" not in provider.__dict__
+        and kind.evaluate is _BUILTIN_EVALUATE[kind]
+    )
+    if kind is FreePotential and unmodified_builtin:
+        return {"kind": "free"}, False
+    if kind is HarmonicPotential and unmodified_builtin:
+        if cell is not None:
+            if allow_python:
+                return provider, True
+            raise ValueError("harmonic potential is nonperiodic")
+        if provider.k.ndim == 0 and np.all(provider.center == 0):
+            return {"kind": "harmonic", "k": float(provider.k)}, False
+        # Nonzero center or anisotropic k uses the compiled built-in C ABI v1 lease.
+    if kind is PeriodicCosinePotential and unmodified_builtin:
+        if provider.atoms is None:
+            if np.all(provider.repeats == 1) and provider.confinement == 0:
+                return {"kind": "periodic_cosine", "heights": provider.height.tolist()}, False
+            return {
+                "kind": "periodic_cosine",
+                "heights": provider.height.tolist(),
+                "repeats": provider.repeats.tolist(),
+                "confinement": float(provider.confinement),
+                "perpendicular": provider.perpendicular.tolist(),
+            }, False
+        if allow_python:
+            return provider, True
+        raise ValueError("native cosine mapping requires all atoms")
+    if isinstance(provider, NativePeriodicPES):
+        return provider, False
+    if callable(getattr(provider, "native_binding", None)):
+        probe_natoms = natoms if natoms is not None else getattr(provider, "_native_natoms", None)
+        try:
+            binding = resolve_native_binding(provider, probe_natoms, cell=cell)
+        except (NativeUnavailableError, TypeError, ValueError):
+            binding = None
+        if binding is not None:
+            try:
+                desc = descriptor_binding(binding)
+            except (NativeUnavailableError, TypeError, ValueError):
+                desc = None
+            if desc is not None:
+                if probe_natoms is not None and desc.natoms != probe_natoms:
+                    raise ValueError("native PES atom count mismatch")
+                return provider, False
+    if allow_python and callable(getattr(provider, "evaluate", None)):
+        return provider, True
     raise ValueError("potential has no callback-free native binding")
 
 
 def _engine(config, system, replica, provider, *, thermostat=None):
     s = config["sampling"]
+    allow_python = bool(s.get("allow_python", False))
     t = copy.deepcopy(s.get("thermostat_params", {}))
     if "mode" in t:
         raise ValueError("set thermostat mode in sampling.thermostat, not thermostat_params")
@@ -224,12 +314,15 @@ def _engine(config, system, replica, provider, *, thermostat=None):
         t.setdefault("interval", s.get("andersen_interval", 10))
     # Independent replica RNG streams, stable against process count and chunks.
     seed = int(np.random.SeedSequence([int(config.get("seed", 0)), 1303, replica]).generate_state(1, dtype=np.uint64)[0])
-    potential = _native_potential(provider)
+    potential, uses_python = _native_potential(
+        provider, natoms=system.natoms, cell=system.cell, allow_python=allow_python,
+    )
     ring_integrator = loop_options(config)["integrator"]
+    barostat = _normalize_native_barostat(config["barostat"]) if "barostat" in config else {"mode": "none"}
     spec = dict(positions=system.geometry.tolist(), masses=system.masses.tolist(),
                 beta=config["beta"], beads=config["beads"], timestep=config["dt_au"],
                 integrator=ring_integrator, thermostat=t,
-                barostat=copy.deepcopy(config.get("barostat", {"mode": "none"})),
+                barostat=barostat,
                 seed=seed, fixed_atoms=list(system.fixed_atoms), pbc=list(map(bool, system.pbc)),
                 potential=potential if isinstance(potential, dict) else {"kind": "free"})
     if thermostat is None and mixed_sampling_method(config) is not None:
@@ -238,7 +331,7 @@ def _engine(config, system, replica, provider, *, thermostat=None):
         spec["cell"] = system.cell.tolist()
     identity = _fingerprint(config, system, {"potential_files": referenced_files(config)})
     return ensemble_from_config(spec, potential_override=None if isinstance(potential, dict) else potential,
-                                potential_identity=identity)
+                                potential_identity=identity, allow_python=uses_python)
 
 
 def _checksum(value):
@@ -326,10 +419,13 @@ def _sample_diffusion(task):
         return _replica_summary(path, journal, options, system, replica, task="diffusion")
     provider = make_task_potential(config["potential"], system)
     sampling_engine = production_engine = None
+    python_callbacks = 0
+    uses_python = False
     try:
         elapsed = 0 if journal is None else journal["blocks"][-1]["end"]
         if elapsed < options["neq"]:
             sampling_engine = _engine(config, system, replica, provider)
+            uses_python = uses_python or sampling_engine._python_binding is not None
             if journal is None:
                 journal = _commit(path, {"schema": _SCHEMA, "identity": identity, "blocks": []},
                                   sampling_engine, 0, 0, options)
@@ -343,12 +439,14 @@ def _sample_diffusion(task):
                 checkpoint_engine = None
                 if elapsed + count == options["neq"]:
                     production_engine = _engine(config, system, replica, provider, thermostat="none")
+                    uses_python = uses_python or production_engine._python_binding is not None
                     checkpoint_engine = production_engine
                 journal = _commit(path, journal, sampling_engine, elapsed, count, options,
                                   checkpoint_engine=checkpoint_engine)
                 elapsed += count
         else:
             production_engine = _engine(config, system, replica, provider, thermostat="none")
+            uses_python = uses_python or production_engine._python_binding is not None
             if journal is None:
                 journal = _commit(path, {"schema": _SCHEMA, "identity": identity, "blocks": []},
                                   production_engine, 0, 0, options)
@@ -360,15 +458,22 @@ def _sample_diffusion(task):
         if elapsed >= options["neq"]:
             if production_engine is None:
                 production_engine = _engine(config, system, replica, provider, thermostat="none")
+                uses_python = uses_python or production_engine._python_binding is not None
                 production_engine.load(path.parent/journal["blocks"][-1]["directory"]/"state.npz")
             while elapsed < total:
                 count = min(options["checkpoint_steps"], total - elapsed)
                 journal = _commit(path, journal, production_engine, elapsed, count, options)
                 elapsed += count
+        for eng in (sampling_engine, production_engine):
+            if eng is not None and eng._python_binding is not None:
+                python_callbacks += eng._python_binding.calls
     finally:
         if callable(getattr(provider, "close", None)):
             provider.close()
-    return _replica_summary(path, journal, options, system, replica, task="diffusion")
+    res = _replica_summary(path, journal, options, system, replica, task="diffusion")
+    res["uses_python"] = uses_python
+    res["python_step_callbacks"] = python_callbacks
+    return res
 
 
 def _sample(task):
@@ -381,10 +486,13 @@ def _sample(task):
     identity = _fingerprint(config, system, {"native_pimd_replica": replica, "files": referenced_files(config)})
     total = options["neq"] + options["nprod"]
     journal = _journal(path, identity, options, system.natoms) if path.exists() else None
+    python_callbacks = 0
+    uses_python = False
     if journal is None or journal["blocks"][-1]["end"] < total:
         provider = make_task_potential(config["potential"], system)
         try:
             engine = _engine(config, system, replica, provider)
+            uses_python = engine._python_binding is not None
             if journal is None:
                 journal = _commit(path, {"schema": _SCHEMA, "identity": identity, "blocks": []}, engine, 0, 0, options)
             else:
@@ -397,10 +505,15 @@ def _sample(task):
                 count = min(options["checkpoint_steps"], boundary-elapsed)
                 journal = _commit(path, journal, engine, elapsed, count, options)
                 elapsed += count
+            if engine._python_binding is not None:
+                python_callbacks = engine._python_binding.calls
         finally:
             if callable(getattr(provider, "close", None)):
                 provider.close()
-    return _replica_summary(path, journal, options, system, replica)
+    res = _replica_summary(path, journal, options, system, replica)
+    res["uses_python"] = uses_python
+    res["python_step_callbacks"] = python_callbacks
+    return res
 
 
 def _replica_summary(path, journal, options, system, replica, *, task="pimd"):
@@ -479,12 +592,15 @@ def _diffusion_summary(streams, config, system, output, return_data=False):
                      radii_gyration_squared=stream["radii_gyration_squared"],
                      metadata=metadata)
         trajectories.append(str(path))
+    uses_python = any(s.get("uses_python", False) for s in streams)
+    py_callbacks = int(sum(s.get("python_step_callbacks", 0) for s in streams))
     result = {
         "task": "diffusion", "status": "complete",
         "converged": False, "replicas": len(streams),
         "samples_per_replica": [s["frames"] for s in streams],
-        "phase": "unthermostatted_rpmd_production", "backend": "native-cxx17",
-        "python_step_callbacks": 0, "sampling_thermostat": "pile-l",
+        "phase": "unthermostatted_rpmd_production",
+        "backend": "native-operators-python-pes" if uses_python else "native-cxx17",
+        "python_step_callbacks": py_callbacks, "sampling_thermostat": "pile-l",
         "integrator": loop_options(config)["integrator"],
         "coordinate_convention": "continuous_unwrapped_ring_polymer_centroids",
         "cell": system.to_dict().get("cell"), "pbc": system.to_dict().get("pbc", [False, False, False]),
@@ -542,9 +658,13 @@ def _summary(streams, config, system, output, return_data=False):
         return _diffusion_summary(streams, config, system, output, return_data)
     means = np.asarray([s["means"] for s in streams])
     errors = np.std(means, axis=0, ddof=1)/np.sqrt(len(streams)) if len(streams)>1 else None
-    bmode = config.get("barostat", {}).get("mode", "none")
+    bmode = _normalize_native_barostat(config["barostat"])["mode"] if "barostat" in config else "none"
+    uses_python = any(s.get("uses_python", False) for s in streams)
+    py_callbacks = int(sum(s.get("python_step_callbacks", 0) for s in streams))
     summary = {"task": "pimd", "status": "complete", "converged": False,
-        "phase": "equilibrium_sampling", "backend": "native-cxx17", "python_step_callbacks": 0,
+        "phase": "equilibrium_sampling",
+        "backend": "native-operators-python-pes" if uses_python else "native-cxx17",
+        "python_step_callbacks": py_callbacks,
         "sampling_thermostat": config["sampling"].get("thermostat", "pile-l"), "barostat": bmode,
         "sampling_splitting": sampling_splitting(
             ({"bcocb": "cayley-bcb", "baoab": "normal-mode-bab"}.get(config["sampling"].get("integrator"),
@@ -625,7 +745,8 @@ def _check_native_pimd(config, system, provider):
                for key in ("q", "p", "aux", "cell", "cell_p")):
             raise FloatingPointError("nonfinite native PIMD initial state")
         return {
-            "engine": "native", "backend": "native-cxx17",
+            "engine": "native",
+            "backend": "native-operators-python-pes" if engine._python_binding is not None else "native-cxx17",
             "energy_hartree": checked.energy.tolist(),
             "status": checked.status.tolist(),
             "initial_virial_hartree": checked.virial.tolist(),

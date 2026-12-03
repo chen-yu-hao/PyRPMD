@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 from ..warm_start import initial_ring
 
-from ..block_propagation import PropagationError
+from ..block_propagation import NotNative, PropagationError
 from ..momentum_refresh import plan_refresh
 from ..sampling_block import propagate_sampling_block, _eligibility as _sampling_eligibility
 from ..checkpoint import atomic_savez, load_checkpoint
@@ -40,6 +40,7 @@ from .sampling import AndersenSchedule
 CHECKPOINT_KIND = "PyRPMD.materials.v1"
 STREAM_CHECKPOINT_KIND = "PyRPMD.materials-stream.v1"
 CONSTRAINED_OBSERVABLE_NAMES = ("potential_energy", "ring_polymer_hamiltonian")
+_ORIG_SAMPLE_STEP = Dynamics.sample_step
 
 
 def _observable_names(system):
@@ -110,12 +111,20 @@ def _resolve_legacy_materials(config, system, *, handoff_frame=True):
     options["barostat"] = None
     if "barostat" in config:
         table = config["barostat"]
-        if not isinstance(table, Mapping) or set(table) - {"method", "pressure", "time_constant", "friction"}:
+        allowed_baro = {"method", "mode", "pressure", "time_constant", "tau", "friction", "gamma"}
+        if not isinstance(table, Mapping) or set(table) - allowed_baro:
             raise ValueError("Unknown barostat fields or non-table barostat options")
+        if "method" in table and "mode" in table:
+            raise ValueError("barostat requires either method or mode, not both")
+        if "time_constant" in table and "tau" in table:
+            raise ValueError("barostat requires either time_constant or tau, not both")
+        if "friction" in table and "gamma" in table:
+            raise ValueError("barostat requires either friction or gamma, not both")
         if task != "pimd":
             raise ValueError("barostat requires task='pimd'; RPMD diffusion uses fixed-cell production")
-        if table.get("method", "bzp") != "bzp":
-            raise ValueError("barostat.method must be bzp")
+        raw_method = table.get("method", table.get("mode", "bzp"))
+        if raw_method not in ("bzp", "isotropic"):
+            raise ValueError("barostat.method/mode must be bzp")
         if system.cell is None or not all(system.pbc) or system.fixed_atoms:
             raise ValueError("BZP requires a fully periodic 3D cell with all atoms mobile")
         if loop["loop_backend"] == "native":
@@ -127,10 +136,12 @@ def _resolve_legacy_materials(config, system, *, handoff_frame=True):
         if "pressure" not in table:
             raise ValueError("barostat.pressure is required")
         pressure = parse_quantity(table["pressure"], "pressure")
-        tau = parse_quantity(table.get("time_constant", "1000 fs"), "time")
-        friction = None if "friction" not in table else parse_quantity(table["friction"], "frequency")
+        raw_tau = table.get("time_constant", table.get("tau", "1000 fs"))
+        tau = parse_quantity(raw_tau, "time")
+        raw_friction = table.get("friction", table.get("gamma"))
+        friction = None if raw_friction is None else parse_quantity(raw_friction, "frequency")
         if tau <= 0 or (friction is not None and friction < 0):
-            raise ValueError("BZP time_constant must be positive and friction nonnegative")
+            raise ValueError("BZP time_constant/tau must be positive and friction/gamma nonnegative")
         options["barostat"] = dict(pressure_au=pressure, tau_au=tau, friction_au=friction)
     thermostat = sampling.get("thermostat", "andersen" if loop["integrator"] == "velocity-verlet" else "pile-l")
     if thermostat not in ("pile-l", "andersen"):
@@ -559,10 +570,13 @@ def _sample_replica(task):
         else:
             production = sampling if config["task"] == "pimd" else Dynamics(
                 provider, system.masses, config["beta"], config["beads"], options["production_dt"], **kwargs)
+        from ..barostat import BZPBarostat, _copy_rng_state, _copy_stats
         piston = None
         if options["barostat"] is not None:
-            from ..barostat import BZPBarostat
-            piston = BZPBarostat(provider, system, config["beta"], config["beads"], **options["barostat"])
+            piston = BZPBarostat(
+                provider, system, config["beta"], config["beads"],
+                splitting="coupled", **options["barostat"],
+            )
         elapsed = 0
         records = {name: [] for name in schema}
         writer = None
@@ -759,8 +773,8 @@ def _sample_replica(task):
             nonlocal state, elapsed
             count = _block_count()
             start, start_elapsed = state.copy(), elapsed
-            old_rng = copy.deepcopy(rng.bit_generator.state)
-            old_stats = copy.deepcopy(sampling.propagation_stats)
+            old_rng = _copy_rng_state(rng)
+            old_stats = _copy_stats(sampling.propagation_stats)
             plan = plan_refresh(sampling, andersen_schedule, state.step, count)
             try:
                 with provider.step():
@@ -788,7 +802,7 @@ def _sample_replica(task):
                             raise
                         state = start
                         elapsed = start_elapsed
-                        sampling.propagation_stats = copy.deepcopy(old_stats)
+                        sampling.propagation_stats = _copy_stats(old_stats)
                         _restore_refresh_prefix(plan, 0)
                         raise
                     elapsed = prospective
@@ -803,12 +817,12 @@ def _sample_replica(task):
                 raise
 
         def pile_sampling_block():
-            """Advance a native PILE-L block to a record/checkpoint boundary."""
+            """Advance a native or FSAL-Python PILE-L block to a record/checkpoint boundary."""
             nonlocal state, elapsed
             count = _block_count()
             start, start_elapsed = state.copy(), elapsed
-            old_rng = copy.deepcopy(rng.bit_generator.state)
-            old_stats = copy.deepcopy(sampling.propagation_stats)
+            old_rng = _copy_rng_state(rng)
+            old_stats = _copy_stats(sampling.propagation_stats)
             try:
                 with provider.step():
                     block = propagate_sampling_block(
@@ -850,11 +864,10 @@ def _sample_replica(task):
             dynamics = sampling if is_sampling else production
             if is_sampling and options["thermostat"] == "andersen" and fused_sampling is None:
                 # NP1 supplies the historical NumPy refreshes as a pre-drawn
-                # plan for the deterministic native block.
+                # plan for the deterministic native block (including periodic fixed cells).
                 try:
                     fused_sampling = (
                         piston is None and monitor is None
-                        and system.cell is None and not any(system.pbc)
                         and type(sampling) is Dynamics and not sampling.plan.active
                         and getattr(sampling.integrator._native, "BLOCK_ENERGY_CHECK_API", 0) >= 1
                         and getattr(sampling.integrator._native, "MOMENTUM_REFRESH_API", 0) >= 1
@@ -862,13 +875,28 @@ def _sample_replica(task):
                 except NativeUnavailableError:
                     fused_sampling = False
             if is_sampling and options["thermostat"] == "pile-l" and fused_pile is None:
-                try:
-                    fused_pile = (
-                        piston is None and monitor is None
-                        and type(sampling) is Dynamics and not sampling.plan.active
-                        and _sampling_eligibility(sampling, None, None) is not None)
-                except (NativeUnavailableError, ValueError, TypeError):
-                    fused_pile = False
+                expected_method = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
+                matching_method = (
+                    expected_method is not None
+                    and options["sampling_method"] in (None, expected_method)
+                )
+                native_pile = False
+                if (piston is None and monitor is None and matching_method
+                        and type(sampling) is Dynamics and not sampling.plan.active):
+                    try:
+                        native_pile = _sampling_eligibility(sampling, None, None) is not None
+                    except (NativeUnavailableError, NotNative, ValueError, TypeError):
+                        native_pile = False
+                fsal_python_pile = (
+                    not native_pile
+                    and piston is None and monitor is None and matching_method
+                    and sampling.loop_backend == "auto"
+                    and not system.bond_constraints
+                    and type(sampling) is Dynamics and not sampling.plan.active
+                    and Dynamics.sample_step is _ORIG_SAMPLE_STEP
+                    and "sample_step" not in sampling.__dict__
+                )
+                fused_pile = native_pile or fsal_python_pile
             if is_sampling and ((options["thermostat"] == "andersen" and fused_sampling)
                                 or (options["thermostat"] == "pile-l" and fused_pile)):
                 try:
@@ -905,8 +933,8 @@ def _sample_replica(task):
                     save()
                 continue
             old_state = state.copy()
-            old_rng = copy.deepcopy(rng.bit_generator.state)
-            old_stats = copy.deepcopy(dynamics.propagation_stats)
+            old_rng = _copy_rng_state(rng)
+            old_stats = _copy_stats(dynamics.propagation_stats)
             old_piston = piston.snapshot() if piston is not None else None
             try:
                 with provider.step():
@@ -956,7 +984,7 @@ def _sample_replica(task):
             if callable(getattr(friction_provider, "close", None)):
                 friction_provider.close()
         finally:
-            if hasattr(provider, "close"):
+            if callable(getattr(provider, "close", None)):
                 provider.close()
 
 

@@ -82,6 +82,23 @@ class TriatomicQuasiCentroid:
             raise ValueError("quasi-centroid geometry requires bent, non-collinear triatomics")
         return q, r1, r2, u, v, cosine, sine
 
+    def _values_and_gradients(self, positions):
+        _, r1, r2, u, v, cosine, sine = self._vectors(positions)
+        values = np.stack((r1, r2, np.arctan2(sine, cosine)), axis=-1)
+        grads = np.zeros((*r1.shape, 3, 3, 3))
+        grads[..., 0, 0, :] = -u
+        grads[..., 0, 1, :] = u
+        grads[..., 1, 0, :] = -v
+        grads[..., 1, 2, :] = v
+        inv_r1_s = 1.0 / (r1 * sine)[..., None]
+        inv_r2_s = 1.0 / (r2 * sine)[..., None]
+        first = (cosine[..., None] * u - v) * inv_r1_s
+        second = (cosine[..., None] * v - u) * inv_r2_s
+        grads[..., 2, 0, :] = -first - second
+        grads[..., 2, 1, :] = first
+        grads[..., 2, 2, :] = second
+        return values, grads
+
     def internal_coordinates(self, positions):
         """Return ``[...,molecule,3]`` values ``(r1,r2,theta)``.
 
@@ -96,18 +113,8 @@ class TriatomicQuasiCentroid:
         The local atom axis follows the explicit molecular triple.  Storing
         these three-atom blocks avoids a dense atom-by-atom derivative array.
         """
-        _, r1, r2, u, v, cosine, sine = self._vectors(positions)
-        result = np.zeros((*r1.shape, 3, 3, 3))
-        result[..., 0, 0, :] = -u
-        result[..., 0, 1, :] = u
-        result[..., 1, 0, :] = -v
-        result[..., 1, 2, :] = v
-        first = (cosine[..., None] * u - v) / (r1 * sine)[..., None]
-        second = (cosine[..., None] * v - u) / (r2 * sine)[..., None]
-        result[..., 2, 0, :] = -first - second
-        result[..., 2, 1, :] = first
-        result[..., 2, 2, :] = second
-        return result
+        _, grads = self._values_and_gradients(positions)
+        return grads
 
     def mean_coordinates(self, positions):
         """Average internal coordinates over beads, for ``[P,N,3]`` or ``[F,P,N,3]``."""
@@ -181,6 +188,9 @@ class QuasiCentroidConstraint:
         self.tolerance = _scalar(tolerance, "tolerance")
         self.max_iterations = _integer(max_iterations, "max_iterations")
         self.target.flags.writeable = False
+        self._inv_local_masses = np.ascontiguousarray(1.0 / geometry.local_masses, dtype=np.float64)
+        self._inv_local_masses.flags.writeable = False
+        self._logdet_cache = []
 
     def _ring(self, q):
         value = self.geometry._positions(q)
@@ -196,16 +206,41 @@ class QuasiCentroidConstraint:
         q = self._ring(q)
         return np.transpose(self.geometry.internal_gradients(q), (1, 2, 0, 3, 4)) / len(q)
 
+    def _values_and_jacobian(self, q):
+        vals, grads = self.geometry._values_and_gradients(q)
+        residual = vals.mean(axis=0) - self.target
+        jacobian = np.transpose(grads, (1, 2, 0, 3, 4)) / len(q)
+        return residual, jacobian
+
+    def _weighted_metric(self, j_left, j_right):
+        m = j_left.shape[0]
+        jl = np.ascontiguousarray(j_left).reshape(m, 3, -1)
+        jr_w = np.ascontiguousarray(j_right * self._inv_local_masses[:, None, None, :, None]).reshape(m, 3, -1)
+        return jl @ np.swapaxes(jr_w, -1, -2), jr_w
+
     def metric(self, q):
         """Mass metric blocks ``G=C M^-1 C.T``; no global dense Hessian."""
         jacobian = self.local_jacobian(q)
-        return np.einsum("mibac,ma,mjbac->mij", jacobian, 1 / self.geometry.local_masses, jacobian)
+        met, _ = self._weighted_metric(jacobian, jacobian)
+        return met
 
     def logdet_metric(self, q):
-        sign, logdet = np.linalg.slogdet(self.metric(q))
+        q_ring = self._ring(q)
+        geom_id = id(self.geometry)
+        for idx, (cq, cgeom, val) in enumerate(self._logdet_cache):
+            if cgeom == geom_id and np.array_equal(q_ring, cq):
+                if idx != 0:
+                    entry = self._logdet_cache.pop(idx)
+                    self._logdet_cache.insert(0, entry)
+                return val
+        sign, logdet = np.linalg.slogdet(self.metric(q_ring))
         if np.any(sign <= 0) or not np.isfinite(logdet).all():
             raise ValueError("quasi-centroid constraint has a singular mass metric")
-        return float(logdet.sum())
+        val = float(logdet.sum())
+        self._logdet_cache.insert(0, (q_ring.copy(), geom_id, val))
+        if len(self._logdet_cache) > 2:
+            self._logdet_cache.pop()
+        return val
 
     def _scatter(self, local):
         result = np.empty((local.shape[1], self.geometry.natoms, 3))
@@ -220,21 +255,29 @@ class QuasiCentroidConstraint:
         constrained configuration.
         """
         result = self._ring(q)
+        m = self.geometry.nmolecules
+        p_beads = len(result)
         fixed = None if reference is None else self.local_jacobian(reference)
-        inverse_mass = 1 / self.geometry.local_masses
+        fixed_w = (
+            None if fixed is None
+            else np.ascontiguousarray(fixed * self._inv_local_masses[:, None, None, :, None]).reshape(m, 3, -1)
+        )
         for _ in range(self.max_iterations):
-            residual = self.values(result)
+            residual, current = self._values_and_jacobian(result)
             if np.max(np.abs(residual)) <= self.tolerance:
                 return result
-            current = self.local_jacobian(result)
-            direction = current if fixed is None else fixed
-            metric = np.einsum("mibac,ma,mjbac->mij", current, inverse_mass, direction)
+            if fixed_w is None:
+                metric, dir_w = self._weighted_metric(current, current)
+            else:
+                cur_flat = np.ascontiguousarray(current).reshape(m, 3, -1)
+                metric = cur_flat @ np.swapaxes(fixed_w, -1, -2)
+                dir_w = fixed_w
             try:
                 multiplier = np.linalg.solve(metric, residual[..., None])[..., 0]
             except np.linalg.LinAlgError as error:
                 raise ValueError("singular quasi-centroid position projection") from error
-            local = np.einsum("mibac,mi,ma->mbac", direction, multiplier, inverse_mass)
-            result -= self._scatter(local)
+            local = (multiplier[:, None, :] @ dir_w).reshape(m, p_beads, 3, 3)
+            result[:, self.geometry.indices, :] -= np.transpose(local, (1, 0, 2, 3))
         raise ValueError("quasi-centroid position projection did not converge")
 
     def project_momenta(self, q, p):
@@ -243,26 +286,33 @@ class QuasiCentroidConstraint:
         p = _real(p, "momenta")
         if p.shape != q.shape:
             raise ValueError("momenta must match [bead,atom,3] positions")
+        m = self.geometry.nmolecules
+        p_beads = len(q)
         jacobian = self.local_jacobian(q)
-        local_p = np.transpose(p[:, self.geometry.indices, :], (1, 0, 2, 3))
-        inverse_mass = 1 / self.geometry.local_masses
-        velocity = np.einsum("mibac,mbac,ma->mi", jacobian, local_p, inverse_mass)
-        metric = np.einsum("mibac,ma,mjbac->mij", jacobian, inverse_mass, jacobian)
+        j_flat = np.ascontiguousarray(jacobian).reshape(m, 3, -1)
+        j_w = np.ascontiguousarray(jacobian * self._inv_local_masses[:, None, None, :, None]).reshape(m, 3, -1)
+        local_p = np.ascontiguousarray(np.transpose(p[:, self.geometry.indices, :], (1, 0, 2, 3))).reshape(m, -1, 1)
+        velocity = (j_w @ local_p)[..., 0]
+        metric = j_flat @ np.swapaxes(j_w, -1, -2)
         try:
             multiplier = np.linalg.solve(metric, velocity[..., None])[..., 0]
         except np.linalg.LinAlgError as error:
             raise ValueError("singular quasi-centroid momentum projection") from error
-        local = np.einsum("mibac,mi->mbac", jacobian, multiplier)
-        return p - self._scatter(local)
+        local = (multiplier[:, None, :] @ j_flat).reshape(m, p_beads, 3, 3)
+        out = p.copy()
+        out[:, self.geometry.indices, :] -= np.transpose(local, (1, 0, 2, 3))
+        return out
 
     def velocity_residual(self, q, p):
         q = self._ring(q)
         p = _real(p, "momenta")
         if p.shape != q.shape:
             raise ValueError("momenta must match positions")
-        local = np.transpose(p[:, self.geometry.indices, :], (1, 0, 2, 3))
-        return np.einsum("mibac,mbac,ma->mi", self.local_jacobian(q), local,
-                         1 / self.geometry.local_masses)
+        m = self.geometry.nmolecules
+        jacobian = self.local_jacobian(q)
+        j_w = np.ascontiguousarray(jacobian * self._inv_local_masses[:, None, None, :, None]).reshape(m, 3, -1)
+        local_p = np.ascontiguousarray(np.transpose(p[:, self.geometry.indices, :], (1, 0, 2, 3))).reshape(m, -1, 1)
+        return (j_w @ local_p)[..., 0]
 
     def metadata(self):
         return {"geometry": self.geometry.metadata(), "target": self.target.tolist(),

@@ -345,7 +345,7 @@ def _potential_tau(drift, frequencies, *, independent=False):
     return result
 
 
-def fit_optimal_gle(frequency_range_au, *, naux=2, grid_size=32, max_nfev=600):
+def fit_optimal_gle(frequency_range_au, *, naux=2, grid_size=32, max_nfev=2000):
     """Fit canonical GLE potential-energy sampling efficiency on a log grid.
 
     The objective is log(omega*tau_V) with tau_V the exact harmonic integrated
@@ -360,18 +360,43 @@ def fit_optimal_gle(frequency_range_au, *, naux=2, grid_size=32, max_nfev=600):
     grid = np.geomspace(*normalized, grid_size)
     heldout = np.geomspace(*normalized, 8 * grid_size + 1)
     size = naux + 1
-    rates = np.r_[normalized[0], np.geomspace(.5, 5., naux)]
-    couplings = np.geomspace(.5, 5., naux)
-    initial = np.log(np.r_[rates, couplings])
-    lower = np.full(len(initial), math.log(float(normalized[0]) * 1e-4))
-    upper = np.full(len(initial), math.log(float(normalized[1]) * 1e4))
+    lower = np.full(2 * naux + 1, math.log(float(normalized[0]) * 1e-4))
+    upper = np.full(2 * naux + 1, math.log(float(normalized[1]) * 1e4))
+
+    candidates = [
+        np.clip(np.log(np.r_[normalized[0], np.geomspace(.5, 5., naux), np.geomspace(.5, 5., naux)]),
+                lower + 1e-6, upper - 1e-6),
+        np.clip(np.log(np.r_[
+            0.5 * math.sqrt(float(normalized[0]) * float(normalized[1])),
+            np.geomspace(float(normalized[0]) * 1.2, float(normalized[1]) * 1.2, naux),
+            np.geomspace(math.sqrt(float(normalized[0])), math.sqrt(float(normalized[1])) * 1.5, naux),
+        ]), lower + 1e-6, upper - 1e-6),
+        np.clip(np.log(np.r_[
+            float(normalized[0]) * 0.5,
+            np.geomspace(0.3, 3.0, naux),
+            np.geomspace(0.4, 2.5, naux),
+        ]), lower + 1e-6, upper - 1e-6),
+    ]
 
     def residual(parameters):
         drift, _ = _arrowhead(parameters, size, thermal=False)
         return np.log(grid * _potential_tau(drift, grid))
 
-    fit = least_squares(residual, initial, bounds=(lower, upper),
-                        max_nfev=max_nfev, **_SOLVER_TOLERANCES)
+    starts = candidates if max_nfev >= 50 else candidates[:1]
+    fit = None
+    initial = starts[0]
+    for candidate in starts:
+        attempt = least_squares(
+            residual, candidate, bounds=(lower, upper),
+            x_scale="jac", max_nfev=max_nfev, **_SOLVER_TOLERANCES,
+        )
+        if fit is None or (attempt.success and not fit.success) or (
+            attempt.success == fit.success and attempt.cost < fit.cost
+        ):
+            fit = attempt
+            initial = candidate
+        if attempt.success:
+            break
     drift, diffusion = _arrowhead(fit.x, size, thermal=False)
     tau = _potential_tau(drift, heldout, independent=True)
     objective = np.log(heldout * tau)

@@ -15,6 +15,7 @@ import math
 
 import numpy as np
 
+from .barostat import _copy_rng_state, _is_stateless_potential
 from .checkpoint import atomic_savez, load_checkpoint
 from .cmd import _integer, _scalar
 from .dynamics import State, _state_clock
@@ -91,10 +92,25 @@ class ConstrainedQuasiCentroidSampler:
         if self.nbeads > 1 and self.dt * 2 * self.nbeads / self.beta >= 2:
             raise ValueError("primitive ring RATTLE timestep exceeds the free-spring stability limit")
         self.inverse_mass.flags.writeable = False
+        self._mass = geometry.masses[None, :, None]
+        self._sqrt_theta_mass = np.sqrt(self._mass * (self.nbeads / self.beta))
         self.attempted = 0
         self.accepted = 0
         self.last_log_acceptance = None
         self._settings_identity = _digest(self.metadata())
+        self._settings_tuple = self._current_settings_tuple()
+        self._ef_cache = []
+
+    def _current_settings_tuple(self):
+        target = self.constraint.target
+        return (
+            self.beta, self.nbeads, self.dt, self.trajectory_steps,
+            self.reversibility_tolerance, id(self.constraint),
+            self.constraint.tolerance, self.constraint.max_iterations,
+            id(self.constraint.geometry), id(target),
+            bool(getattr(getattr(target, "flags", None), "writeable", True)),
+            type(self.rng.bit_generator).__name__,
+        )
 
     def metadata(self):
         return {"method": "conditional-quasicentroid-pimd", "integrator": "rattle-hmc",
@@ -107,8 +123,9 @@ class ConstrainedQuasiCentroidSampler:
                 "rng_bit_generator": type(self.rng.bit_generator).__name__}
 
     def _settings_check(self):
-        if _digest(self.metadata()) != self._settings_identity:
-            raise ValueError("quasi-centroid sampler settings are immutable; create a new sampler")
+        if self._current_settings_tuple() != self._settings_tuple:
+            if _digest(self.metadata()) != self._settings_identity:
+                raise ValueError("quasi-centroid sampler settings are immutable; create a new sampler")
 
     def _positions_check(self, q):
         if np.shape(q) != self.shape:
@@ -137,40 +154,69 @@ class ConstrainedQuasiCentroidSampler:
             raise ValueError("state momenta do not satisfy quasi-centroid velocity constraints")
         return step, time
 
+    def _sample_momenta_raw(self, q):
+        p = self.rng.normal(size=self.shape) * self._sqrt_theta_mass
+        return self.constraint.project_momenta(q, p)
+
     def sample_momenta(self, q):
         """Draw momenta from the constrained canonical Gaussian at beta/P."""
         self._settings_check()
         self._positions_check(q)
-        before = copy.deepcopy(self.rng.bit_generator.state)
+        before = _copy_rng_state(self.rng)
         try:
-            p = self.rng.normal(size=self.shape) * np.sqrt(
-                self.geometry.masses[None, :, None] * self.nbeads / self.beta)
-            return self.constraint.project_momenta(q, p)
+            return self._sample_momenta_raw(q)
         except BaseException:
             self.rng.bit_generator.state = before
             raise
 
     def _energy_force(self, q):
-        result = evaluate_checked(self.potential, q)
-        difference = q - np.roll(q, 1, axis=0)
-        mass = self.geometry.masses[None, :, None]
-        energy = float(result.energy.sum() + .5 * self.omega2 * np.sum(mass * difference * difference))
-        force = result.forces - self.omega2 * mass * (2 * q - np.roll(q, 1, axis=0) - np.roll(q, -1, axis=0))
+        eval_fn = getattr(self.potential, "evaluate", None)
+        for idx, (cq, cpot, cfn, cenergy, cforce) in enumerate(self._ef_cache):
+            if cpot is self.potential and cfn == eval_fn and np.array_equal(q, cq):
+                if idx != 0:
+                    entry = self._ef_cache.pop(idx)
+                    self._ef_cache.insert(0, entry)
+                return cenergy, cforce
+        try:
+            result = evaluate_checked(self.potential, q)
+        except BaseException:
+            self._ef_cache.clear()
+            raise
+        if self.nbeads == 1:
+            energy = float(result.energy.sum())
+            force = result.forces.copy()
+        else:
+            q_prev = np.empty_like(q)
+            q_prev[0] = q[-1]
+            q_prev[1:] = q[:-1]
+            q_next = np.empty_like(q)
+            q_next[:-1] = q[1:]
+            q_next[-1] = q[0]
+            difference = q - q_prev
+            energy = float(result.energy.sum() + 0.5 * self.omega2 * np.sum(self._mass * difference * difference))
+            force = result.forces - self.omega2 * self._mass * (2.0 * q - q_prev - q_next)
         if not math.isfinite(energy) or not np.isfinite(force).all():
+            self._ef_cache.clear()
             raise FloatingPointError("nonfinite constrained ring energy or force")
+        if _is_stateless_potential(self.potential):
+            self._ef_cache.insert(0, (q.copy(), self.potential, eval_fn, energy, force))
+            if len(self._ef_cache) > 3:
+                self._ef_cache.pop()
         return energy, force
 
     def _trajectory(self, q, p):
         q, p = q.copy(), p.copy()
         energy, force = self._energy_force(q)
+        half_dt = 0.5 * self.dt
+        inv_dt_m = self.geometry.masses[None, :, None] / self.dt
         for _ in range(self.trajectory_steps):
-            p += .5 * self.dt * force
-            unconstrained = q + self.dt * self.inverse_mass * p
+            p += half_dt * force
+            unconstrained = q + (self.dt * self.inverse_mass) * p
             projected = self.constraint.project_positions(unconstrained, reference=q)
-            p += (projected - unconstrained) / (self.dt * self.inverse_mass)
+            p += (projected - unconstrained) * inv_dt_m
             q = projected
             energy, force = self._energy_force(q)
-            p += .5 * self.dt * force
+            p += half_dt * force
             p = self.constraint.project_momenta(q, p)
         return q, p, energy
 
@@ -180,10 +226,10 @@ class ConstrainedQuasiCentroidSampler:
         next_time = time + self.dt * self.trajectory_steps
         if not math.isfinite(next_time):
             raise FloatingPointError("nonfinite HMC proposal clock")
-        before_rng = copy.deepcopy(self.rng.bit_generator.state)
+        before_rng = _copy_rng_state(self.rng)
         try:
             start_q = state.q.copy()
-            start_p = self.sample_momenta(start_q)
+            start_p = self._sample_momenta_raw(start_q)
             old_energy, _ = self._energy_force(start_q)
             q, p, new_energy = self._trajectory(start_q, start_p)
             reverse_q, reverse_p, _ = self._trajectory(q, -p)
@@ -204,6 +250,7 @@ class ConstrainedQuasiCentroidSampler:
             accepted = bool(uniform == 0 or math.log(uniform) < min(0., log_acceptance))
             next_q, next_p = (q, -p) if accepted else (start_q, start_p)
         except BaseException:
+            self._ef_cache.clear()
             self.rng.bit_generator.state = before_rng
             raise
         state.q[:] = next_q

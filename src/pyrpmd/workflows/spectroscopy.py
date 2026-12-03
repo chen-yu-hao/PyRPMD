@@ -23,11 +23,65 @@ from ..checkpoint import atomic_savez, load_checkpoint
 from ..cmd import PACMDDynamics, _integer, _scalar
 from ..dynamics import Dynamics, State
 from ..potentials import make_potential
+from ..potentials.base import evaluate_checked
 from ..potentials.python import import_object
 from ..properties import CallablePropertyModel, TorchScriptPropertyModel, validate_property_result
+from ..sampling_block import MAX_SAMPLING_STEPS, propagate_sampling_block
 from ..units import parse_quantity
 from ..io import file_sha256, fingerprint, jsonable, plugin_module, referenced_files
 from .fes import _fingerprint, write_json
+
+
+class _EndpointForceCache:
+    """Stateless single-entry FSAL cache across consecutive spectroscopy blocks.
+
+    Preserves native bindings transparently so native C++ blocks still bypass
+    Python completely, while Python potentials reuse end-of-block forces at the
+    start of the next block even when ``sample_interval`` is small (1 or 2).
+    """
+
+    def __init__(self, potential):
+        self._potential = potential
+        raw_meta = getattr(potential, "metadata", None)
+        self.metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+        self._cached_q = None
+        self._cached_fn = None
+        self._cached_result = None
+        caps = self.metadata.get("capabilities", {})
+        caps = caps if isinstance(caps, Mapping) else {}
+        self._stateless = not any(
+            src.get(key) is True
+            for src in (self.metadata, caps)
+            for key in ("stateful", "history_dependent", "time_dependent")
+        )
+        if callable(getattr(potential, "native_binding", None)):
+            self.native_binding = potential.native_binding
+
+    def evaluate(self, q):
+        eval_fn = getattr(self._potential, "evaluate", None)
+        if (self._stateless and self._cached_q is not None
+                and self._cached_fn == eval_fn and np.array_equal(q, self._cached_q)):
+            return self._cached_result
+        try:
+            result = evaluate_checked(self._potential, q)
+        except BaseException:
+            self._cached_q = None
+            self._cached_fn = None
+            self._cached_result = None
+            raise
+        if self._stateless:
+            self._cached_q = np.array(q, dtype=np.float64, copy=True)
+            self._cached_fn = eval_fn
+            self._cached_result = result
+        return result
+
+    def close(self):
+        close = getattr(self._potential, "close", None)
+        if callable(close):
+            close()
+
+    def __getattr__(self, name):
+        return getattr(self._potential, name)
 
 
 SPECTROSCOPY_FIELDS = {
@@ -111,9 +165,13 @@ def resolve_spectroscopy(config, system):
             or parallel.get("threads_per_rank", 1) != 1 or parallel.get("pes_ranks", 1) != 1):
         raise ValueError("spectroscopy reference workflow currently supports serial execution")
     loop = config.get("dynamics", {})
-    if (loop.get("loop_backend", "auto") == "native" or loop.get("native") == "required"
-            or config.get("native") == "required"):
-        raise ValueError("spectroscopy uses the NumPy reference engine; required native execution is unsupported")
+    wants_native = (
+        loop.get("loop_backend", "auto") == "native"
+        or loop.get("native") == "required"
+        or config.get("native") == "required"
+    )
+    if wants_native and method not in ("rpmd", "trpmd"):
+        raise ValueError("spectroscopy uses the NumPy reference engine; required native execution is unsupported for this method")
     if loop.get("integrator", "normal-mode-bab") != "normal-mode-bab":
         raise ValueError("spectroscopy reference workflow requires dynamics.integrator='normal-mode-bab'")
     sampling = config.get("sampling", {})
@@ -257,8 +315,23 @@ def _engines(config, system, potential, options, rng):
                               base_identity=fqcmd_base_identity(config["potential"], system))
         wrapper = HCMDPotential if options["method"] == "h-cmd" else FQCMDPotential
         shared["potential"] = wrapper(potential, model)
-    shared.update(native=False, integrator="normal-mode-bab", loop_backend="python")
-    return Dynamics(dt=options["sampling_dt"], **shared), Dynamics(dt=options["dt"], **shared)
+    samp_integrator = "cayley-bcb" if options.get("sampling_integrator") == "bcocb" else "normal-mode-bab"
+    prod_integrator = "cayley-bcb" if options.get("production_integrator") == "bcocb" else "normal-mode-bab"
+    if options["method"] in ("rpmd", "trpmd"):
+        loop = config.get("dynamics", {})
+        native_opt = loop.get("native", config.get("native", None))
+        if native_opt == "auto":
+            native_opt = None
+        backend_opt = loop.get("loop_backend", "auto")
+        shared["potential"] = _EndpointForceCache(shared["potential"])
+        shared.update(native=native_opt, loop_backend=backend_opt)
+    else:
+        shared["potential"] = _EndpointForceCache(shared["potential"])
+        shared.update(native=False, loop_backend="python")
+    return (
+        Dynamics(dt=options["sampling_dt"], integrator=samp_integrator, **shared),
+        Dynamics(dt=options["dt"], integrator=prod_integrator, **shared),
+    )
 
 
 def prepare_spectroscopy(config, system, *, potential=None):
@@ -415,35 +488,63 @@ def _sample_replica(config, system, output, replica, options):
 
         if state.step == options["equilibration_steps"] and not sample_steps:
             record()
+        neq = options["equilibration_steps"]
+        sample_interval = options["sample_interval"]
+        checkpoint_steps = options["checkpoint_steps"]
+        use_blocks = options["method"] != "pa-cmd"
+        sampling_method = options.get("sampling_integrator", "baoab")
+        production_method = options.get("production_integrator", "baoab")
         while state.step < total:
-            if state.step < options["equilibration_steps"]:
-                sampler.sample_step(
-                    state, gamma_centroid=options["gamma_centroid"],
-                    **({"method": options["sampling_integrator"]}
-                       if "sampling_integrator" in options else {}),
+            if not use_blocks:
+                if state.step < neq:
+                    sampler.sample_step(
+                        state, gamma_centroid=options["gamma_centroid"],
+                        **({"method": options["sampling_integrator"]}
+                           if "sampling_integrator" in options else {}),
+                    )
+                    if state.step == neq and "sampling_integrator" in options:
+                        state.p[:] = production.sample_momenta()
+                else:
+                    production.step(state)
+            elif state.step < neq:
+                next_ckpt = ((state.step // checkpoint_steps) + 1) * checkpoint_steps
+                count = min(neq - state.step, next_ckpt - state.step, MAX_SAMPLING_STEPS)
+                propagate_sampling_block(
+                    sampler, state, count, thermostat="pile-l",
+                    method=sampling_method, gamma_centroid=options["gamma_centroid"],
+                    observe=np.zeros(count, dtype=bool), record_energy=False,
+                    check_energy=False, reuse_forces=None,
                 )
-                if (state.step == options["equilibration_steps"]
-                        and "sampling_integrator" in options):
-                    # This is part of the final equilibration step before its
-                    # first trace/checkpoint. Reloading that boundary never
-                    # consumes a second draw; earlier checkpoints replay it.
+                if state.step == neq and "sampling_integrator" in options:
                     state.p[:] = production.sample_momenta()
-            elif options["method"] == "trpmd":
-                production.trpmd_step(
-                    state, friction_scale=options["friction_scale"],
-                    **({"method": options["production_integrator"]}
-                       if "production_integrator" in options else {}),
-                )
             else:
-                production.step(state)
-            production_step = state.step - options["equilibration_steps"]
-            if production_step >= 0 and production_step % options["sample_interval"] == 0:
+                prod_elapsed = state.step - neq
+                next_sample = neq + ((prod_elapsed // sample_interval) + 1) * sample_interval
+                next_ckpt = ((state.step // checkpoint_steps) + 1) * checkpoint_steps
+                count = min(total - state.step, next_sample - state.step, next_ckpt - state.step, MAX_SAMPLING_STEPS)
+                if options["method"] == "trpmd":
+                    propagate_sampling_block(
+                        production, state, count, thermostat="trpmd",
+                        method=production_method, friction_scale=options["friction_scale"],
+                        observe=np.zeros(count, dtype=bool), record_energy=False,
+                        check_energy=False, reuse_forces=None,
+                    )
+                else:
+                    production.propagate_block(
+                        state, count,
+                        observe=np.zeros(count, dtype=bool), record_energy=False,
+                        check_energy=False, reuse_forces=None,
+                    )
+            production_step = state.step - neq
+            if production_step >= 0 and production_step % sample_interval == 0:
                 record()
-            if state.step % options["checkpoint_steps"] == 0 or state.step == total:
+            if state.step % checkpoint_steps == 0 or state.step == total:
                 save()
         return {key: np.asarray(value) for key, value in traces.items()}
     finally:
-        potential.close()
+        close_pot = getattr(potential, "close", None)
+        if callable(close_pot):
+            close_pot()
         close = getattr(properties, "close", None)
         if callable(close):
             close()
@@ -474,6 +575,17 @@ def _trace_physics(config, options):
             "beads": config["beads"], "seed": int(config.get("seed", 0))}
 
 
+def _provenance_spec(spec):
+    if isinstance(spec, Mapping):
+        return jsonable(dict(spec))
+    if hasattr(spec, "to_dict"):
+        return jsonable(spec.to_dict())
+    meta = getattr(spec, "metadata", None)
+    if isinstance(meta, Mapping):
+        return jsonable({"provider": type(spec).__name__, "metadata": dict(meta)})
+    return {"provider": type(spec).__name__}
+
+
 def _analyze(config, system, output, options, streams, *, trace_metadata=None):
     results = Path(output) / "results"
     results.mkdir(parents=True, exist_ok=True)
@@ -488,8 +600,8 @@ def _analyze(config, system, output, options, streams, *, trace_metadata=None):
             "physics_fingerprint": fingerprint(physics, system),
             "trajectory_provenance": {
                 "settings": jsonable(physics), "system": jsonable(system.to_dict()),
-                "potential": jsonable(config["potential"]),
-                "properties": jsonable(config["properties"]),
+                "potential": _provenance_spec(config["potential"]),
+                "properties": _provenance_spec(config["properties"]),
                 "source_files": referenced_files(config),
             },
         }

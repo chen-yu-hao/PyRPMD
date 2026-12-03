@@ -15,6 +15,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from .barostat import _copy_rng_state, _is_stateless_potential
 from .dynamics import State, _state_clock
 from .potentials.base import Potential, PESResult, coordinates, evaluate_checked
 
@@ -100,6 +101,24 @@ class PACMDDynamics:
                   self.mode_masses, self.free_frequencies):
             a.flags.writeable = False
         self._identity = (self.beta, self.nbeads, self.dt, self.target_frequency, self.friction_scale)
+        self._inv_mode_masses = 1.0 / self.mode_masses
+        self._sqrt_var = np.sqrt(self.mode_masses * (self.nbeads / self.beta))
+        half_dt = 0.5 * self.dt
+        phase = self.free_frequencies * half_dt
+        self._half_cos = np.cos(phase)[:, None, None]
+        half_drift = (half_dt * np.sinc(phase / np.pi))[:, None, None]
+        self._half_drift_inv_m = half_drift * self._inv_mode_masses
+        self._half_force_m = self.mode_masses * (self.free_frequencies ** 2)[:, None, None] * half_drift
+        self._internal_gamma = 2.0 * self.friction_scale * self.target_frequency
+        self._internal_decay = math.exp(-self._internal_gamma * self.dt) if self._internal_gamma > 0 else 1.0
+        self._internal_amp_std = (
+            math.sqrt(-math.expm1(-2.0 * self._internal_gamma * self.dt)) * self._sqrt_var[1:]
+            if self._internal_gamma > 0 and self.nbeads > 1
+            else None
+        )
+        self._sqrt2 = math.sqrt(2.0)
+        self._inv_sqrt2 = math.sqrt(0.5)
+        self._force_cache = None
 
     def _check(self, state):
         if (self.beta, self.nbeads, self.dt, self.target_frequency, self.friction_scale) != self._identity:
@@ -115,32 +134,69 @@ class PACMDDynamics:
         return _state_clock(state.step, state.time)
 
     def _modes(self, value):
-        return np.einsum("kb,bac->kac", self.transform, value)
+        P = self.nbeads
+        if P == 1:
+            return value.copy()
+        if P <= 4:
+            return (self.transform @ value.reshape(P, -1)).reshape(value.shape)
+        spec = np.fft.rfft(value, axis=0, norm="ortho")
+        out = np.empty_like(value)
+        out[0] = spec[0].real
+        half = (P - 1) // 2
+        if half:
+            s_mid = spec[1:1 + half]
+            out[1:1 + 2 * half:2] = self._sqrt2 * s_mid.real
+            out[2:1 + 2 * half:2] = -self._sqrt2 * s_mid.imag
+        if P % 2 == 0:
+            out[P - 1] = spec[P // 2].real
+        return out
 
     def _beads(self, value):
-        return np.ascontiguousarray(np.einsum("kb,kac->bac", self.transform, value))
+        P = self.nbeads
+        if P == 1:
+            return np.ascontiguousarray(value)
+        if P <= 4:
+            return np.ascontiguousarray((self.transform.T @ value.reshape(P, -1)).reshape(value.shape))
+        spec = np.empty((P // 2 + 1, value.shape[1], value.shape[2]), dtype=np.complex128)
+        spec[0] = value[0]
+        half = (P - 1) // 2
+        if half:
+            spec[1:1 + half] = self._inv_sqrt2 * (value[1:1 + 2 * half:2] - 1j * value[2:1 + 2 * half:2])
+        if P % 2 == 0:
+            spec[P // 2] = value[P - 1]
+        return np.ascontiguousarray(np.fft.irfft(spec, n=P, axis=0, norm="ortho"))
 
     def sample_momenta(self):
         """Draw canonical fictitious momenta at beta/P, including the centroid."""
-        pk = self.rng.normal(size=self.shape) * np.sqrt(self.mode_masses * self.nbeads / self.beta)
+        pk = self.rng.normal(size=self.shape) * self._sqrt_var
         return self._beads(pk)
 
     def velocities(self, momenta):
         p = _real(momenta, "momenta")
         if p.shape != self.shape:
             raise ValueError(f"momenta must have shape {self.shape}")
-        return self._beads(self._modes(p) / self.mode_masses)
+        return self._beads(self._modes(p) * self._inv_mode_masses)
 
     def _free(self, qk, pk, h):
+        if h == 0.5 * self.dt:
+            old_q = qk.copy()
+            qk[:] = self._half_cos * old_q + self._half_drift_inv_m * pk
+            pk[:] = self._half_cos * pk - self._half_force_m * old_q
+            return
         phase = self.free_frequencies * h
         cosine = np.cos(phase)[:, None, None]
         drift = (h * np.sinc(phase / np.pi))[:, None, None]
         force = (self.free_frequencies ** 2)[:, None, None]
         old_q = qk.copy()
-        qk[:] = cosine * old_q + drift * pk / self.mode_masses
+        qk[:] = cosine * old_q + drift * pk * self._inv_mode_masses
         pk[:] = cosine * pk - self.mode_masses * force * drift * old_q
 
-    def _force(self, q, bias):
+    def _force(self, q, bias, *, use_cache=True):
+        eval_fn = getattr(self.potential, "evaluate", None)
+        if use_cache and bias is None and self._force_cache is not None:
+            cq, cpot, cfn, cforce = self._force_cache
+            if cpot is self.potential and cfn == eval_fn and np.array_equal(q, cq):
+                return cforce
         force = evaluate_checked(self.potential, q).forces.copy()
         if bias is not None:
             energy, extra = bias.energy_force(q)
@@ -148,6 +204,8 @@ class PACMDDynamics:
             if extra.shape != q.shape or not np.isfinite(energy):
                 raise ValueError("bias must return a finite energy and forces matching q")
             force += extra
+        elif use_cache and _is_stateless_potential(self.potential):
+            self._force_cache = (q.copy(), self.potential, eval_fn, force)
         return force
 
     def _advance(self, state, bias, gamma_centroid, internal_thermostat):
@@ -155,30 +213,38 @@ class PACMDDynamics:
         next_time = time + self.dt
         if not math.isfinite(next_time):
             raise FloatingPointError("nonfinite integration clock")
-        rng_state = copy.deepcopy(self.rng.bit_generator.state)
+        rng_state = _copy_rng_state(self.rng)
         try:
             q = state.q.copy()
             p = state.p.copy()
             p += 0.5 * self.dt * self._force(q, bias)
             qk, pk = self._modes(q), self._modes(p)
-            self._free(qk, pk, self.dt / 2)
-            gamma = np.zeros(self.nbeads)
-            if internal_thermostat:
-                gamma[1:] = 2 * self.friction_scale * self.target_frequency
-            gamma[0] = gamma_centroid
-            active = np.flatnonzero(gamma > 0)
-            if len(active):
-                decay = np.exp(-gamma[active] * self.dt)[:, None, None]
-                variance = self.mode_masses[active] * self.nbeads / self.beta
-                amplitude = np.sqrt(-np.expm1(-2 * gamma[active] * self.dt))[:, None, None]
-                noise = self.rng.normal(size=(len(active), len(self.masses), 3))
-                pk[active] = decay * pk[active] + amplitude * np.sqrt(variance) * noise
-            self._free(qk, pk, self.dt / 2)
+            self._free(qk, pk, 0.5 * self.dt)
+            centroid_on = gamma_centroid > 0.0
+            internal_on = internal_thermostat and self.nbeads > 1 and self._internal_gamma > 0.0
+            if centroid_on or internal_on:
+                if centroid_on and internal_on:
+                    # Preserve exact RNG draw order (mode 0 then modes 1..P-1).
+                    noise = self.rng.normal(size=self.shape)
+                    c_dec = math.exp(-gamma_centroid * self.dt)
+                    c_amp = math.sqrt(-math.expm1(-2.0 * gamma_centroid * self.dt))
+                    pk[0] = c_dec * pk[0] + c_amp * self._sqrt_var[0] * noise[0]
+                    pk[1:] = self._internal_decay * pk[1:] + self._internal_amp_std * noise[1:]
+                elif internal_on:
+                    noise = self.rng.normal(size=(self.nbeads - 1, len(self.masses), 3))
+                    pk[1:] = self._internal_decay * pk[1:] + self._internal_amp_std * noise
+                else:
+                    noise = self.rng.normal(size=(1, len(self.masses), 3))
+                    c_dec = math.exp(-gamma_centroid * self.dt)
+                    c_amp = math.sqrt(-math.expm1(-2.0 * gamma_centroid * self.dt))
+                    pk[0] = c_dec * pk[0] + c_amp * self._sqrt_var[0] * noise[0]
+            self._free(qk, pk, 0.5 * self.dt)
             q, p = self._beads(qk), self._beads(pk)
             p += 0.5 * self.dt * self._force(q, bias)
             if not np.isfinite(q).all() or not np.isfinite(p).all():
                 raise FloatingPointError("nonfinite PA-CMD integration state")
         except BaseException:
+            self._force_cache = None
             self.rng.bit_generator.state = rng_state
             raise
         state.q[:] = q

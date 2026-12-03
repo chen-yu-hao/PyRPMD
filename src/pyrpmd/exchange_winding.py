@@ -158,16 +158,94 @@ class _LatticePlan:
         self.terms = (2 * cutoff + 1) ** self.k
         self.error_bounds = tuple(_bound_float(value) for value in logs)
         self.indices = np.asarray(list(itertools.product(range(-cutoff, cutoff + 1), repeat=self.k)), dtype=float)
+        self._frac_matrix = np.ascontiguousarray((vt.T / singular) @ u.T)
+        self._scaled_basis = np.ascontiguousarray(self.sqrt_alpha * self.basis)
         if self.representation == "direct":
-            self.vectors = self.indices @ (self.sqrt_alpha * self.basis)
+            self.vectors = np.ascontiguousarray(self.indices @ self._scaled_basis)
+            self._vec_sq = np.ascontiguousarray(np.sum(self.vectors * self.vectors, axis=1))
+            self._vec_outer = np.ascontiguousarray(
+                (self.vectors[:, :, None] * self.vectors[:, None, :]).reshape(self.terms, 9)
+            )
+            self._n_1d = np.arange(-cutoff, cutoff + 1, dtype=np.float64) if self.k == 1 else None
         elif cutoff:
             # Dimensionless reciprocal vectors g/(2 sqrt(alpha)).
-            self.vectors = (self.indices @ u / singular) @ vt * (math.pi / self.sqrt_alpha)
+            self.vectors = np.ascontiguousarray((self.indices @ u / singular) @ vt * (math.pi / self.sqrt_alpha))
             exponent = np.sum(self.vectors * self.vectors, axis=1)
             self.weights = np.exp(-exponent)
+            mid = self.terms // 2
+            self._pos_indices = np.ascontiguousarray(self.indices[mid + 1:])
+            self._pos_vectors = np.ascontiguousarray(self.vectors[mid + 1:])
+            self._pos_w2 = np.ascontiguousarray(2.0 * self.weights[mid + 1:])
+            self._pos_w2_outer = np.ascontiguousarray(
+                (self._pos_vectors[:, :, None] * self._pos_vectors[:, None, :]).reshape(mid, 9)
+                * self._pos_w2[:, None]
+            )
+            self._pos_w2_vec = np.ascontiguousarray(self._pos_vectors * self._pos_w2[:, None])
+            if self.k == 1:
+                self._n_pos_1d = np.arange(1, cutoff + 1, dtype=np.float64)
+                g_pos = self._n_pos_1d * (math.pi / (float(singular[0]) * self.sqrt_alpha))
+                self._w2_1d = 2.0 * np.exp(-(g_pos * g_pos))
+                self._w2_g_1d = self._w2_1d * g_pos
+                self._w2_g2_1d = self._w2_1d * (g_pos * g_pos)
         else:
             self.vectors = np.zeros((1, 3))
             self.weights = np.ones(1)
+
+    def evaluate_1d(self, scalar_x):
+        """Exact 1D scalar path for separable orthogonal periodic axes."""
+        length = float(self.singular[0])
+        fractional = scalar_x / length
+        if not np.isfinite(fractional).all() or np.any(np.abs(fractional) > 2 ** 48):
+            raise ValueError("displacement is too large for reliable winding fractional coordinates")
+        fractional -= np.rint(fractional)
+        count = len(scalar_x)
+        if self.representation == "reciprocal" and self.cutoff == 0:
+            return (
+                np.full(count, self.log_prefactor),
+                np.zeros(count),
+                np.full(count, 0.5 / self.alpha),
+            )
+        log_k = np.empty(count)
+        mu = np.empty(count)
+        s2 = np.empty(count)
+        n_terms = self.terms if self.representation == "direct" else self.cutoff
+        chunk = max(1, _PAIR_CHUNK // max(1, n_terms))
+        if self.representation == "direct":
+            scale_l = self.sqrt_alpha * length
+            n_1d = self._n_1d
+            inv_sq_a = 1.0 / self.sqrt_alpha
+            inv_a = 1.0 / self.alpha
+            for first in range(0, count, chunk):
+                stop = min(count, first + chunk)
+                v = scale_l * (fractional[first:stop, None] + n_1d[None, :])
+                exp_arg = v * v
+                offset = np.min(exp_arg, axis=1)
+                w = np.exp(-(exp_arg - offset[:, None]))
+                tot = w.sum(axis=1)
+                w /= tot[:, None]
+                log_k[first:stop] = -offset + np.log(tot)
+                mu[first:stop] = np.sum(w * v, axis=1) * inv_sq_a
+                s2[first:stop] = np.sum(w * exp_arg, axis=1) * inv_a
+        else:
+            two_pi = 2.0 * math.pi
+            n_pos = self._n_pos_1d
+            w2 = self._w2_1d
+            w2_g = self._w2_g_1d
+            w2_g2 = self._w2_g2_1d
+            inv_sq_a = 1.0 / self.sqrt_alpha
+            inv_a = 1.0 / self.alpha
+            for first in range(0, count, chunk):
+                stop = min(count, first + chunk)
+                phase = (two_pi * fractional[first:stop, None]) * n_pos[None, :]
+                c = np.cos(phase)
+                denom = 1.0 + c @ w2
+                if not np.isfinite(denom).all() or np.any(denom <= 0):
+                    raise ValueError("reciprocal winding kernel lost its positive denominator")
+                s = np.sin(phase)
+                log_k[first:stop] = self.log_prefactor + np.log(denom)
+                mu[first:stop] = ((s @ w2_g) / denom) * inv_sq_a
+                s2[first:stop] = (0.5 - (c @ w2_g2) / denom) * inv_a
+        return log_k, mu, s2
 
     def _error_logs(self, cutoff):
         if self.representation == "direct":
@@ -195,52 +273,75 @@ class _LatticePlan:
         return r0, e1, _logadd(e2, e1)
 
     def evaluate(self, flat):
-        projected = flat @ self.vt.T
-        fractional = (projected / self.singular) @ self.u.T
+        fractional = flat @ self._frac_matrix
         if not np.isfinite(fractional).all() or np.any(np.abs(fractional) > 2 ** 48):
             raise ValueError("displacement is too large for reliable winding fractional coordinates")
         fractional -= np.rint(fractional)
-        perpendicular = np.zeros_like(flat) if self.k == 3 else flat - projected @ self.vt
-        perp_scaled = self.sqrt_alpha * perpendicular
+        has_perp = self.k < 3
+        if has_perp:
+            perpendicular = flat - (flat @ self.vt.T) @ self.vt
+            perp_scaled = self.sqrt_alpha * perpendicular
         count = len(flat)
         log_kernel = np.empty(count)
         mean = np.empty((count, 3))
         second = np.empty((count, 3, 3))
-        chunk = max(1, _PAIR_CHUNK // self.terms)
+        n_terms = self.terms if self.representation == "direct" else max(1, self.terms // 2)
+        chunk = max(1, _PAIR_CHUNK // n_terms)
+        inv_sq_a = 1.0 / self.sqrt_alpha
+        inv_a = 1.0 / self.alpha
         for first in range(0, count, chunk):
             stop = min(count, first + chunk)
             t = fractional[first:stop]
-            perp = perp_scaled[first:stop]
             if self.representation == "direct":
-                vectors = t[:, None] @ (self.sqrt_alpha * self.basis) + self.vectors[None]
-                exponent = np.sum(vectors * vectors, axis=2)
+                r0 = t @ self._scaled_basis
+                r0_sq = np.sum(r0 * r0, axis=1, keepdims=True)
+                exponent = r0_sq + self._vec_sq[None, :] + 2.0 * (r0 @ self.vectors.T)
                 offset = np.min(exponent, axis=1)
                 weights = np.exp(-(exponent - offset[:, None]))
                 total = weights.sum(axis=1)
                 weights /= total[:, None]
-                parallel_mean = np.einsum("bt,btc->bc", weights, vectors)
-                parallel_second = np.einsum("bt,bti,btj->bij", weights, vectors, vectors)
+                v_mean = weights @ self.vectors
+                parallel_mean = r0 + v_mean
+                v_second = (weights @ self._vec_outer).reshape(-1, 3, 3)
+                parallel_second = (
+                    r0[:, :, None] * r0[:, None, :]
+                    + r0[:, :, None] * v_mean[:, None, :]
+                    + v_mean[:, :, None] * r0[:, None, :]
+                    + v_second
+                )
                 logarithm = -offset + np.log(total)
             elif self.cutoff == 0:
-                parallel_mean = np.zeros_like(perp)
+                parallel_mean = np.zeros((stop - first, 3))
                 parallel_second = np.broadcast_to(0.5 * self.projector, (stop - first, 3, 3))
                 logarithm = np.full(stop - first, self.log_prefactor)
             else:
-                phase = 2 * math.pi * (t @ self.indices.T)
-                cos_weight = np.cos(phase) * self.weights
-                denominator = np.sum(cos_weight, axis=1)
+                phase = (2.0 * math.pi) * (t @ self._pos_indices.T)
+                c = np.cos(phase)
+                denominator = 1.0 + c @ self._pos_w2
                 if not np.isfinite(denominator).all() or np.any(denominator <= 0):
                     raise ValueError("reciprocal winding kernel lost its positive denominator")
-                sine_weight = np.sin(phase) * self.weights
-                parallel_mean = (sine_weight @ self.vectors) / denominator[:, None]
-                parallel_second = 0.5 * self.projector - np.einsum(
-                    "bt,ti,tj->bij", cos_weight, self.vectors, self.vectors) / denominator[:, None, None]
+                s = np.sin(phase)
+                inv_denom = 1.0 / denominator
+                parallel_mean = (s @ self._pos_w2_vec) * inv_denom[:, None]
+                parallel_second = (
+                    0.5 * self.projector
+                    - (c @ self._pos_w2_outer).reshape(-1, 3, 3) * inv_denom[:, None, None]
+                )
                 logarithm = self.log_prefactor + np.log(denominator)
-            log_kernel[first:stop] = logarithm - np.sum(perp * perp, axis=1)
-            mean[first:stop] = (parallel_mean + perp) / self.sqrt_alpha
-            second[first:stop] = (parallel_second + np.einsum("bi,bj->bij", perp, perp)
-                + np.einsum("bi,bj->bij", perp, parallel_mean)
-                + np.einsum("bi,bj->bij", parallel_mean, perp)) / self.alpha
+            if has_perp:
+                perp = perp_scaled[first:stop]
+                log_kernel[first:stop] = logarithm - np.sum(perp * perp, axis=1)
+                mean[first:stop] = (parallel_mean + perp) * inv_sq_a
+                second[first:stop] = (
+                    parallel_second
+                    + perp[:, :, None] * perp[:, None, :]
+                    + perp[:, :, None] * parallel_mean[:, None, :]
+                    + parallel_mean[:, :, None] * perp[:, None, :]
+                ) * inv_a
+            else:
+                log_kernel[first:stop] = logarithm
+                mean[first:stop] = parallel_mean * inv_sq_a
+                second[first:stop] = parallel_second * inv_a
         return WindingMoments(log_kernel, mean, second)
 
 
@@ -289,6 +390,9 @@ class GaussianWindingKernel:
             second = float(errors[:, 2].sum()) + 2 * first + 2 * first * first
             self.error_bounds = (relative, first, second)
             self.unit = geometry.basis / np.sqrt(geometry.squared_lengths)[:, None]
+            self._unit_outer = np.ascontiguousarray(
+                (self.unit[:, :, None] * self.unit[:, None, :]).reshape(len(self.unit), 9)
+            )
         else:
             self.error_bounds = self.plans[0].error_bounds
         if max(self.error_bounds) > self.tolerance:
@@ -322,16 +426,27 @@ class GaussianWindingKernel:
             result = self.plans[0].evaluate(flat)
         else:
             components = flat @ self.unit.T
-            perpendicular = np.zeros_like(flat) if len(self.unit) == 3 else flat - components @ self.unit
-            mean = perpendicular.copy()
-            second = np.einsum("bi,bj->bij", perpendicular, perpendicular)
-            logarithm = -self.alpha * np.sum(perpendicular * perpendicular, axis=1)
+            k = len(self.unit)
+            if k < 3:
+                perpendicular = flat - components @ self.unit
+                logarithm = -self.alpha * np.sum(perpendicular * perpendicular, axis=1)
+            else:
+                perpendicular = None
+                logarithm = np.zeros(len(flat), dtype=np.float64)
+            mu_all = np.empty((len(flat), k), dtype=np.float64)
+            var_all = np.empty((len(flat), k), dtype=np.float64)
             for index, plan in enumerate(self.plans):
-                part = plan.evaluate(components[:, index, None] * self.unit[index])
-                logarithm += part.log_kernel
-                second += part.second_moment + np.einsum("bi,bj->bij", mean, part.mean_displacement)
-                second += np.einsum("bi,bj->bij", part.mean_displacement, mean)
-                mean += part.mean_displacement
+                lk, mu_a, s2_a = plan.evaluate_1d(components[:, index])
+                logarithm += lk
+                mu_all[:, index] = mu_a
+                var_all[:, index] = s2_a - mu_a * mu_a
+            mean = mu_all @ self.unit
+            if perpendicular is not None:
+                mean += perpendicular
+            second = (
+                mean[:, :, None] * mean[:, None, :]
+                + (var_all @ self._unit_outer).reshape(-1, 3, 3)
+            )
             result = WindingMoments(logarithm, mean, second)
         if (not np.isfinite(result.log_kernel).all()
                 or not np.isfinite(result.mean_displacement).all()

@@ -160,7 +160,7 @@ def test_checkpoint_resume_and_force_failure_restore_full_state(thermostat):
 @pytest.mark.parametrize("thermostat, method", [
     ("pile-l", "bcocb"), ("pile-l", "baoab"), ("andersen", None), (None, None),
 ])
-@pytest.mark.parametrize("failure_offset", [3, 4])
+@pytest.mark.parametrize("failure_offset", [2, 3])
 def test_failed_step_after_dilation_restores_provider_cell_and_exact_retry(
         thermostat, method, failure_offset):
     def initialized():

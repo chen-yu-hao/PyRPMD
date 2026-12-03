@@ -17,9 +17,34 @@ import math
 import numpy as np
 from scipy.special import logsumexp
 
+from .barostat import _is_stateless_potential
 from .path_integral import _integer, _masses, _positive
 from .potentials.base import Potential, PotentialError, PESResult, coordinates, evaluate_checked, validate_result
 from .potentials.contraction import _component
+
+
+def _fast_logsumexp(a):
+    arr = np.asarray(a, dtype=np.float64)
+    if arr.size == 0:
+        return -math.inf
+    m = float(np.max(arr))
+    if not math.isfinite(m):
+        return m
+    with np.errstate(under="ignore"):
+        return m + math.log(float(np.sum(np.exp(arr - m))))
+
+
+def _batch_independent_potential(potential):
+    meta = getattr(potential, "metadata", None)
+    if not isinstance(meta, dict):
+        return True
+    if (meta.get("batch_independent") is False
+            or meta.get("coupled_frames") is True
+            or meta.get("ring_polymer_coupled") is True
+            or meta.get("stateful") is True
+            or meta.get("capabilities", {}).get("stateful") is True):
+        return False
+    return True
 
 
 def _ring_terms(q, masses, beta):
@@ -88,6 +113,9 @@ class SuzukiChinPotential(_SamplingPotential):
             "virial_convention": "negative_affine_strain_derivative_of_sampling_potential",
             "pressure_estimator": "thermodynamic_centroid_virial",
         })
+        self._stateless_physical = _is_stateless_potential(self.potential)
+        self._batch_independent_physical = _batch_independent_potential(self.potential)
+        self._sc_cache = None
 
     def set_cell(self, cell):
         """Forward a validated periodic cell; physical-provider ownership stays external."""
@@ -98,6 +126,7 @@ class SuzukiChinPotential(_SamplingPotential):
         setter = getattr(self.potential, "set_cell", None)
         if not callable(setter):
             raise PotentialError("Suzuki--Chin NPT requires physical set_cell(cell_bohr) support")
+        self._sc_cache = None
         setter(cell.copy())
         self.cell = cell.copy()
 
@@ -110,43 +139,68 @@ class SuzukiChinPotential(_SamplingPotential):
         count = len(q) // self.nbeads
         if count < 1 or len(q) != count * self.nbeads:
             raise ValueError("Suzuki--Chin evaluation requires complete rings")
-        weights = np.tile(self.weights, count)
-        coefficients = np.tile(self.coefficients, count)
-        result = evaluate_checked(self.potential, q)
-        physical_energy, physical_force = result.energy.copy(), result.forces.copy()
-        physical_virial = None if result.virial is None else result.virial.copy()
-        acceleration = physical_force / self.masses[None, :, None]
-        correction = coefficients * np.sum(physical_force * acceleration, axis=(1, 2))
-        energy = weights * physical_energy + correction
-        forces = weights[:, None, None] * physical_force
-        virial = None if physical_virial is None else weights[:, None, None] * physical_virial
-        rms = np.sqrt(np.mean(acceleration * acceleration, axis=(1, 2)))
-        active = (coefficients != 0) & (rms > 0)
-        if np.any(active):
-            direction = acceleration[active]
-            h = self.fd_step / rms[active]
-            plus = q[active] + h[:, None, None] * direction
-            minus = q[active] - h[:, None, None] * direction
-            rp = evaluate_checked(self.potential, plus)
-            fp = rp.forces.copy()
-            wp = None if rp.virial is None else rp.virial.copy()
-            rm = evaluate_checked(self.potential, minus)
-            fm = rm.forces
-            # dF/dq @ (F/m) = - Hess(V) @ (F/m).
-            projected = (fp - fm) / (2 * h[:, None, None])
-            forces[active] -= 2 * coefficients[active, None, None] * projected
-            if virial is not None:
-                if wp is None or rm.virial is None:
-                    raise PotentialError("Suzuki--Chin displaced physical evaluations must preserve virial support")
-                # W_G = -d(sum F^2/m)/d(strain) = 2*(F tensor F/m - D_(F/m) W).
-                # The tensor term differentiates Cartesian vector components;
-                # omitting it gives a wrong pressure even for a harmonic PES.
-                projected_virial = (wp - rm.virial) / (2 * h[:, None, None])
-                force_tensor = np.einsum("bna,bnc->bac", physical_force[active], direction)
-                virial[active] += 2 * coefficients[active, None, None] * (force_tensor - projected_virial)
-        effective = validate_result(PESResult(energy, forces, virial=virial), q.shape)
-        physical = PESResult(physical_energy, physical_force, virial=physical_virial)
-        return effective, physical, correction
+        eval_fn = getattr(self.potential, "evaluate", None)
+        cur_cell = getattr(self.potential, "cell", getattr(self, "cell", None))
+        if count == 1 and self._stateless_physical and self._sc_cache is not None:
+            cq, ccell, cpot, cfn, cached = self._sc_cache
+            if (cpot is self.potential and cfn == eval_fn
+                    and ((ccell is None and cur_cell is None)
+                         or (ccell is not None and cur_cell is not None and np.array_equal(ccell, cur_cell)))
+                    and np.array_equal(q, cq)):
+                return cached
+        weights = self.weights if count == 1 else np.tile(self.weights, count)
+        coefficients = self.coefficients if count == 1 else np.tile(self.coefficients, count)
+        try:
+            result = evaluate_checked(self.potential, q)
+            physical_energy, physical_force = result.energy.copy(), result.forces.copy()
+            physical_virial = None if result.virial is None else result.virial.copy()
+            acceleration = physical_force / self.masses[None, :, None]
+            correction = coefficients * np.sum(physical_force * acceleration, axis=(1, 2))
+            energy = weights * physical_energy + correction
+            forces = weights[:, None, None] * physical_force
+            virial = None if physical_virial is None else weights[:, None, None] * physical_virial
+            rms = np.sqrt(np.mean(acceleration * acceleration, axis=(1, 2)))
+            active = (coefficients != 0) & (rms > 0)
+            if np.any(active):
+                direction = acceleration[active]
+                h = self.fd_step / rms[active]
+                plus = q[active] + h[:, None, None] * direction
+                minus = q[active] - h[:, None, None] * direction
+                if self._batch_independent_physical:
+                    n_act = len(plus)
+                    r_both = evaluate_checked(self.potential, np.concatenate((plus, minus), axis=0))
+                    fp = r_both.forces[:n_act]
+                    fm = r_both.forces[n_act:]
+                    wp = None if r_both.virial is None else r_both.virial[:n_act]
+                    wm = None if r_both.virial is None else r_both.virial[n_act:]
+                else:
+                    rp = evaluate_checked(self.potential, plus)
+                    fp = rp.forces.copy()
+                    wp = None if rp.virial is None else rp.virial.copy()
+                    rm = evaluate_checked(self.potential, minus)
+                    fm = rm.forces
+                    wm = rm.virial
+                # dF/dq @ (F/m) = - Hess(V) @ (F/m).
+                projected = (fp - fm) / (2 * h[:, None, None])
+                forces[active] -= 2 * coefficients[active, None, None] * projected
+                if virial is not None:
+                    if wp is None or wm is None:
+                        raise PotentialError("Suzuki--Chin displaced physical evaluations must preserve virial support")
+                    # W_G = -d(sum F^2/m)/d(strain) = 2*(F tensor F/m - D_(F/m) W).
+                    # The tensor term differentiates Cartesian vector components;
+                    # omitting it gives a wrong pressure even for a harmonic PES.
+                    projected_virial = (wp - wm) / (2 * h[:, None, None])
+                    force_tensor = np.einsum("bna,bnc->bac", physical_force[active], direction)
+                    virial[active] += 2 * coefficients[active, None, None] * (force_tensor - projected_virial)
+            effective = validate_result(PESResult(energy, forces, virial=virial), q.shape)
+            physical = PESResult(physical_energy, physical_force, virial=physical_virial)
+        except BaseException:
+            self._sc_cache = None
+            raise
+        out = (effective, physical, correction)
+        if count == 1 and self._stateless_physical:
+            self._sc_cache = (q.copy(), None if cur_cell is None else cur_cell.copy(), self.potential, eval_fn, out)
+        return out
 
     def estimators(self, positions, *, volume=None, finite_difference_step=1e-3,
                    require_pressure=True):
@@ -262,25 +316,20 @@ def _bosonic_exchange(q, mass, beta, geometry, statistics):
     # their common offset before log recurrences prevents cancellation at low T.
     link = 0.5 * coefficient * np.sum(link_delta ** 2, axis=2)
     adjacent = np.concatenate(([0.0], np.cumsum(np.diag(link, k=1))))
-    cycle = np.zeros((n, n))
-    for end in range(n):
-        starts = np.arange(end + 1)
-        cycle[starts, end] = adjacent[end] - adjacent[starts] + link[end, starts]
+    cycle = adjacent[None, :] - adjacent[:, None] + link.T
     prefix = np.zeros(n + 1)
     signed = np.zeros(n + 1)
     signed[0] = 1.0
     signed_spring = np.zeros(n + 1)
+    log_indices = np.log(np.arange(1, n + 1, dtype=np.float64))
+    is_fermionic = statistics == "fermionic"
+    if is_fermionic:
+        idx_all = np.arange(n)
     for end in range(1, n + 1):
         terms = prefix[:end] - beta_p * cycle[:end, end - 1]
-        prefix[end] = logsumexp(terms) - math.log(end)
-        if statistics == "fermionic":
-            # Normalize by the positive bosonic prefix at each recursion level.
-            # Parity of a cycle of length k is (-1)**(k-1). fsum limits loss
-            # from cancellation without changing the requested float64 model.
-            parity = np.where((end - np.arange(end) - 1) % 2, -1.0, 1.0)
-            # Do not reconstruct the conditional normalization by subtracting
-            # two large log partition values: that can move a valid sign
-            # outside [-1,1]. Remove the common action before summation.
+        prefix[end] = _fast_logsumexp(terms) - log_indices[end - 1]
+        if is_fermionic:
+            parity = np.where((end - idx_all[:end] - 1) & 1, -1.0, 1.0)
             raw_weight = np.exp(terms - np.max(terms))
             normalization = math.fsum(raw_weight)
             signed[end] = math.fsum(raw_weight * parity * signed[:end]) / normalization
@@ -288,17 +337,17 @@ def _bosonic_exchange(q, mass, beta, geometry, statistics):
             signed_spring[end] = math.fsum(weight * (signed_spring[:end]
                 + cycle[:end, end - 1] * signed[:end]))
     suffix = np.zeros(n + 1)
-    log_indices = np.log(np.arange(1, n + 1))
     for start in range(n - 1, -1, -1):
-        suffix[start] = logsumexp(-beta_p * cycle[start, start:] + suffix[start + 1:] - log_indices[start:])
+        suffix[start] = _fast_logsumexp(-beta_p * cycle[start, start:] + suffix[start + 1:] - log_indices[start:])
     connections = np.zeros((n, n))
-    for end in range(n):
-        starts = np.arange(end + 1)
-        connections[end, starts] = np.exp(prefix[starts] + suffix[end + 1]
-            - beta_p * cycle[starts, end] - math.log(end + 1) - prefix[n])
-        if end + 1 < n:
-            exponent = prefix[end + 1] + suffix[end + 1] - prefix[n]
-            connections[end, end + 1] = -np.expm1(min(0.0, exponent))
+    tri_e, tri_s = np.tril_indices(n)
+    connections[tri_e, tri_s] = np.exp(
+        prefix[tri_s] + suffix[tri_e + 1] - beta_p * cycle[tri_s, tri_e]
+        - log_indices[tri_e] - prefix[n]
+    )
+    if n > 1:
+        sup = np.arange(n - 1)
+        connections[sup, sup + 1] = -np.expm1(np.minimum(0.0, prefix[sup + 1] + suffix[sup + 1] - prefix[n]))
     force = np.zeros_like(q)
     force[:-1] += coefficient * interior_delta
     force[1:] -= coefficient * interior_delta
@@ -348,20 +397,21 @@ def _winding_exchange(q, mass, beta, kernel, statistics):
     spring = 0.5 * coefficient * np.trace(link_second, axis1=2, axis2=3)
     adjacent = np.concatenate(([0.0], np.cumsum(np.diag(link, k=1))))
     adjacent_spring = np.concatenate(([0.0], np.cumsum(np.diag(spring, k=1))))
-    cycle, cycle_spring = np.zeros((n, n)), np.zeros((n, n))
-    for end in range(n):
-        starts = np.arange(end + 1)
-        cycle[starts, end] = adjacent[end] - adjacent[starts] + link[end, starts]
-        cycle_spring[starts, end] = adjacent_spring[end] - adjacent_spring[starts] + spring[end, starts]
+    cycle = adjacent[None, :] - adjacent[:, None] + link.T
+    cycle_spring = adjacent_spring[None, :] - adjacent_spring[:, None] + spring.T
     prefix = np.zeros(n + 1)
     signed = np.zeros(n + 1)
     signed[0] = 1.0
     signed_spring = np.zeros(n + 1)
+    log_indices = np.log(np.arange(1, n + 1, dtype=np.float64))
+    is_fermionic = statistics == "fermionic"
+    if is_fermionic:
+        idx_all = np.arange(n)
     for end in range(1, n + 1):
         terms = prefix[:end] - beta_p * cycle[:end, end - 1]
-        prefix[end] = logsumexp(terms) - math.log(end)
-        if statistics == "fermionic":
-            parity = np.where((end - np.arange(end) - 1) % 2, -1.0, 1.0)
+        prefix[end] = _fast_logsumexp(terms) - log_indices[end - 1]
+        if is_fermionic:
+            parity = np.where((end - idx_all[:end] - 1) & 1, -1.0, 1.0)
             raw_weight = np.exp(terms - np.max(terms))
             normalization = math.fsum(raw_weight)
             signed[end] = math.fsum(raw_weight * parity * signed[:end]) / normalization
@@ -369,17 +419,17 @@ def _winding_exchange(q, mass, beta, kernel, statistics):
             signed_spring[end] = math.fsum(weight * (signed_spring[:end]
                 + cycle_spring[:end, end - 1] * signed[:end]))
     suffix = np.zeros(n + 1)
-    log_indices = np.log(np.arange(1, n + 1))
     for start in range(n - 1, -1, -1):
-        suffix[start] = logsumexp(-beta_p * cycle[start, start:] + suffix[start + 1:] - log_indices[start:])
+        suffix[start] = _fast_logsumexp(-beta_p * cycle[start, start:] + suffix[start + 1:] - log_indices[start:])
     connections = np.zeros((n, n))
-    for end in range(n):
-        starts = np.arange(end + 1)
-        connections[end, starts] = np.exp(prefix[starts] + suffix[end + 1]
-            - beta_p * cycle[starts, end] - math.log(end + 1) - prefix[n])
-        if end + 1 < n:
-            exponent = prefix[end + 1] + suffix[end + 1] - prefix[n]
-            connections[end, end + 1] = -np.expm1(min(0.0, exponent))
+    tri_e, tri_s = np.tril_indices(n)
+    connections[tri_e, tri_s] = np.exp(
+        prefix[tri_s] + suffix[tri_e + 1] - beta_p * cycle[tri_s, tri_e]
+        - log_indices[tri_e] - prefix[n]
+    )
+    if n > 1:
+        sup = np.arange(n - 1)
+        connections[sup, sup + 1] = -np.expm1(np.minimum(0.0, prefix[sup + 1] + suffix[sup + 1] - prefix[n]))
     force = np.zeros_like(q)
     force[:-1] += coefficient * inner_mean
     force[1:] -= coefficient * inner_mean

@@ -209,7 +209,7 @@ def test_native_workflow_process_replicas(tmp_path):
     {"task": "diffusion", "barostat": {"mode": "bzp", "pressure": "1 bar"}},
     {"task": "rate"},
     {"potential": {"provider": "ase", "factory": "anything:calculator"}},
-    {"potential": {"provider": "builtin", "name": "harmonic", "params": {"center": 1.}}},
+    {"potential": {"provider": "python", "factory": "builtins:object"}},
     {"parallel": {"mode": "bead", "bead_workers": 2}},
     {"dynamics": {"loop_backend": "python"}},
     {"sampling": {"engine": "native", "thermostat": "trpmd"}},
@@ -228,10 +228,10 @@ def test_native_diffusion_is_an_explicit_route():
 
 
 def test_non_native_workflow_cannot_silently_ignore_barostat():
-    c = config(barostat="bzp")
+    c = config(barostat="mttk")
     c["sampling"].pop("engine")
-    # The combined package also supports legacy Python BZP. Keep its valid
-    # propagation route so this check isolates rejection of native-only fields.
+    # The combined package supports unified BZP fields in legacy Python BZP,
+    # but native-only barostat modes (mttk/rgb/scr) must still fail explicitly.
     c["dynamics"]["loop_backend"] = "python"
     with pytest.raises(InputError, match="barostat"):
         JobSpec.from_mapping(c).resolve()

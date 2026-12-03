@@ -14,6 +14,7 @@ from importlib.metadata import PackageNotFoundError, version
 import json
 import os
 import random
+import re
 
 import numpy as np
 
@@ -21,6 +22,10 @@ from .constants import BOHR_ANGSTROM, EV_TO_AU
 from .potentials.adapters import _symbols
 from .potentials.base import BackendUnavailableError, PESResult, Potential, coordinates, validate_result
 from .validation import finite_real
+
+_DEVICE_RE = re.compile(r"(?:cpu|cuda(?::[0-9]+)?)\Z")
+_DTYPES = ("float32", "float64")
+_OPTIONAL_CACHE = None
 
 
 def _json(value):
@@ -35,6 +40,9 @@ def _versions():
 
 
 def _optional():
+    global _OPTIONAL_CACHE
+    if _OPTIONAL_CACHE is not None:
+        return _OPTIONAL_CACHE
     # Recent MACE releases set this process-wide flag on import. Our codec never
     # loads pickle models, and importing the hook must not change later loads.
     serialization_flag = os.environ.get("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD")
@@ -51,7 +59,22 @@ def _optional():
             os.environ.pop("TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD", None)
         else:
             os.environ["TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD"] = serialization_flag
-    return torch, Atoms, o3, data, modules, tools, Batch
+    _OPTIONAL_CACHE = (torch, Atoms, o3, data, modules, tools, Batch)
+    return _OPTIONAL_CACHE
+
+
+def _torch_dtype(torch, dtype_name):
+    return torch.float32 if dtype_name == "float32" else torch.float64
+
+
+def _resolve_device(torch, device_name):
+    try:
+        dev = torch.device(device_name)
+        return torch.empty(0, device=dev).device
+    except (TypeError, RuntimeError, AssertionError) as error:
+        raise BackendUnavailableError(
+            f"MACE requested device {device_name!r} is unavailable"
+        ) from error
 
 
 def _integer(value, name, minimum=1):
@@ -68,22 +91,28 @@ def _positive(value, name):
 
 
 @contextmanager
-def _runtime(torch, num_threads, seed=None):
+def _runtime(torch, num_threads, seed=None, *, device="cpu", dtype="float64"):
     """Restore caller precision, threads and all RNGs, even after interruption."""
-    dtype, threads = torch.get_default_dtype(), torch.get_num_threads()
+    prev_dtype, prev_threads = torch.get_default_dtype(), torch.get_num_threads()
     numpy_rng, python_rng = np.random.get_state(), random.getstate()
+    target_dtype = _torch_dtype(torch, dtype)
+    dev_obj = _resolve_device(torch, device)
+    fork_devices = [dev_obj] if dev_obj.type == "cuda" else []
     try:
-        with torch.random.fork_rng(devices=[]):
-            torch.set_default_dtype(torch.float64)
+        with torch.random.fork_rng(devices=fork_devices):
+            torch.set_default_dtype(target_dtype)
             torch.set_num_threads(num_threads)
             if seed is not None:
                 torch.random.default_generator.manual_seed(seed)
+                if dev_obj.type == "cuda":
+                    with torch.cuda.device(dev_obj):
+                        torch.cuda.manual_seed(seed)
                 np.random.seed(seed % (2**32))
                 random.seed(seed)
             yield
     finally:
-        torch.set_default_dtype(dtype)
-        torch.set_num_threads(threads)
+        torch.set_default_dtype(prev_dtype)
+        torch.set_num_threads(prev_threads)
         np.random.set_state(numpy_rng)
         random.setstate(python_rng)
 
@@ -107,24 +136,98 @@ def _build(config):
         radial_MLP=[config["radial_channels"], config["radial_channels"]],
         radial_type="bessel",
     )
-    return model.to(device="cpu", dtype=torch.float64)
+    dev = _resolve_device(torch, config.get("device", "cpu"))
+    dt = _torch_dtype(torch, config.get("dtype", "float64"))
+    return model.to(device=dev, dtype=dt)
+
+
+class _FastGraphBuilder:
+    """Vectorized nonperiodic MACE graph builder (reuses node_attrs & avoids ASE)."""
+
+    def __init__(self, config, torch, device, dtype):
+        from .system import _Z
+        symbols = config["symbols"]
+        self.natoms = len(symbols)
+        self.cutoff_angstrom = float(config["cutoff"]) * BOHR_ANGSTROM
+        self.cutoff_sq = self.cutoff_angstrom * self.cutoff_angstrom
+        self.device = device
+        self.dtype = dtype
+        z_list = [_Z[s] for s in symbols]
+        species = sorted(set(z_list))
+        sp_map = {z: i for i, z in enumerate(species)}
+        one_hot = np.zeros((self.natoms, len(species)), dtype=np.float64)
+        for idx, z in enumerate(z_list):
+            one_hot[idx, sp_map[z]] = 1.0
+        self._node_attrs_one = torch.as_tensor(one_hot, dtype=dtype, device=device)
+        self._off_diag = ~torch.eye(self.natoms, dtype=torch.bool, device=device)
+        self._cell_one = torch.zeros((3, 3), dtype=dtype, device=device)
+        self._cached_batch_size = None
+        self._cached_meta = None
+
+    def _batch_meta(self, torch, batch_size):
+        if self._cached_batch_size == batch_size:
+            return self._cached_meta
+        n = self.natoms
+        node_attrs = self._node_attrs_one.repeat(batch_size, 1)
+        batch_vec = torch.arange(batch_size, dtype=torch.long, device=self.device).repeat_interleave(n)
+        ptr = torch.arange(0, (batch_size + 1) * n, n, dtype=torch.long, device=self.device)
+        cell = self._cell_one.repeat(batch_size, 1)
+        head = torch.zeros(batch_size, dtype=torch.long, device=self.device)
+        self._cached_batch_size = batch_size
+        self._cached_meta = (node_attrs, batch_vec, ptr, cell, head)
+        return self._cached_meta
+
+    def build_dict(self, torch, q_bohr):
+        batch_size = len(q_bohr)
+        n = self.natoms
+        pos_ang = torch.as_tensor(
+            np.ascontiguousarray(q_bohr * BOHR_ANGSTROM),
+            dtype=self.dtype, device=self.device,
+        )
+        diff = pos_ang[:, :, None, :] - pos_ang[:, None, :, :]
+        dist_sq = (diff * diff).sum(dim=-1)
+        mask = (dist_sq <= self.cutoff_sq) & self._off_diag.unsqueeze(0)
+        b_idx, src, dst = torch.nonzero(mask, as_tuple=True)
+        offsets = b_idx * n
+        edge_index = torch.stack((src + offsets, dst + offsets), dim=0)
+        num_edges = int(edge_index.shape[1])
+        shifts = torch.zeros((num_edges, 3), dtype=self.dtype, device=self.device)
+        unit_shifts = torch.zeros((num_edges, 3), dtype=self.dtype, device=self.device)
+        node_attrs, batch_vec, ptr, cell, head = self._batch_meta(torch, batch_size)
+        return {
+            "positions": pos_ang.reshape(batch_size * n, 3),
+            "node_attrs": node_attrs,
+            "edge_index": edge_index,
+            "shifts": shifts,
+            "unit_shifts": unit_shifts,
+            "batch": batch_vec,
+            "ptr": ptr,
+            "cell": cell,
+            "head": head,
+        }
 
 
 def _batch(q, config):
-    _, Atoms, _, data, _, tools, Batch = _optional()
-    from .system import _Z
-    table = tools.AtomicNumberTable(sorted({_Z[s] for s in config["symbols"]}))
-    graphs = [data.AtomicData.from_config(
-        data.config_from_atoms(Atoms(config["symbols"], positions=frame * BOHR_ANGSTROM)),
-        z_table=table, cutoff=config["cutoff"] * BOHR_ANGSTROM,
-    ) for frame in q]
-    return Batch.from_data_list(graphs)
+    torch, _, _, _, _, _, _ = _optional()
+    dev = _resolve_device(torch, config.get("device", "cpu"))
+    dt = _torch_dtype(torch, config.get("dtype", "float64"))
+    return _FastGraphBuilder(config, torch, dev, dt).build_dict(torch, q)
 
 
-def _check_model(model, torch):
+def _check_model(model, torch, *, device="cpu", dtype="float64"):
+    expected_device = torch.device(device)
+    expected_dtype = _torch_dtype(torch, dtype)
     for value in list(model.parameters()) + list(model.buffers()):
-        if value.device.type != "cpu" or (value.is_floating_point() and value.dtype != torch.float64):
-            raise ValueError("MACE reference models require CPU float64; conversion is not implicit")
+        if value.device.type != expected_device.type or (
+            expected_device.index is not None and value.device.index != expected_device.index
+        ):
+            raise ValueError(
+                f"MACE model parameter device {value.device} differs from configured {device!r}; conversion is not implicit"
+            )
+        if value.is_floating_point() and value.dtype != expected_dtype:
+            raise ValueError(
+                f"MACE model parameter dtype {value.dtype} differs from configured {dtype!r}; conversion is not implicit"
+            )
         if value.is_floating_point() and not torch.isfinite(value).all():
             raise ValueError("MACE model has nonfinite parameters or buffers")
 
@@ -140,11 +243,23 @@ class MACEModelPotential(Potential):
 
     def __init__(self, model, config, *, provenance=None):
         torch, *_ = _optional()
-        _check_model(model, torch)
+        cfg = json.loads(_json(config))
+        device_name = cfg.get("device", "cpu")
+        dtype_name = cfg.get("dtype", "float64")
+        _check_model(model, torch, device=device_name, dtype=dtype_name)
+        self._torch = torch
         self._model = model.eval()
-        self._config = json.loads(_json(config))
+        self._config = cfg
         self._provenance = json.loads(_json(provenance or {}))
         self._versions = _versions()
+        self._device = _resolve_device(torch, device_name)
+        self._dtype = _torch_dtype(torch, dtype_name)
+        self._graph_builder = _FastGraphBuilder(cfg, torch, self._device, self._dtype)
+        self.metadata = {
+            **type(self).metadata,
+            "execution_device": str(self._device),
+            "precision": dtype_name,
+        }
 
     @property
     def provenance(self):
@@ -154,14 +269,15 @@ class MACEModelPotential(Potential):
         q = coordinates(positions)
         if q.shape[1] != len(self._config["symbols"]):
             raise ValueError("MACE reference model atom count differs from its fixed composition")
-        torch, *_ = _optional()
-        _check_model(self._model, torch)
-        with _runtime(torch, self._config["num_threads"]), torch.enable_grad():
-            output = self._model(_batch(q, self._config).to_dict(), training=False, compute_force=True)
-        return validate_result(PESResult(
-            output["energy"].detach().numpy() * EV_TO_AU,
-            output["forces"].detach().numpy().reshape(q.shape) * (EV_TO_AU * BOHR_ANGSTROM),
-        ), q.shape)
+        torch = self._torch
+        device_name = self._config.get("device", "cpu")
+        dtype_name = self._config.get("dtype", "float64")
+        with _runtime(torch, self._config["num_threads"], device=device_name, dtype=dtype_name), torch.enable_grad():
+            graph = self._graph_builder.build_dict(torch, q)
+            output = self._model(graph, training=False, compute_force=True)
+        energy = output["energy"].detach().to(dtype=torch.float64).cpu().numpy() * EV_TO_AU
+        forces = output["forces"].detach().to(dtype=torch.float64).cpu().numpy().reshape(q.shape) * (EV_TO_AU * BOHR_ANGSTROM)
+        return validate_result(PESResult(energy, forces), q.shape)
 
 
 class MACEModelCodec:
@@ -179,12 +295,16 @@ class MACEModelCodec:
         if not isinstance(model, MACEModelPotential):
             raise TypeError("MACEModelCodec only supports MACEModelPotential")
         torch, *_ = _optional()
-        _check_model(model._model, torch)
+        _check_model(
+            model._model, torch,
+            device=model._config.get("device", "cpu"),
+            dtype=model._config.get("dtype", "float64"),
+        )
         if model._versions != _versions():
             raise ValueError("MACE model runtime versions changed")
         state = model._model.state_dict()
         names = sorted(state)
-        arrays = {f"tensor_{index:05d}": state[name].detach().numpy().copy()
+        arrays = {f"tensor_{index:05d}": state[name].detach().cpu().numpy().copy()
                   for index, name in enumerate(names)}
         return dict(arrays, metadata=np.asarray(_json({
             "schema": "PyRPMD.mace-state.v1", "config": model._config,
@@ -212,7 +332,10 @@ class MACEModelCodec:
             if set(payload) != {"metadata", *(f"tensor_{index:05d}" for index in range(len(names)))}:
                 raise ValueError("model payload inventory differs")
             torch, *_ = _optional()
-            with _runtime(torch, checked["num_threads"], 0):
+            dev_name = checked.get("device", "cpu")
+            dt_name = checked.get("dtype", "float64")
+            dev = _resolve_device(torch, dev_name)
+            with _runtime(torch, checked["num_threads"], 0, device=dev_name, dtype=dt_name):
                 model = _build(checked)
             expected = model.state_dict()
             if names != sorted(expected):
@@ -220,10 +343,10 @@ class MACEModelCodec:
             state = {}
             for index, name in enumerate(names):
                 value = np.asarray(payload[f"tensor_{index:05d}"])
-                template = expected[name].numpy()
+                template = expected[name].detach().cpu().numpy()
                 if value.dtype != template.dtype or value.shape != template.shape or not np.isfinite(value).all():
                     raise ValueError(f"invalid dtype, shape or value for {name}")
-                state[name] = torch.from_numpy(value.copy())
+                state[name] = torch.from_numpy(value.copy()).to(device=dev)
             model.load_state_dict(state, strict=True)
             return MACEModelPotential(model, checked, provenance=record["provenance"])
         except (KeyError, TypeError, json.JSONDecodeError) as error:
@@ -231,7 +354,7 @@ class MACEModelCodec:
 
 
 class MACETrainer:
-    """``train(dataset, previous_models) -> models`` for a small CPU committee.
+    """``train(dataset, previous_models) -> models`` for a small MACE committee.
 
     ``cutoff`` is bohr; ``atomic_energies`` are hartree in increasing atomic-number
     order. Loss is ``energy_weight * mean(dE_eV**2) + force_weight *
@@ -249,8 +372,10 @@ class MACETrainer:
                  device="cpu", dtype="float64", num_threads=1):
         from .system import _Z
         symbols = list(_symbols(symbols))
-        if device != "cpu" or dtype != "float64":
-            raise ValueError("MACE reference trainer supports only device='cpu', dtype='float64'")
+        if not isinstance(device, str) or not _DEVICE_RE.fullmatch(device):
+            raise ValueError("MACE device must be 'cpu', 'cuda', or 'cuda:<index>'")
+        if not isinstance(dtype, str) or dtype not in _DTYPES:
+            raise ValueError("MACE dtype must be 'float32' or 'float64'")
         if not isinstance(fine_tune, (bool, np.bool_)):
             raise ValueError("fine_tune must be boolean")
         self.seeds = tuple(_integer(seed, "seed", 0) for seed in seeds)
@@ -282,9 +407,12 @@ class MACETrainer:
     def initial_models(self):
         """Create deterministic untrained members to bootstrap an acquisition loop."""
         torch, *_ = _optional()
+        dev_name = self._config["device"]
+        dt_name = self._config["dtype"]
+        _resolve_device(torch, dev_name)
         models = []
         for seed in self.seeds:
-            with _runtime(torch, self._config["num_threads"], seed):
+            with _runtime(torch, self._config["num_threads"], seed, device=dev_name, dtype=dt_name):
                 models.append(MACEModelPotential(_build(self._config), self._config,
                     provenance={"trainer": self.identity, "seed": seed, "trained": False}))
         return tuple(models)
@@ -303,20 +431,30 @@ class MACETrainer:
         if self.fine_tune and any(not isinstance(model, MACEModelPotential) or model._config != self._config for model in previous_models):
             raise ValueError("fine-tuning requires matching MACEModelPotential architectures")
         torch, *_ = _optional()
+        dev_name = self._config["device"]
+        dt_name = self._config["dtype"]
+        dev = _resolve_device(torch, dev_name)
+        dt = _torch_dtype(torch, dt_name)
+        base_graph = _FastGraphBuilder(self._config, torch, dev, dt).build_dict(torch, dataset.positions)
+        base_positions = base_graph["positions"].detach()
+        target_e = torch.as_tensor(np.asarray(dataset.energy) / EV_TO_AU, dtype=dt, device=dev)
+        target_f = torch.as_tensor(
+            np.asarray(dataset.forces).reshape(-1, 3) / (EV_TO_AU * BOHR_ANGSTROM),
+            dtype=dt, device=dev,
+        )
         models = []
         for index, seed in enumerate(self.seeds):
-            with _runtime(torch, self._config["num_threads"], seed):
+            with _runtime(torch, self._config["num_threads"], seed, device=dev_name, dtype=dt_name):
                 model = (deepcopy(previous_models[index]._model)
                          if self.fine_tune and previous_models else _build(self._config))
                 model.train()
-                batch = _batch(dataset.positions, self._config)
-                target_e = torch.tensor(np.array(dataset.energy) / EV_TO_AU)
-                target_f = torch.tensor(np.array(dataset.forces).reshape(-1, 3) / (EV_TO_AU * BOHR_ANGSTROM))
                 optimizer = torch.optim.Adam(model.parameters(), lr=self.learning_rate)
                 initial_loss = None
                 for _ in range(self.epochs):
                     optimizer.zero_grad(set_to_none=True)
-                    output = model(batch.clone().to_dict(), training=True, compute_force=True)
+                    step_graph = dict(base_graph)
+                    step_graph["positions"] = base_positions.clone()
+                    output = model(step_graph, training=True, compute_force=True)
                     loss = (self.energy_weight * (output["energy"] - target_e).square().mean()
                             + self.force_weight * (output["forces"] - target_f).square().mean())
                     if not torch.isfinite(loss):

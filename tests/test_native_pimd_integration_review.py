@@ -35,11 +35,12 @@ def test_existing_bzp_input_retains_legacy_pressure_workflow(tmp_path, engine):
 
 
 @pytest.mark.parametrize("barostat", [
-    {"method": "bzp", "pressure": "1 bar", "time_constant": "10 fs"},
     {"pressure": "1 bar"},
-    {"mode": "bzp", "pressure": "1 bar", "friction": "0.01 fs^-1"},
+    {"mode": "bzp", "method": "bzp", "pressure": "1 bar"},
+    {"mode": "bzp", "pressure": "1 bar", "tau": "10 fs", "time_constant": "10 fs"},
+    {"mode": "bzp", "pressure": "1 bar", "gamma": "0.01 fs^-1", "friction": "0.01 fs^-1"},
 ])
-def test_native_engine_rejects_legacy_or_ambiguous_pressure_controls(barostat):
+def test_native_engine_rejects_ambiguous_or_conflicting_pressure_controls(barostat):
     config = _config()
     config["sampling"]["engine"] = "native"
     config["dynamics"]["loop_backend"] = "native"
@@ -48,8 +49,31 @@ def test_native_engine_rejects_legacy_or_ambiguous_pressure_controls(barostat):
         JobSpec.from_mapping(config).resolve()
 
 
-def test_legacy_engine_rejects_native_pressure_fields():
+@pytest.mark.parametrize("barostat", [
+    {"mode": "mttk", "pressure": "1 bar", "tau": "10 fs"},
+    {"mode": "bzp", "method": "bzp", "pressure": "1 bar"},
+    {"mode": "bzp", "pressure": "1 bar", "tau": "10 fs", "time_constant": "10 fs"},
+    {"mode": "bzp", "pressure": "1 bar", "compressibility": "0.001 bar^-1"},
+])
+def test_legacy_engine_rejects_unsupported_or_conflicting_pressure_fields(barostat):
     config = _config()
-    config["barostat"] = {"mode": "bzp", "pressure": "1 bar", "tau": "10 fs"}
+    config["barostat"] = copy.deepcopy(barostat)
     with pytest.raises(InputError, match="barostat"):
         JobSpec.from_mapping(config).resolve()
+
+
+def test_unified_barostat_schema_works_in_both_engines(tmp_path):
+    # Legacy aliases (method/time_constant/friction) accepted by native engine
+    native_cfg = _config()
+    native_cfg["sampling"]["engine"] = "native"
+    native_cfg["dynamics"]["loop_backend"] = "native"
+    native_summary = run(native_cfg, output=tmp_path / "native_legacy_keys")
+    assert native_summary["barostat"] == "bzp"
+
+    # Native aliases (mode/tau/gamma) accepted by legacy engine
+    legacy_cfg = _config()
+    legacy_cfg["barostat"] = {"mode": "bzp", "pressure": "1 bar", "tau": "10 fs", "gamma": "0.01 fs^-1"}
+    legacy_summary = run(legacy_cfg, output=tmp_path / "legacy_native_keys")
+    assert legacy_summary["ensemble"] == "npt"
+    assert legacy_summary["barostat"]["method"] == "bzp"
+    assert legacy_summary["barostat"]["target_pressure_bar"] == pytest.approx(1.)
