@@ -1013,3 +1013,78 @@ def test_verifier_rate_options_validation_and_registry_dimension_mismatch(tmp_pa
     }
     with pytest.raises(InputError, match="nstates disagrees"):
         resolve_nonadiabatic_job(job_bad_nstates)
+
+
+class _ThreadSafeConvex:
+    metadata = {"thread_safety": "reentrant"}
+
+    def evaluate(self, q, n):
+        x = q[:, 0, 0]
+        dn = n - 0.4 * x
+        return ElectronicPESResult(
+            0.5 * np.sum(q * q, axis=(1, 2)) + 0.5 * dn**2 + 0.05 * dn**4,
+            -q,
+            dn + 0.2 * dn**3,
+        )
+
+
+def test_review_nrpmd_torch_scalar_mash_markovian_and_electrode_threads(tmp_path):
+    import concurrent.futures
+    import pickle
+
+    # 1. NRPMDDynamics scalar loop with electronic_backend="torch" (2-tuple unpack regression)
+    torch = pytest.importorskip("torch")
+    model = _make_lvc(nstates=3, complex_coupling=True, seed=91)
+    masses = np.array([5.0])
+    q0 = np.random.default_rng(92).normal(scale=0.1, size=(3, 1, 3))
+    p0 = np.random.default_rng(93).normal(scale=0.2, size=(3, 1, 3))
+    s_np = NRPMDState.from_nuclear(State(q0, p0), 3, 0, np.random.default_rng(94))
+    s_th = s_np.copy()
+    d_np = NRPMDDynamics(model, masses, 4.0, 3, 0.02, 3, native=False, electronic_backend="numpy")
+    d_th = NRPMDDynamics(
+        model, masses, 4.0, 3, 0.02, 3, native=False,
+        electronic_backend="torch", electronic_device="cpu",
+    )
+    for _ in range(5):
+        d_np.step(s_np)
+        d_th.step(s_th)
+    np.testing.assert_allclose(s_th.q, s_np.q, atol=1e-12, rtol=1e-12)
+    np.testing.assert_allclose(s_th.mapping_q, s_np.mapping_q, atol=1e-12, rtol=1e-12)
+
+    # 2. MASH drivers are strictly Markovian across interleaved states
+    tully = TullyModelOne()
+    q_a = np.full((2, 1, 3), -2.2)
+    q_a[:, 0, 1:] = 0.0
+    p_a = np.full((2, 1, 3), 18.0)
+    p_a[:, 0, 1:] = 0.0
+    q_b = np.full((2, 1, 3), -0.1)
+    q_b[:, 0, 1:] = 0.0
+    p_b = np.full((2, 1, 3), 8.0)
+    p_b[:, 0, 1:] = 0.0
+    for cls, nb in ((RPMASHDynamics, 2), (RPMASHBADynamics, 2), (MultistateMASHDynamics, 1)):
+        d_shared = cls(tully, [2000.0], 10.0, nb, 0.1, 2, native=False, seed=1)
+        d_solo = cls(tully, [2000.0], 10.0, nb, 0.1, 2, native=False, seed=1)
+        sa1 = d_shared.initialize(State(q_a[:nb].copy(), p_a[:nb].copy()), 0, rng=np.random.default_rng(10))
+        sa2 = sa1.copy()
+        sb = d_shared.initialize(State(q_b[:nb].copy(), p_b[:nb].copy()), 0, rng=np.random.default_rng(11))
+        for _ in range(4):
+            d_shared.step(sa1)
+            d_shared.step(sb)
+            d_solo.step(sa2)
+        np.testing.assert_array_equal(sa1.q, sa2.q)
+        np.testing.assert_array_equal(sa1.p, sa2.p)
+
+    # 3. AdiabaticElectrodePotential pickle + multithreaded solve() safety
+    bath = ElectronReservoir(0.15, 0.0, 0.05, "ref")
+    el = pickle.loads(pickle.dumps(AdiabaticElectrodePotential(_ThreadSafeConvex(), bath, electron_bounds=(-5.0, 5.0))))
+
+    def _worker(tid):
+        rng_t = np.random.default_rng(500 + tid)
+        nframes = 2 + (tid % 3)
+        q_t = rng_t.normal(scale=0.3, size=(nframes, 1, 3))
+        for step in range(8):
+            res = el.solve(q_t + 1e-3 * step)
+            np.testing.assert_allclose(res.chemical_potentials_au, bath.chemical_potential_au, atol=1e-9)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(_worker, range(8)))

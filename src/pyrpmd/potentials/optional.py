@@ -217,7 +217,18 @@ class TorchPotential(Potential):
             raise ValueError("PyRPMD reference Torch provider requires float64")
         self.torch = torch
         if device is None or (isinstance(device, str) and device.strip().lower() == "auto"):
-            device = "cuda" if torch.cuda.is_available() else "cpu"
+            inferred_model_dev = None
+            if isinstance(model, torch.nn.Module):
+                first_tensor = next(model.parameters(), None)
+                if first_tensor is None:
+                    first_tensor = next(model.buffers(), None)
+                if first_tensor is not None:
+                    inferred_model_dev = str(first_tensor.device)
+            device = (
+                inferred_model_dev
+                if inferred_model_dev is not None
+                else ("cuda" if torch.cuda.is_available() else "cpu")
+            )
         self.device = torch.device(device)
         if self.device.type == "cuda" and not torch.cuda.is_available():
             raise BackendUnavailableError(

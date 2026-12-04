@@ -402,7 +402,7 @@ class BatchedNRPMDDynamics:
                 if callback is not None and (
                     sample_interval is None or idx % sample_interval == 0 or idx == steps
                 ):
-                    callback(trial)
+                    callback(trial.copy())
             self._check(trial)
         except BaseException:
             self._fsal_cache = None

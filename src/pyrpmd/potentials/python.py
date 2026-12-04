@@ -22,16 +22,20 @@ from ..constants import BOHR_ANGSTROM, EV_TO_AU as EV_HARTREE, KB_AU
 
 
 def import_object(name):
-    if not isinstance(name, str) or ":" not in name:
+    from ..io import _PLUGIN_FILE_SUFFIXES, split_plugin_reference
+
+    if not isinstance(name, str):
         raise ValueError("factory must be module:object")
-    module, obj = name.rsplit(":", 1)
-    if module.endswith(".py") or module.endswith(".so"):
+    module, sep, obj = split_plugin_reference(name)
+    if not sep or not module or not obj:
+        raise ValueError("factory must be module:object")
+    if module.lower().endswith(_PLUGIN_FILE_SUFFIXES):
         path = Path(module).resolve()
         if not path.is_file():
             raise ValueError(f"plugin file does not exist: {path}")
         module_name = (
             path.name.split(".")[0]
-            if path.suffix == ".so"
+            if path.suffix.lower() in (".so", ".pyd")
             else "_pyrpmd_user_" + hashlib.sha256(str(path).encode()).hexdigest()[:20]
         )
         mod = sys.modules.get(module_name)
@@ -483,22 +487,39 @@ class PythonPotential(Potential):
         h_units = self.finite_diff_step / self.length_factor
         n_dof = n_atoms * 3
         total_frames = b_sz * (1 + 2 * n_dof)
-        if base_energy is None and total_frames <= 4096:
-            # Stack base + plus + minus perturbations into one batched evaluation.
-            stacked = np.broadcast_to(x_units[None], (1 + 2 * n_dof, b_sz, n_atoms, 3)).copy()
-            idx = 0
-            for a in range(n_atoms):
-                for c in range(3):
-                    stacked[1 + idx, :, a, c] += h_units
-                    stacked[1 + n_dof + idx, :, a, c] -= h_units
-                    idx += 1
-            all_e = _extract_energy_only(
-                self._call_fn(stacked.reshape(total_frames, n_atoms, 3)),
-                expected_batch=total_frames,
-            ).reshape(1 + 2 * n_dof, b_sz)
-            e0 = all_e[0]
-            e_plus = all_e[1 : 1 + n_dof]
-            e_minus = all_e[1 + n_dof :]
+        if total_frames <= 4096:
+            if base_energy is None:
+                # Stack base + plus + minus perturbations into one batched evaluation.
+                stacked = np.broadcast_to(x_units[None], (1 + 2 * n_dof, b_sz, n_atoms, 3)).copy()
+                idx = 0
+                for a in range(n_atoms):
+                    for c in range(3):
+                        stacked[1 + idx, :, a, c] += h_units
+                        stacked[1 + n_dof + idx, :, a, c] -= h_units
+                        idx += 1
+                all_e = _extract_energy_only(
+                    self._call_fn(stacked.reshape(total_frames, n_atoms, 3)),
+                    expected_batch=total_frames,
+                ).reshape(1 + 2 * n_dof, b_sz)
+                e0 = all_e[0]
+                e_plus = all_e[1 : 1 + n_dof]
+                e_minus = all_e[1 + n_dof :]
+            else:
+                e0 = base_energy
+                disp_frames = b_sz * (2 * n_dof)
+                stacked = np.broadcast_to(x_units[None], (2 * n_dof, b_sz, n_atoms, 3)).copy()
+                idx = 0
+                for a in range(n_atoms):
+                    for c in range(3):
+                        stacked[idx, :, a, c] += h_units
+                        stacked[n_dof + idx, :, a, c] -= h_units
+                        idx += 1
+                disp_e = _extract_energy_only(
+                    self._call_fn(stacked.reshape(disp_frames, n_atoms, 3)),
+                    expected_batch=disp_frames,
+                ).reshape(2 * n_dof, b_sz)
+                e_plus = disp_e[:n_dof]
+                e_minus = disp_e[n_dof:]
             forces_u = -((e_plus - e_minus) / (2.0 * h_units)).T.reshape(b_sz, n_atoms, 3)
         else:
             e0 = (
@@ -575,8 +596,14 @@ class PythonPotential(Potential):
         else:
             if not np.isfinite(e0).all():
                 raise PotentialError("PES reported success with nonfinite energy/forces")
-            self._resolved_batched = True
-            return self._evaluate_finite_diff_batched(x_units, shape, base_energy=e0)
+            try:
+                out = self._evaluate_finite_diff_batched(x_units, shape, base_energy=e0)
+            except (ValueError, IndexError, TypeError, AssertionError, PotentialError) as error:
+                batched_error = error
+            else:
+                if shape[0] > 1:
+                    self._resolved_batched = True
+                return out
         try:
             e_first = _extract_energy_only(self._call_fn(x_units[0]), expected_batch=None)
         except Exception as probe_error:
@@ -627,7 +654,7 @@ class PythonPotential(Potential):
 
     def evaluate(self, x):
         x = coordinates(x)
-        x_units = x if self.length_factor == 1.0 else (x / self.length_factor)
+        x_units = x.copy() if self.length_factor == 1.0 else (x / self.length_factor)
         if self.finite_diff_step is not None:
             return self._evaluate_finite_diff(x_units, x.shape)
         if self._resolved_batched is True:
@@ -657,7 +684,8 @@ class PythonPotential(Potential):
                     raise
                 batched_error = error
             else:
-                self._resolved_batched = True
+                if x.shape[0] > 1:
+                    self._resolved_batched = True
                 return self._scale_result(validated, x.shape, fresh_container=fresh)
         try:
             first_frame = _normalize_single_frame_result(

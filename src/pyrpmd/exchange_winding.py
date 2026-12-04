@@ -252,13 +252,13 @@ class _LatticePlan:
                 stop = min(count, first + chunk)
                 phase = (two_pi * fractional[first:stop, None]) * n_pos[None, :]
                 c = np.cos(phase)
-                denom = 1.0 + c @ w2
+                denom = 1.0 + np.einsum("bt,t->b", c, w2, optimize=False)
                 if not np.isfinite(denom).all() or np.any(denom <= 0):
                     raise ValueError("reciprocal winding kernel lost its positive denominator")
                 s = np.sin(phase)
                 log_k[first:stop] = self.log_prefactor + np.log(denom)
-                mu[first:stop] = ((s @ w2_g) / denom) * inv_sq_a
-                s2[first:stop] = (0.5 - (c @ w2_g2) / denom) * inv_a
+                mu[first:stop] = (np.einsum("bt,t->b", s, w2_g, optimize=False) / denom) * inv_sq_a
+                s2[first:stop] = (0.5 - np.einsum("bt,t->b", c, w2_g2, optimize=False) / denom) * inv_a
         return log_k, mu, s2
 
     def _error_logs(self, cutoff):
@@ -287,13 +287,14 @@ class _LatticePlan:
         return r0, e1, _logadd(e2, e1)
 
     def evaluate(self, flat):
-        fractional = flat @ self._frac_matrix
+        fractional = np.einsum("bi,ij->bj", flat, self._frac_matrix, optimize=False)
         if not np.isfinite(fractional).all() or np.any(np.abs(fractional) > 2 ** 48):
             raise ValueError("displacement is too large for reliable winding fractional coordinates")
         fractional -= np.rint(fractional)
         has_perp = self.k < 3
         if has_perp:
-            perpendicular = flat - (flat @ self.vt.T) @ self.vt
+            proj = np.einsum("bi,ji->bj", flat, self.vt, optimize=False)
+            perpendicular = flat - np.einsum("bk,kj->bj", proj, self.vt, optimize=False)
             perp_scaled = self.sqrt_alpha * perpendicular
         count = len(flat)
         log_kernel = np.empty(count)
@@ -307,9 +308,10 @@ class _LatticePlan:
             stop = min(count, first + chunk)
             t = fractional[first:stop]
             if self.representation == "direct":
-                r0 = t @ self._scaled_basis
+                r0 = np.einsum("bk,kj->bj", t, self._scaled_basis, optimize=False)
                 r0_sq = np.sum(r0 * r0, axis=1, keepdims=True)
-                exponent = r0_sq + self._vec_sq[None, :] + 2.0 * (r0 @ self.vectors.T)
+                dot_rv = np.einsum("bj,tj->bt", r0, self.vectors, optimize=False)
+                exponent = r0_sq + self._vec_sq[None, :] + 2.0 * dot_rv
                 offset = np.min(exponent, axis=1)
                 weights = np.exp(-(exponent - offset[:, None]))
                 total = weights.sum(axis=1)
@@ -331,7 +333,7 @@ class _LatticePlan:
                 parallel_second = np.broadcast_to(0.5 * self.projector, (stop - first, 3, 3))
                 logarithm = np.full(stop - first, self.log_prefactor)
             else:
-                phase = (2.0 * math.pi) * (t @ self._pos_indices.T)
+                phase = (2.0 * math.pi) * np.einsum("bk,tk->bt", t, self._pos_indices, optimize=False)
                 c = np.cos(phase)
                 denominator = 1.0 + np.einsum("bt,t->b", c, self._pos_w2, optimize=False)
                 if not np.isfinite(denominator).all() or np.any(denominator <= 0):
@@ -446,10 +448,10 @@ class GaussianWindingKernel:
         if not self.separable:
             result = self.plans[0].evaluate(flat)
         else:
-            components = flat @ self.unit.T
+            components = np.einsum("bj,kj->bk", flat, self.unit, optimize=False)
             k = len(self.unit)
             if k < 3:
-                perpendicular = flat - components @ self.unit
+                perpendicular = flat - np.einsum("bk,kj->bj", components, self.unit, optimize=False)
                 logarithm = -self.alpha * np.sum(perpendicular * perpendicular, axis=1)
             else:
                 perpendicular = None
@@ -461,12 +463,12 @@ class GaussianWindingKernel:
                 logarithm += lk
                 mu_all[:, index] = mu_a
                 var_all[:, index] = s2_a - mu_a * mu_a
-            mean = mu_all @ self.unit
+            mean = np.einsum("bk,kj->bj", mu_all, self.unit, optimize=False)
             if perpendicular is not None:
                 mean += perpendicular
             second = (
                 mean[:, :, None] * mean[:, None, :]
-                + (var_all @ self._unit_outer).reshape(-1, 3, 3)
+                + np.einsum("bk,km->bm", var_all, self._unit_outer, optimize=False).reshape(-1, 3, 3)
             )
             result = WindingMoments(logarithm, mean, second)
         if (not np.isfinite(result.log_kernel).all()

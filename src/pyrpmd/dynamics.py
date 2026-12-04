@@ -870,7 +870,7 @@ class Dynamics:
             self._sampling_kernel(method)
             if self.bond_constraints:
                 raise ValueError("fragment PILE does not support nonlinear bond constraints")
-            if fragments is not None and self.loop_backend == "native":
+            if fragments is not None and len(fragments) > 0 and self.loop_backend == "native":
                 raise ValueError("fragment PILE requires loop_backend='auto' or 'python'")
             if (isinstance(gamma_centroid, (bool, np.bool_))
                     or not isinstance(gamma_centroid, numbers.Real)
@@ -898,6 +898,30 @@ class Dynamics:
                     for ix, m, total, _ in data]
         if self.bond_constraints and data:
             raise ValueError("bond constraints cannot be combined with fragment COM projections")
+        if thermostat == "pile-l" and self.loop_backend == "native":
+            if data:
+                raise ValueError("fragment PILE requires loop_backend='auto' or 'python'")
+            expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(self.integrator_name)
+            can_block_preflight = (
+                not self.plan.active
+                and self.plan.sampling_integrator is None
+                and self.force_splitting is None
+                and expected is not None
+                and (method is None or str(method).lower() == expected)
+                and type(self) is Dynamics
+                and "sample_step" not in self.__dict__
+                and getattr(Dynamics, "sample_step", None) is _ORIG_SAMPLE_STEP
+            )
+            if not can_block_preflight:
+                raise RuntimeError("native sampling block required but unsupported for configured PILE-L options")
+            if int(steps) > 0:
+                from .block_propagation import NotNative
+                from .sampling_block import _eligibility
+
+                try:
+                    _eligibility(self, bias, None)
+                except (NativeUnavailableError, NotNative) as exc:
+                    raise RuntimeError("native sampling block required but unsupported: " + str(exc)) from exc
         fused_loop = self.can_fuse(bias=bias) if thermostat == "andersen" else False
         if resample:
             state.p[:] = self.sample_momenta(state.q) if self.bond_constraints else self.sample_momenta()

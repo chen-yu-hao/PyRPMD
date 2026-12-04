@@ -104,7 +104,7 @@ inline bool build_half_phase_table(const double* E, Py_ssize_t s, double half_t,
     bool use_table = true;
     for (Py_ssize_t i = 0; i < s; ++i) {
         const double phi = half_t * (E[i] - e_shift);
-        if (std::abs(phi) > 1e6) {
+        if (std::abs(phi) > 16.0) {
             use_table = false;
             break;
         }

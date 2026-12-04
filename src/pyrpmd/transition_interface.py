@@ -98,8 +98,18 @@ def _propagate_until(
             if block.error is not None:
                 # Error happened before any stopping condition was reached.
                 # Re-run the single failing step in Python to preserve the exact
-                # original exception type/message expected by callers.
-                dynamics.step(state)
+                # original exception type/message expected by callers, while
+                # keeping state at the last valid step if only CV evaluation failed.
+                saved_q, saved_p = state.q.copy(), state.p.copy()
+                saved_step, saved_time = state.step, state.time
+                saved_rng = copy.deepcopy(dynamics.rng.bit_generator.state)
+                try:
+                    dynamics.step(state)
+                except BaseException:
+                    raise
+                state.q[:], state.p[:] = saved_q, saved_p
+                state.step, state.time = saved_step, saved_time
+                dynamics.rng.bit_generator.state = saved_rng
                 raise PropagationError(block)
             remaining -= completed
             chunk = min(chunk * 2, limit)

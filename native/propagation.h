@@ -125,10 +125,43 @@ static void kick(double* p,const double* p0,const double* f,const Cayley& c) {
         for(Py_ssize_t i=0;i<n;++i)p[i]=p0[i]+h*f[i];
     } else for(Py_ssize_t i=0;i<n;++i)p[i]=p0[i]+h*f[i];
 }
+/* Match NumPy's float64 reduction for a contiguous one-dimensional view.
+ * Python/NumPy reduces flattened arrays with an 8-lane pairwise summation
+ * kernel; a scalar C++ accumulator otherwise changes the last bit for n>=8. */
+static double numpy_sum(const double* values,Py_ssize_t n) {
+    if(n<=0)return 0.;
+    if(n<=128){
+        double lanes[8]={0.,0.,0.,0.,0.,0.,0.,0.};
+        Py_ssize_t i=0;
+        for(;i+8<=n;i+=8){
+            lanes[0]+=values[i];lanes[1]+=values[i+1];
+            lanes[2]+=values[i+2];lanes[3]+=values[i+3];
+            lanes[4]+=values[i+4];lanes[5]+=values[i+5];
+            lanes[6]+=values[i+6];lanes[7]+=values[i+7];
+        }
+        double result=((lanes[0]+lanes[1])+(lanes[2]+lanes[3]))
+                     +((lanes[4]+lanes[5])+(lanes[6]+lanes[7]));
+        for(;i<n;++i)result+=values[i];
+        return result;
+    }
+    Py_ssize_t split=n/2;split-=split%8;
+    return numpy_sum(values,split)+numpy_sum(values+split,n-split);
+}
 static double metric(const Diff& d,const Cayley& c) {
-    double z=0;for(Py_ssize_t i=0;i<c.nd;++i)z+=d.g[i]*d.g[i]/c.mass[i/3];
+    Vec terms(c.nd);
+    for(Py_ssize_t i=0;i<c.nd;++i)terms[i]=(d.g[i]*d.g[i])/c.mass[i/3];
+    const double z=numpy_sum(terms.data(),c.nd);
     if(!std::isfinite(z)||z<=1e-28)throw std::runtime_error("singular constrained dividing surface");
     return z;
+}
+static void project_centroid_constraint_momenta(
+    double* p,const double* pc,const Diff& d,double z,Py_ssize_t P,const Cayley& c,Vec& work) {
+    const Py_ssize_t nd=c.nd;
+    for(Py_ssize_t i=0;i<nd;++i)work[i]=(d.g[i]*pc[i])/c.mass[i/3];
+    const double scale=numpy_sum(work.data(),nd)/z;
+    for(Py_ssize_t i=0;i<nd;++i)work[i]=scale*d.g[i];
+    for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)
+        p[b*nd+i]-=work[i];
 }
 
 // Numeric labels cross the Python boundary only once per block: -1 is
@@ -704,10 +737,9 @@ static PyObject* advance(PyObject*,PyObject* args) {
                         std::copy(source,source+S,cp);
                         if(refresh_projection=="centroid_constraint"){
                             centroid(cq,center.data(),P,nd);auto d=constraint->eval(center.data());check_constraint_fixed(d);double z=metric(d,*c);
-                            centroid(cp,pc.data(),P,nd);double velocity=0;
-                            for(Py_ssize_t i=0;i<nd;++i)velocity+=d.g[i]*pc[i]/c->mass[i/3];
-                            for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)
-                                cp[b*nd+i]-=velocity/z*d.g[i];
+                            centroid(cp,pc.data(),P,nd);
+                            Vec proj_work(nd);
+                            project_centroid_constraint_momenta(cp,pc.data(),d,z,P,*c,proj_work);
                             fixed.project(cq,cp,P);
                         } else if(refresh_projection=="fragments"){
                             project(cq,cp,fragments,*c);fixed.project(cq,cp,P);
@@ -742,17 +774,23 @@ static PyObject* advance(PyObject*,PyObject* args) {
                     }
                     project_state(tq,tp);
                     if(constraint){std::copy(tq,tq+S,free_q.begin());double lambda=0;bool converged=false;
+                        Vec direction(nd),rattle_work(nd);
+                        for(Py_ssize_t i=0;i<nd;++i)direction[i]=old_normal->g[i]/c->mass[i/3];
                         for(int iteration=0;iteration<50;++iteration){centroid(tq,center.data(),P,nd);auto d=constraint->eval(center.data());check_constraint_fixed(d);metric(d,*c);if(std::abs(d.v)<tolerance){converged=true;break;}
-                            double derivative=0;for(Py_ssize_t i=0;i<nd;++i)derivative+=d.g[i]*old_normal->g[i]/c->mass[i/3];
+                            for(Py_ssize_t i=0;i<nd;++i)rattle_work[i]=d.g[i]*direction[i];
+                            const double derivative=numpy_sum(rattle_work.data(),nd);
                             if(std::abs(derivative)<1e-25)throw std::runtime_error("RATTLE normals became orthogonal");
                             lambda-=d.v/derivative;
-                            for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)tq[b*nd+i]=free_q[b*nd+i]+lambda*old_normal->g[i]/c->mass[i/3];}
+                            for(Py_ssize_t i=0;i<nd;++i)rattle_work[i]=lambda*direction[i];
+                            for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)tq[b*nd+i]=free_q[b*nd+i]+rattle_work[i];}
                         if(!converged)throw std::runtime_error("centroid RATTLE constraint failed to converge");
-                        for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)tp[b*nd+i]+=lambda/c->dt*old_normal->g[i];}
+                        const double kick_scale=lambda/c->dt;
+                        for(Py_ssize_t i=0;i<nd;++i)rattle_work[i]=kick_scale*old_normal->g[i];
+                        for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)tp[b*nd+i]+=rattle_work[i];}
                     double eb=evaluate(tq);kick(tp,forces.data(),*c);project_state(tq,tp);
                     if(friction){friction->apply(tp,step,1);fixed.project_momenta(tp,P);}
                     if(!fragments.empty())shared_point=nullptr;
-                    if(constraint){centroid(tq,center.data(),P,nd);auto d=constraint->eval(center.data());check_constraint_fixed(d);double z=metric(d,*c);centroid(tp,pc.data(),P,nd);double v=0;for(Py_ssize_t i=0;i<nd;++i)v+=d.g[i]*pc[i]/c->mass[i/3];for(Py_ssize_t b=0;b<P;++b)for(Py_ssize_t i=0;i<nd;++i)tp[b*nd+i]-=v/z*d.g[i];fixed.project(tq,tp,P);}
+                    if(constraint){centroid(tq,center.data(),P,nd);auto d=constraint->eval(center.data());check_constraint_fixed(d);double z=metric(d,*c);centroid(tp,pc.data(),P,nd);Vec proj_work(nd);project_centroid_constraint_momenta(tp,pc.data(),d,z,P,*c,proj_work);fixed.project(tq,tp,P);}
                     // The endpoint PES call already validated q unless a
                     // fragment projection moved it afterwards.
                     if((!fragments.empty() && !finite_values(tq,S))||!finite_values(tp,S))throw std::runtime_error("nonfinite integration state");

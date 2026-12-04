@@ -215,8 +215,9 @@ def resolve_native_pimd(config, system):
         # before provider construction or output creation. NativeEnsemble
         # records only steps after sample_start, so unlike the legacy
         # engine there is no saved handoff frame at production time zero.
+        from ..input import _copy_job_data
         from .materials import _resolve_legacy_materials
-        legacy = copy.deepcopy(config)
+        legacy = _copy_job_data(config)
         legacy.setdefault("sampling", {})["engine"] = "legacy"
         legacy.setdefault("dynamics", {})["loop_backend"] = "auto"
         diffusion = _resolve_legacy_materials(legacy, system, handoff_frame=False)

@@ -219,6 +219,10 @@ _TRANSIENT_LIVE_ATTRS = frozenset({
     "_calibrated_cell_volume",
     "_analytic_fast_path",
     "_detached_no_virial",
+    "_compiled_by_atoms",
+    "_torch_module",
+    "_coordinates",
+    "_result",
     "_lock",
     "_evaluation_lock",
     "_lifecycle_lock",
@@ -317,11 +321,17 @@ def _stable_live_value(value, *, seen=None, depth=0):
         if (hasattr(value, "detach") and hasattr(value, "cpu")
                 and hasattr(value, "numpy") and hasattr(value, "shape")):
             try:
-                arr = np.ascontiguousarray(value.detach().cpu().numpy())
+                detached = value.detach().cpu().contiguous()
+                try:
+                    arr = np.ascontiguousarray(detached.numpy())
+                except TypeError:
+                    import torch as _torch
+
+                    arr = np.ascontiguousarray(detached.view(_torch.uint8).numpy())
                 return {
                     "tensor_sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
-                    "dtype": str(arr.dtype),
-                    "shape": list(arr.shape),
+                    "dtype": str(getattr(value, "dtype", arr.dtype)),
+                    "shape": list(value.shape),
                 }
             except Exception:
                 pass
@@ -363,9 +373,10 @@ def _stable_live_value(value, *, seen=None, depth=0):
             for slot in slots:
                 if slot in ("__dict__", "__weakref__"):
                     continue
+                cls_stripped = cls.__name__.lstrip("_")
                 attr = (
-                    f"_{cls.__name__.lstrip('_')}{slot}"
-                    if slot.startswith("__") and not slot.endswith("__")
+                    f"_{cls_stripped}{slot}"
+                    if cls_stripped and slot.startswith("__") and not slot.endswith("__")
                     else slot
                 )
                 if attr in items:
@@ -423,7 +434,6 @@ def fingerprint(config, system, extras=None):
         raw_potential is not None
         and not isinstance(raw_potential, (dict, _LivePotentialSpec))
         and _is_live_potential(raw_potential)
-        and not (hasattr(raw_potential, "to_dict") and callable(raw_potential.to_dict))
     ):
         # Stabilize raw live Potential/callable instances before deepcopy()
         # so unpicklable handles do not crash and default object.__repr__
@@ -483,17 +493,37 @@ def fingerprint(config, system, extras=None):
     )
 
 
+_PLUGIN_FILE_SUFFIXES = (".py", ".so", ".pyd")
+
+
+def split_plugin_reference(value):
+    """Split ``module_or_path:attribute`` safely across POSIX and Windows drive paths.
+
+    Returns ``(module, separator, attribute)`` where ``separator`` is ``":"`` when
+    an explicit ``:attribute`` suffix is present after any Windows drive prefix
+    (e.g. ``C:\\dir\\pes.py:build`` -> ``('C:\\dir\\pes.py', ':', 'build')``),
+    or ``(value, '', '')`` when ``value`` is a bare module or file path.
+    """
+    if not isinstance(value, str):
+        return value, "", ""
+    if value.lower().endswith(_PLUGIN_FILE_SUFFIXES):
+        return value, "", ""
+    drive, tail = ntpath.splitdrive(value)
+    if ":" not in tail:
+        return value, "", ""
+    mod_tail, separator, attr = tail.rpartition(":")
+    return drive + mod_tail, separator, attr
+
+
 def plugin_module(value):
     """Return the module/file part of ``module:attribute`` plugin references.
 
     The attribute follows the last colon, so a Windows drive letter
     (``C:\\path\\pes.py:build``) is not mistaken for the separator. A bare
-    ``.py``/``.so`` path has no attribute part.
+    ``.py``/``.so``/``.pyd`` path has no attribute part.
     """
-    if value.endswith((".py", ".so")):
-        return value
-    head, separator, _ = value.rpartition(":")
-    return head if separator else value
+    module, _, _ = split_plugin_reference(value)
+    return module
 
 
 def _windows_drive_files(config, discovered):
@@ -523,7 +553,7 @@ def _windows_drive_files(config, discovered):
             declared = key in declared_keys
             if key in ("factory", "module", "function", "initializer"):
                 value = plugin_module(value)
-                if not value.endswith((".py", ".so")):
+                if not value.lower().endswith(_PLUGIN_FILE_SUFFIXES):
                     return
                 declared = True
             drive, tail = ntpath.splitdrive(value)
@@ -562,10 +592,10 @@ def referenced_files(config):
                 visit(v)
         elif isinstance(value, str):
             if key in ("factory", "module", "function", "initializer"):
-                module = plugin_module(value)
-                if module.endswith((".py", ".so")):
+                module, sep, _ = split_plugin_reference(value)
+                if module.lower().endswith(_PLUGIN_FILE_SUFFIXES):
                     add(module)
-                elif ":" in value or key == "module":
+                elif sep == ":" or key == "module":
                     try:
                         spec = importlib.util.find_spec(module)
                         if (

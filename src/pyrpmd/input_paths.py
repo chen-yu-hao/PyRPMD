@@ -20,13 +20,15 @@ def _path(base, value):
 
 def _plugin_paths(value, base):
     """Resolve file-based plugins without changing normal module:object imports."""
+    from .io import _PLUGIN_FILE_SUFFIXES, split_plugin_reference
+
     if isinstance(value, dict):
         for key, item in value.items():
             if key in ("factory", "module", "function", "initializer") and isinstance(
                 item, str
             ):
-                module, separator, attribute = item.partition(":")
-                if module.endswith((".py", ".so")):
+                module, separator, attribute = split_plugin_reference(item)
+                if module.lower().endswith(_PLUGIN_FILE_SUFFIXES):
                     value[key] = _path(base, module) + (
                         separator + attribute if separator else ""
                     )
@@ -73,9 +75,11 @@ def _resolve_potential_files(spec, kind, base):
                 spec["model"] = _path(base, model)
         elif kind == "jax-dlpack":
             if isinstance(model, str):
-                module, separator, attribute = model.partition(":")
+                from .io import _PLUGIN_FILE_SUFFIXES, split_plugin_reference
+
+                module, separator, attribute = split_plugin_reference(model)
                 if separator:
-                    if module.endswith((".py", ".so")):
+                    if module.lower().endswith(_PLUGIN_FILE_SUFFIXES):
                         spec["model"] = _path(base, module) + separator + attribute
                 else:
                     spec["model"] = _path(base, model)

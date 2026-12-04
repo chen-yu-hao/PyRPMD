@@ -42,7 +42,7 @@ from .rate_pmf import (
     _save_pmf_arrays,
     _ui_rate_pmf,
 )
-from .rate_recrossing import _child_task, _child_tasks, _dispatch_children, _parent_task
+from .rate_recrossing import _child_task, _child_tasks, _dispatch_children, _dispatch_parents, _parent_task
 from .sampling import validate_andersen_schedule
 
 
@@ -152,7 +152,7 @@ def run_rate(config, system, output, executor=None):
 
     children = []
     if parent_tasks:
-        parents = dispatch(_parent_task, parent_tasks)
+        parents = _dispatch_parents(parent_tasks, config, dispatch, parent_task=_parent_task)
         # Keep parent counters separate from child recrossing counters.
         pmf["propagation_parents"] = root_call(_parent_propagation, parents)
         tasks = root_call(_child_tasks, parents, config, system, str(output), options, pmf)

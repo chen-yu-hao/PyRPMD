@@ -92,23 +92,31 @@ def _positive(value, name):
 
 @contextmanager
 def _runtime(torch, num_threads, seed=None, *, device="cpu", dtype="float64"):
-    """Restore caller precision, threads and all RNGs, even after interruption."""
+    """Restore caller precision, threads and (when seeded) all RNGs, even after interruption."""
     prev_dtype, prev_threads = torch.get_default_dtype(), torch.get_num_threads()
-    numpy_rng, python_rng = np.random.get_state(), random.getstate()
     target_dtype = _torch_dtype(torch, dtype)
+    if seed is None:
+        try:
+            torch.set_default_dtype(target_dtype)
+            torch.set_num_threads(num_threads)
+            yield
+        finally:
+            torch.set_default_dtype(prev_dtype)
+            torch.set_num_threads(prev_threads)
+        return
+    numpy_rng, python_rng = np.random.get_state(), random.getstate()
     dev_obj = _resolve_device(torch, device)
     fork_devices = [dev_obj] if dev_obj.type == "cuda" else []
     try:
         with torch.random.fork_rng(devices=fork_devices):
             torch.set_default_dtype(target_dtype)
             torch.set_num_threads(num_threads)
-            if seed is not None:
-                torch.random.default_generator.manual_seed(seed)
-                if dev_obj.type == "cuda":
-                    with torch.cuda.device(dev_obj):
-                        torch.cuda.manual_seed(seed)
-                np.random.seed(seed % (2**32))
-                random.seed(seed)
+            torch.random.default_generator.manual_seed(seed)
+            if dev_obj.type == "cuda":
+                with torch.cuda.device(dev_obj):
+                    torch.cuda.manual_seed(seed)
+            np.random.seed(seed % (2**32))
+            random.seed(seed)
             yield
     finally:
         torch.set_default_dtype(prev_dtype)

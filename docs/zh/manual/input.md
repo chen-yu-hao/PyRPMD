@@ -313,7 +313,7 @@ stiffness = "0.002 hartree/bohr^2"      # 也可写 kappa
 | `pyrpmd checkpoint FILE` | 校验检查点容器 | `--require-integrity` 拒绝没有校验值的旧容器 |
 | `pyrpmd info` | 显示版本、原生能力、任务、积分器与初态系综 | |
 | `pyrpmd pes build/inspect/check` | 构建与测试 C ABI 势能 | 见[势能](potentials.md) |
-| `pyrpmd pesgen ...` | 自动化势能面生成、PIP/JaxPIP 拟合、验证与导出工作流 | 等价于 `python -m pyrpmd.pesgen`；支持 `plan`、`run`、`status`、`validate`、`export` 与 `jaxpip` 子命令 |
+| `pyrpmd pesgen ...` | 自动化势能面生成、PIP/JaxPIP 拟合、验证与导出工作流 | 等价于 `python -m pyrpmd.pesgen`；支持 `build-native`、`generate`、`run-job`、`jaxpip-data`、`jaxpip-fit`、`jaxpip-export` 与 `jaxpip-run` 子命令 |
 | `pyrpmd-native INPUT` | 独立的 C++ NVT/NPT 轨迹驱动（单独的入口） | `--output DIR`、`--resume CHECKPOINT`；见[原生系综（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/native-ensembles.md) |
 
 `validate`、`prepare`、`state-check` 和 `run` 接受适用于该任务的覆盖选项 `--pes`、`--pes-manifest`、`--temperature`、

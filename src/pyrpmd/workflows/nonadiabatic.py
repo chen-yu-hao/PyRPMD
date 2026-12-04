@@ -56,7 +56,7 @@ def _sync_directory(directory):
 
 
 def _atomic_savez_fast(path, *, kind="arrays", sync_file=True, sync_dir=True, **arrays):
-    """Write a verified v2 uncompressed NPZ with optional coalesced fsync."""
+    """Write a verified v2 uncompressed NPZ with optional coalesced directory fsync."""
     if ENVELOPE in arrays:
         raise CheckpointError(f"{ENVELOPE} is reserved for the container schema")
     if not isinstance(kind, str) or not kind:
@@ -79,8 +79,9 @@ def _atomic_savez_fast(path, *, kind="arrays", sync_file=True, sync_dir=True, **
         with os.fdopen(descriptor, "wb") as stream:
             np.savez(stream, **payload)
             stream.flush()
-            if sync_file:
-                os.fsync(stream.fileno())
+            # Always fsync the temporary file before atomic rename so POSIX
+            # delayed allocation can never expose a truncated checkpoint.
+            os.fsync(stream.fileno())
         _replace_checkpoint(temporary, path)
         if sync_dir:
             _sync_directory(path.parent)
@@ -539,6 +540,19 @@ def _trajectory_batch(task):
                             _save(path_k, config, identity, idx, st_k, rng_k, hist_k,
                                   write_sidecar=done, sync_file=done, sync_dir=False)
                         _sync_directory(ckpt_dir)
+                except Exception:
+                    # Isolate any single-trajectory failure by replaying each
+                    # member from its last complete checkpoint via _trajectory.
+                    resume_cfg = {**config, "resume": True}
+                    first_err = None
+                    for idx in grp_indices:
+                        try:
+                            _trajectory((resume_cfg, system_data, str(directory), idx))
+                        except Exception as scalar_err:
+                            if first_err is None:
+                                first_err = scalar_err
+                    if first_err is not None:
+                        raise first_err
                 except BaseException as error:
                     for k, idx in enumerate(grp_indices):
                         _, _, _, path_k, failed_k = records[idx]

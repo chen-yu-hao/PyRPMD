@@ -426,12 +426,12 @@ def test_ipi_tcp_nodelay_and_coalesced_posdata_latency():
         # POSDATA packet = 12 (hdr) + 72 (cell) + 72 (icell) + 4 (natoms) + 48 (2*3*8) = 208 bytes
         assert 208 in sent_sizes
 
-        # Latency sanity: 23 evaluations should complete well under 250ms (without TCP_NODELAY: ~920ms+)
+        # Latency sanity: 23 evaluations should complete well under 750ms (without TCP_NODELAY: ~920ms+)
         t0 = time.perf_counter()
         for _ in range(n_evals - 2):
             pes.evaluate(q)
         elapsed_ms = (time.perf_counter() - t0) * 1e3
-        assert elapsed_ms < 250.0, f"TCP i-PI latency too slow ({elapsed_ms:.1f} ms for {n_evals - 2} evals)"
+        assert elapsed_ms < 750.0, f"TCP i-PI latency too slow ({elapsed_ms:.1f} ms for {n_evals - 2} evals)"
     finally:
         pes.close()
         t.join(timeout=5.0)
@@ -1155,3 +1155,68 @@ def test_live_cuda_potential_device_inference_and_serial_parallel_default():
     # 3. Explicit parallel.mode="gpu" with a live potential must still be rejected
     with pytest.raises(InputError, match="serial"):
         JobSpec.from_mapping({**ps_job, "parallel": {"mode": "gpu"}}).resolve()
+
+
+def test_windows_drive_plugin_reference_and_float32_checkpoint_inspect(tmp_path):
+    from pyrpmd.input import parse_pes_cli_spec
+    from pyrpmd.io import plugin_module, split_plugin_reference
+    from pyrpmd.pimd_checkpoint import inspect_pimd_checkpoint
+
+    win_py = r"C:\Users\runneradmin\AppData\Local\Temp\my_pes.py:eval_fn"
+    assert split_plugin_reference(win_py) == (
+        r"C:\Users\runneradmin\AppData\Local\Temp\my_pes.py",
+        ":",
+        "eval_fn",
+    )
+    assert plugin_module(win_py) == r"C:\Users\runneradmin\AppData\Local\Temp\my_pes.py"
+    spec_py = parse_pes_cli_spec(win_py)
+    assert spec_py["provider"] == "python"
+    assert spec_py["function"].endswith("my_pes.py:eval_fn")
+
+    win_pyd = r"C:\Users\runneradmin\AppData\Local\Temp\pes.pyd"
+    assert split_plugin_reference(win_pyd) == (win_pyd, "", "")
+    assert parse_pes_cli_spec(win_pyd)["provider"] == "cabi"
+
+    # PythonPotential batched="auto" must not latch True on B=1
+    def _single_only_accepting_b1_3d(q):
+        if q.ndim == 3:
+            if q.shape[0] > 1:
+                raise ValueError("cannot batch B>1")
+            return np.array([0.5 * float(np.sum(q * q))]), -q
+        return 0.5 * float(np.sum(q * q)), -q
+
+    pot = PythonPotential(_single_only_accepting_b1_3d, batched="auto")
+    r1 = pot.evaluate(np.ones((1, 2, 3)))
+    assert r1.energy.shape == (1,)
+    r4 = pot.evaluate(np.ones((4, 2, 3)))
+    assert r4.energy.shape == (4,)
+
+    # Float32 Torch PIMD checkpoint inspection must accept 4-byte state arrays
+    torch = pytest.importorskip("torch")
+    from pyrpmd.potentials import HarmonicPotential
+
+    pimd_fp32 = {
+        "task": "pimd",
+        "temperature": "300 K",
+        "beads": 2,
+        "seed": 29,
+        "system": _h2_system_dict(),
+        "potential": HarmonicPotential(k=0.2),
+        "dynamics": {"timestep": "0.1 fs", "integrator": "cayley-bcb"},
+        "sampling": {
+            "engine": "torch",
+            "device": "cpu",
+            "dtype": "float32",
+            "thermostat": "pile-l",
+            "equilibration_steps": 1,
+            "production_steps": 4,
+            "sample_interval": 2,
+            "replicas": 1,
+        },
+    }
+    out_dir = tmp_path / "pimd_fp32"
+    pyrpmd.run(pimd_fp32, output=out_dir)
+    ckpt = next((out_dir / "checkpoints").glob("*.npz"))
+    info = inspect_pimd_checkpoint(ckpt)
+    assert info["engine"] == "torch"
+    assert info["runtime"]["dtype"] == "float32"

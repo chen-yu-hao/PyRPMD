@@ -201,6 +201,10 @@ def run_jaxpip_job(
             max_frames_per_call=max_frames_per_call,
             allow_unvalidated=allow_unvalidated,
         )
-    spec = JobSpec.from_file(job) if isinstance(job, (str, Path)) else JobSpec.from_mapping(job)
+    spec = (
+        deepcopy(job)
+        if isinstance(job, JobSpec)
+        else (JobSpec.from_file(job) if isinstance(job, (str, Path)) else JobSpec.from_mapping(job))
+    )
     spec.data["potential"] = potential_spec
     return run(spec, output=output, resume=resume)

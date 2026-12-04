@@ -279,6 +279,8 @@ def cv_descriptor(cv, natoms, memo=None):
             raise ValueError("periodic bond difference atoms must be distinct")
         return dict(tag, kind="periodic_difference", bonds=b0 + b1, cell=_cell_descriptor(cv._geometry))
     if type(cv) is cv_module.Angle:
+        if hasattr(cv, "centroid_value_gradient_hessian"):
+            raise NotNative("custom angle Hessian requires the Python path")
         ids = _validate_atoms(cv.atoms, natoms, 3, "angle")
         if len(set(ids)) != 3:
             raise ValueError("angle needs three distinct atoms")

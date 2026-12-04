@@ -89,6 +89,8 @@ class TorchDistanceCV(TorchCV):
         if len(atoms) != 2 or atoms[0] == atoms[1]:
             raise ValueError("distance CV needs two distinct atoms")
         self.atoms = tuple(int(x) for x in atoms)
+        if any(a < 0 for a in self.atoms):
+            raise ValueError("distance CV atom indices must be nonnegative")
 
     def _evaluate_centroid_with_valid(self, centroid):
         safe_radius, gradient, valid, _ = _distance_with_valid(centroid, *self.atoms)
@@ -148,6 +150,8 @@ class TorchBondDifferenceCV(TorchCV):
         if len(bonds) != 2 or any(len(b) != 2 or b[0] == b[1] for b in bonds):
             raise ValueError("bond_difference CV needs two distinct atom pairs")
         self.bonds = tuple((int(b[0]), int(b[1])) for b in bonds)
+        if any(a < 0 or b < 0 for a, b in self.bonds):
+            raise ValueError("bond_difference CV atom indices must be nonnegative")
 
     def _evaluate_centroid_with_valid(self, centroid):
         r0, g0, v0, _ = _distance_with_valid(centroid, *self.bonds[0])
@@ -196,6 +200,10 @@ class TorchCOMDistanceCV(TorchCV):
         self._device_cache: dict[tuple[torch.device, torch.dtype], Tensor] = {}
 
     def _weights_tensor(self, q: Tensor) -> Tensor:
+        if q.shape[1] != len(self._weights_np):
+            raise ValueError(
+                f"COMDistance atom count mismatch: got {q.shape[1]}, expected {len(self._weights_np)}"
+            )
         key = (q.device, q.dtype)
         cached = self._device_cache.get(key)
         if cached is None:
@@ -253,6 +261,10 @@ class TorchAffineCV(TorchCV):
         self._device_cache: dict[tuple[torch.device, torch.dtype], Tensor] = {}
 
     def _gradient_tensor(self, q: Tensor) -> Tensor:
+        if q.shape[1] != self._gradient_np.shape[0]:
+            raise ValueError(
+                f"Affine CV atom count mismatch: got {q.shape[1]}, expected {self._gradient_np.shape[0]}"
+            )
         key = (q.device, q.dtype)
         cached = self._device_cache.get(key)
         if cached is None:
@@ -603,11 +615,19 @@ def torch_cv_from_cpu(cv):
         BondDifference, COMDistance, Cartesian, CVStack, Distance,
         RPMDrateCoordinate, RateSurface, SurfaceHeight, SurfaceLateral,
     )
-    if isinstance(cv, CVStack):
+    from .workflows.surface import SurfaceCoordinate, _AffineSurface
+
+    if type(cv) is CVStack:
         return TorchCVStack([torch_cv_from_cpu(component) for component in cv.cvs])
-    if isinstance(cv, RateSurface):
+    if getattr(cv, "estimator", "centroid") != "centroid":
+        raise ValueError(
+            f"GPU rate path supports only estimator='centroid' CVs, got {getattr(cv, 'estimator', None)!r}"
+        )
+    if type(cv) is RateSurface:
         return TorchRateSurface(cv)
-    if isinstance(cv, RPMDrateCoordinate):
+    if type(cv) in (_AffineSurface, SurfaceCoordinate):
+        return TorchAffineCV(cv.gradient, -cv.offset)
+    if type(cv) is RPMDrateCoordinate:
         return TorchRPMDrateCV(cv)
     if type(cv) is Distance:
         return TorchDistanceCV(cv.atoms)

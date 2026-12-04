@@ -12,6 +12,8 @@ EXTENDED_METHODS = METHODS - {"nrpmd", "rpsh"}
 
 
 def _diabatic_python_from_dict(identity):
+    from pathlib import Path
+    from .io import file_sha256, split_plugin_reference
     from .potentials.diabatic import DiabaticPythonPotential
     from .potentials.python import import_object
 
@@ -24,13 +26,21 @@ def _diabatic_python_from_dict(identity):
     params = identity.get("params") or {}
     if not isinstance(params, Mapping):
         raise ValueError("diabatic_python params must be a mapping")
+    spec_str = factory_spec if factory_spec is not None else function_spec
+    label = "factory" if factory_spec is not None else "function"
+    if not isinstance(spec_str, str):
+        raise ValueError(f"diabatic_python {label} must be module:{label} or file.py:{label}")
+    module_part, sep, attr_part = split_plugin_reference(spec_str)
+    if sep != ":" or not module_part.strip() or not attr_part.strip():
+        raise ValueError(f"diabatic_python {label} must be module:{label} or file.py:{label}")
+    expected_sha = identity.get("factory_sha256")
+    if expected_sha is not None and module_part.lower().endswith(".py"):
+        mod_path = Path(module_part)
+        if mod_path.is_file() and file_sha256(mod_path) != expected_sha:
+            raise ValueError("diabatic_python source file SHA-256 changed since checkpoint/resolution")
     if factory_spec is not None:
-        if not isinstance(factory_spec, str) or ":" not in factory_spec:
-            raise ValueError("diabatic_python factory must be module:factory or file.py:factory")
         built = import_object(factory_spec)(**dict(params))
     else:
-        if not isinstance(function_spec, str) or ":" not in function_spec:
-            raise ValueError("diabatic_python function must be module:function or file.py:function")
         if params:
             raise ValueError("diabatic_python params require factory, not function")
         built = import_object(function_spec)

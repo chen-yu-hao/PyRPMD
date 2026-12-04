@@ -25,7 +25,9 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             if replacement:
                 os.environ[variable] = replacement
     compile_args = (
-        ["/O2", "/std:c++17"] if sys.platform == "win32" else ["-O3", "-std=c++17"]
+        ["/O2", "/std:c++17"]
+        if sys.platform == "win32"
+        else ["-O3", "-ffp-contract=off", "-std=c++17"]
     )
     link_args = []
     if (
@@ -39,7 +41,7 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             "pyrpmd._native",
             ["native/cayley.cpp"],
             language="c++",
-            depends=["native/ring_fft.h", "native/fused.hpp", "native/propagation.h", "native/centroid_friction.h", "native/cv_core.hpp", "native/fixed_atoms.hpp", "native/builtin_pes.hpp", "native/include/pyrpmd/pes_api_v1.h"],
+            depends=["native/ring_fft.h", "native/fused.hpp", "native/propagation.h", "native/sampling_block.h", "native/centroid_friction.h", "native/cv_core.hpp", "native/fixed_atoms.hpp", "native/builtin_pes.hpp", "native/include/pyrpmd/pes_api_v1.h"],
             extra_compile_args=compile_args,
             extra_link_args=link_args,
         )

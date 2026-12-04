@@ -39,6 +39,27 @@ struct Context {
     Context(Kind kind_, int64_t natoms_) : kind(kind_), natoms(natoms_) {}
 };
 
+inline double pairwise_sum(const double* values, int64_t n) noexcept {
+    if (n <= 0) return 0.;
+    if (n <= 128) {
+        double lanes[8] = {0., 0., 0., 0., 0., 0., 0., 0.};
+        int64_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            lanes[0] += values[i];     lanes[1] += values[i + 1];
+            lanes[2] += values[i + 2]; lanes[3] += values[i + 3];
+            lanes[4] += values[i + 4]; lanes[5] += values[i + 5];
+            lanes[6] += values[i + 6]; lanes[7] += values[i + 7];
+        }
+        double result = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
+                      + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
+        for (; i < n; ++i) result += values[i];
+        return result;
+    }
+    int64_t split = n / 2;
+    split -= split % 8;
+    return pairwise_sum(values, split) + pairwise_sum(values + split, n - split);
+}
+
 inline void message(pyrpmd_error_v1* error, const char* text) noexcept {
     if (!error) return;
     error->required_capacity = static_cast<int64_t>(std::strlen(text)) + 1;
@@ -91,6 +112,8 @@ extern "C" inline pyrpmd_rc_v1 pyrpmd_builtin_evaluate_v1(
     }
     const double pi = std::acos(-1.);
     const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> harmonic_terms;
+    if (context.kind == Kind::harmonic) harmonic_terms.resize(static_cast<size_t>(dims));
     for (int64_t b = 0; b < batches; ++b) {
         const double* q = input->positions + b * dims;
         double* f = output->forces + b * dims;
@@ -108,10 +131,11 @@ extern "C" inline pyrpmd_rc_v1 pyrpmd_builtin_evaluate_v1(
         case Kind::harmonic:
             for (int64_t j = 0; j < dims; ++j) {
                 const double d = q[j] - context.center[j];
-                energy += context.k[j] * d * d;
-                f[j] = -context.k[j] * d;
+                const double kd = context.k[j] * d;
+                harmonic_terms[static_cast<size_t>(j)] = kd * d;
+                f[j] = -kd;
             }
-            energy *= .5;
+            energy = .5 * pairwise_sum(harmonic_terms.data(), dims);
             break;
         case Kind::morse_pair: {
             const int64_t a = context.atoms[0], c = context.atoms[1];

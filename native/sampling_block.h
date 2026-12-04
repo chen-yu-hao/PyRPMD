@@ -15,30 +15,6 @@
 
 namespace fused_blocks {
 
-/* Match NumPy's float64 reduction for a contiguous one-dimensional view.
- * Dynamics.energy() reduces each flattened energy component with NumPy's
- * pairwise summation kernel; a scalar C++ accumulator otherwise changes the
- * last bit for larger rings. */
-static double numpy_sum(const double* values, Py_ssize_t n) {
-    if(n<=0)return 0.;
-    if(n<=128){
-        double lanes[8]={0.,0.,0.,0.,0.,0.,0.,0.};
-        Py_ssize_t i=0;
-        for(;i+8<=n;i+=8){
-            lanes[0]+=values[i];lanes[1]+=values[i+1];
-            lanes[2]+=values[i+2];lanes[3]+=values[i+3];
-            lanes[4]+=values[i+4];lanes[5]+=values[i+5];
-            lanes[6]+=values[i+6];lanes[7]+=values[i+7];
-        }
-        double result=((lanes[0]+lanes[1])+(lanes[2]+lanes[3]))
-                     +((lanes[4]+lanes[5])+(lanes[6]+lanes[7]));
-        for(;i<n;++i)result+=values[i];
-        return result;
-    }
-    Py_ssize_t split=n/2;split-=split%8;
-    return numpy_sum(values,split)+numpy_sum(values+split,n-split);
-}
-
 /*
  * advance_sampling(context, binding, q, p, noise, decay, amplitude, fixed,
  *                  observation_mask, records, spec)

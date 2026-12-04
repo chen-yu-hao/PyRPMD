@@ -426,6 +426,15 @@ def _child_tasks(parents, config, system, output, options, pmf):
     ]
 
 
+def _dispatch_parents(tasks, config, dispatch, *, parent_task=None):
+    fn = _parent_task if parent_task is None else parent_task
+    if config.get("sampling", {}).get("engine") == "torch" and fn is _parent_task:
+        from .gpu_rate import dispatch_parents
+
+        return dispatch_parents(tasks, config, dispatch)
+    return dispatch(fn, tasks)
+
+
 def _dispatch_children(tasks, config, dispatch, *, child_task=None):
     if config.get("sampling", {}).get("engine") == "torch":
         from .gpu_rate import dispatch_children

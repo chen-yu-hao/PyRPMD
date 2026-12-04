@@ -156,6 +156,25 @@ def as_potential(
         raise TypeError(
             f"Expected a Potential instance or callable fn(q), got class {potential.__name__!r}"
         )
+    needs_periodic_wrap = False
+    if (cell is not None or pbc is not None) and callable(getattr(potential, "evaluate", None)):
+        val_cell, val_pbc = validate_cell_pbc(cell, pbc)
+        if bool(val_pbc.any()) and not isinstance(potential, PythonPotential) and not (
+            type(potential) is FreePotential and "evaluate" not in potential.__dict__
+        ):
+            meta = getattr(potential, "metadata", {}) or {}
+            cfg_cell = getattr(potential, "cell", None)
+            cfg_pbc = getattr(potential, "pbc", None)
+            if not (
+                meta.get("supports_pbc") is True
+                or (
+                    cfg_cell is not None
+                    and cfg_pbc is not None
+                    and np.array_equal(cfg_cell, val_cell)
+                    and np.array_equal(cfg_pbc, val_pbc)
+                )
+            ):
+                needs_periodic_wrap = True
     has_wrapper_options = (
         units is not None
         or position_unit is not None
@@ -163,6 +182,7 @@ def as_potential(
         or derivative != "force"
         or batched != "auto"
         or finite_diff_step is not None
+        or needs_periodic_wrap
     )
     if callable(getattr(potential, "evaluate", None)) and not has_wrapper_options:
         return potential
@@ -516,6 +536,15 @@ def _make_potential(config, system=None):
     periodic = bool(pbc.any())
     if isinstance(config, _LivePotentialSpec):
         _validate_live_periodic(config.potential, cell, pbc)
+        inner = config.potential
+        if hasattr(inner, "evaluate") and periodic and not isinstance(inner, PythonPotential) and not (
+            type(inner) is FreePotential and "evaluate" not in inner.__dict__
+        ):
+            metadata = getattr(inner, "metadata", {}) or {}
+            cfg_cell = getattr(inner, "cell", None)
+            cfg_pbc = getattr(inner, "pbc", None)
+            if not (metadata.get("supports_pbc") is True or (cfg_cell is not None and cfg_pbc is not None)):
+                return PythonPotential(inner, cell=cell, pbc=pbc)
         return config
     if hasattr(config, "evaluate"):
         if (

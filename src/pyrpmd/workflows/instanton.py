@@ -164,8 +164,13 @@ def _extract_portable_state(obj, depth=0):
 
 
 def _provider_identity(potential, declared, *, raw_potential=None):
+    from ..io import _stable_live_value
+    from ..potentials import _LivePotentialSpec
+
     if declared is None:
         target = potential if raw_potential is None else raw_potential
+        if isinstance(target, _LivePotentialSpec):
+            target = target.potential
         identity = {
             "auto_derived": True,
             "provider": f"{type(target).__module__}:{type(target).__qualname__}",
@@ -187,13 +192,15 @@ def _provider_identity(potential, declared, *, raw_potential=None):
                         try:
                             captured[var] = _portable(val, "potential_parameters")
                         except (TypeError, ValueError):
-                            pass
+                            captured[var] = _stable_live_value(val)
                 if captured:
                     identity["closure"] = captured
         else:
             params = _extract_portable_state(target)
             if params:
                 identity["parameters"] = params
+            else:
+                identity["live_state"] = _stable_live_value(target)
         meta = getattr(potential, "metadata", None)
         if isinstance(meta, dict) and meta:
             identity["metadata"] = meta

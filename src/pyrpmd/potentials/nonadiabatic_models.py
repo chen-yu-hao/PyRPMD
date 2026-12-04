@@ -186,6 +186,8 @@ class _TullyModel(_MatrixModel):
     def evaluate_torch(self, q):
         """Device-resident PyTorch evaluation returning ``(matrix, gradients)``."""
         import torch
+        if q.ndim != 3 or q.shape[1:] != (self.natoms, 3):
+            raise PotentialError(f"model requires coordinates [B,{self.natoms},3]")
         b = q.shape[0]
         x = q.reshape(b, -1)[:, self.coordinate]
         v0, v1, coupling, g0, g1, gc = self._fields_torch(x)
@@ -369,6 +371,8 @@ class LinearVibronicCoupling(_MatrixModel):
     def evaluate_torch(self, q):
         """Device-resident PyTorch evaluation returning ``(matrix, gradients)``."""
         import torch
+        if q.ndim != 3 or q.shape[1:] != (self.natoms, 3):
+            raise PotentialError(f"model requires coordinates [B,{self.natoms},3]")
         h0_t, lin_t, lin_flat_t, harm_t, ref_t, eye_t, idx_t, is_c = self._torch_tensors(q.device)
         b = q.shape[0]
         active = q.reshape(b, -1)[:, idx_t] - ref_t

@@ -328,25 +328,46 @@ _REUS_WORKER_STATE = {}
 
 
 def _close_reus_worker():
+    blas_cm = _REUS_WORKER_STATE.pop("blas_cm", None)
     provider = _REUS_WORKER_STATE.pop("provider", None)
     _REUS_WORKER_STATE.clear()
-    if provider is not None and hasattr(provider, "close"):
-        provider.close()
+    try:
+        if provider is not None and hasattr(provider, "close"):
+            provider.close()
+    finally:
+        if blas_cm is not None:
+            blas_cm.__exit__(None, None, None)
 
 
 def _init_reus_worker(config, system, replica):
+    from multiprocessing.util import Finalize
+    from ..parallel.execution import _blas_thread_limit
+
     _close_reus_worker()
-    options = exchange_options(config, system)
-    provider = make_task_potential(config["potential"], system)
+    blas_cm = _blas_thread_limit()
+    blas_cm.__enter__()
+    provider = None
+    try:
+        options = exchange_options(config, system)
+        provider = make_task_potential(config["potential"], system)
+    except BaseException:
+        try:
+            if provider is not None and hasattr(provider, "close"):
+                provider.close()
+        finally:
+            blas_cm.__exit__(None, None, None)
+        raise
     _REUS_WORKER_STATE.update(
         config=config,
         system=system,
         replica=replica,
+        blas_cm=blas_cm,
         options=options,
         provider=provider,
         dynamics={},
         biases={},
     )
+    Finalize(None, _close_reus_worker, exitpriority=10)
     atexit.register(_close_reus_worker)
 
 
@@ -384,8 +405,17 @@ def _run_reus_window_chunk(payload):
 
 
 def _can_parallelize_windows(config, system, options, dynamics, store_operators):
+    from ..parallel.execution import _can_reuse_potential, _optional_world
+
     if (options["replicas"] != 1 or len(options["centers"]) < 2
             or store_operators or mp.current_process().daemon):
+        return 0
+    if not bool(config.get("parallel", {}).get("reuse_potentials", True)):
+        return 0
+    if not _can_reuse_potential(dynamics[0].potential):
+        return 0
+    world = _optional_world()
+    if world is not None and world.Get_size() > 1:
         return 0
     if (_advance_window is not _ORIGINAL_ADVANCE_WINDOW
             or _exchange_sweep is not _ORIGINAL_EXCHANGE_SWEEP):
@@ -559,7 +589,7 @@ def _sample_ladder(task):
                     save()
         finally:
             if pool is not None:
-                pool.shutdown(wait=True)
+                pool.shutdown(wait=True, cancel_futures=True)
         return {"replica": replica, "data": payload(), "checkpoint": str(path)}
     finally:
         if hasattr(provider, "close"):

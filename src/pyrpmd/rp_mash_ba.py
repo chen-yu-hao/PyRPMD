@@ -279,6 +279,10 @@ class RPMASHBADynamics(RPMASHDynamics):
         sign = 2 * active - 1
         s0 = trial.spin
         dt = self.dt
+        if self.nbeads > 1:
+            omega_max = 2.0 * (self.nbeads / self.beta) * float(np.sin(np.pi * (self.nbeads // 2) / self.nbeads))
+            if omega_max * _YOSHIDA_W1 * dt > 0.5:
+                return None
         p_d1, p_d2 = self._get_yoshida_plans()
 
         def _kick_spin_magnus4(v_cur, p_cur, f_cur, s_cur, h_cur):
@@ -350,9 +354,9 @@ class RPMASHBADynamics(RPMASHDynamics):
             return None
         if (dt * dt / 12.0) * (df_max / float(np.min(self.masses))) * rel2 > 0.1 * tol_q:
             return None
-        return q, p, s, (v1, v1), (active, f0, w0)
+        return q, p, s, (v1, v1)
 
-    def _try_symplectic_step(self, trial, prev_derivs):
+    def _try_symplectic_step(self, trial):
         if self.integrator_name != "symplectic" and self.dt > 4.0 * self.max_step + 1e-15:
             return None
         active = trial.active_surface
@@ -368,12 +372,8 @@ class RPMASHBADynamics(RPMASHDynamics):
         if not np.isfinite(e0):
             return None
 
-        if self._prefer_yoshida and self.integrator_name != "symplectic":
-            y4 = self._try_yoshida_step(trial, v0, f0, w0, e0, sz0)
-            if y4 is not None:
-                return y4
-            self._prefer_yoshida = False
-            return None
+        if self.integrator_name != "symplectic":
+            return self._try_yoshida_step(trial, v0, f0, w0, e0, sz0)
 
         q1 = trial.q.copy()
         p1 = trial.p + 0.5 * self.dt * f0
@@ -385,7 +385,6 @@ class RPMASHBADynamics(RPMASHDynamics):
 
         s_mid = _rodrigues_rotate(s0, w0, 0.5 * self.dt)
         s1 = _rodrigues_rotate(s_mid, w1, 0.5 * self.dt)
-        s_trap = _rodrigues_rotate(s0, 0.5 * (w0 + w1), self.dt)
         if not (np.isfinite(q1).all() and np.isfinite(p1).all() and np.isfinite(s1).all()):
             return None
 
@@ -394,35 +393,7 @@ class RPMASHBADynamics(RPMASHDynamics):
         dtheta = self.dt * max(float(np.linalg.norm(w0)), float(np.linalg.norm(w1)))
         if sz1 <= 0.0 or sz_mid <= 0.0 or min(sz0, sz1, sz_mid) <= max(1e-4, dtheta):
             return None
-
-        if self.integrator_name != "symplectic":
-            e1 = self._ring_energy(q1, p1, active, v1)
-            if not np.isfinite(e1):
-                return None
-            tol_e = self.atol + self.rtol * max(1.0, abs(e0))
-            df = f1 - f0
-            err_q = (self.dt * self.dt / 12.0) * float(np.max(np.abs(df / self.masses[None, :, None])))
-            tol_q = self.atol + self.rtol * max(float(np.max(np.abs(trial.q))), float(np.max(np.abs(q1))))
-            err_s_comm = float(np.linalg.norm(s1 - s_trap))
-            tol_s = 0.25 * (self.atol + self.rtol)
-            if prev_derivs is not None and prev_derivs[0] == active:
-                f_prev, w_prev = prev_derivs[1], prev_derivs[2]
-                err_p = (self.dt / 12.0) * float(np.max(np.abs(f1 - 2.0 * f0 + f_prev)))
-                err_w = (self.dt / 12.0) * float(np.linalg.norm(w1 - 2.0 * w0 + w_prev))
-            else:
-                err_p = (self.dt / 6.0) * float(np.max(np.abs(df)))
-                dw = 0.5 * self.dt * float(np.linalg.norm(w1 - w0))
-                err_w = dw * dw
-            tol_p = self.atol + self.rtol * max(float(np.max(np.abs(trial.p))), float(np.max(np.abs(p1))))
-            if (abs(e1 - e0) > tol_e or err_q > tol_q or err_s_comm > tol_s
-                    or err_p > tol_p or err_w > tol_s):
-                if dtheta <= 0.25 and min(sz0, sz1, sz_mid) > max(1e-4, 2.0 * dtheta):
-                    y4 = self._try_yoshida_step(trial, v0, f0, w0, e0, sz0)
-                    if y4 is not None:
-                        self._prefer_yoshida = True
-                        return y4
-                return None
-        return q1, p1, s1, (v1, v1), (active, f0, w0)
+        return q1, p1, s1, (v1, v1)
 
     def energy(self, state):
         """Finite sum-bead energy; a nonrepresentable result fails explicitly."""

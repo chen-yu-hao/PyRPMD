@@ -323,8 +323,16 @@ def _engines(config, system, potential, options, rng):
         if native_opt == "auto":
             native_opt = None
         backend_opt = loop.get("loop_backend", "auto")
+        wants_native = (
+            backend_opt == "native"
+            or native_opt is True
+            or native_opt == "required"
+        )
         shared["potential"] = _EndpointForceCache(shared["potential"])
-        shared.update(native=native_opt, loop_backend=backend_opt)
+        if wants_native or int(config["beads"]) > 1:
+            shared.update(native=native_opt, loop_backend=backend_opt)
+        else:
+            shared.update(native=False, loop_backend="python")
     else:
         shared["potential"] = _EndpointForceCache(shared["potential"])
         shared.update(native=False, loop_backend="python")

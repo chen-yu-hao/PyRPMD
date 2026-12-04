@@ -166,7 +166,31 @@ def resolve_sampling(d, runtime, *, selected, materials, native_pimd):
                     live_dev = getattr(inner, "device", None)
                 if live_dev is not None:
                     default_device = str(live_dev)
-            sampling.setdefault("device", default_device if isinstance(default_device, str) else "cpu")
+            if isinstance(default_device, str) and default_device.strip().lower() == "auto":
+                try:
+                    import torch as _torch
+
+                    default_device = "cuda" if _torch.cuda.is_available() else "cpu"
+                except ImportError:
+                    default_device = "cpu"
+            resolved_samp_dev = sampling.get("device", default_device if isinstance(default_device, str) else "cpu")
+            if isinstance(resolved_samp_dev, str) and resolved_samp_dev.strip().lower() == "auto":
+                try:
+                    import torch as _torch
+
+                    resolved_samp_dev = "cuda" if _torch.cuda.is_available() else "cpu"
+                except ImportError:
+                    resolved_samp_dev = "cpu"
+            sampling["device"] = resolved_samp_dev
+            if (
+                isinstance(potential_spec, dict)
+                and potential_spec.get("provider", potential_spec.get("type")) == "torch"
+                and (
+                    "device" not in potential_spec
+                    or (isinstance(potential_spec.get("device"), str) and potential_spec["device"].strip().lower() == "auto")
+                )
+            ):
+                potential_spec["device"] = sampling["device"]
             sampling.setdefault("normal_mode_layout", "rfft")
         if native_pimd and sampling["thermostat"] == "nhc" and sampler is not None:
             from .workflows.native_pimd import sampling_splitting

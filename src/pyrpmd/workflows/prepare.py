@@ -80,6 +80,35 @@ def _potential_values(provider, q):
     return float(r.energy[0]), np.array(r.forces[0], dtype=float, copy=True)
 
 
+def _can_batch_independent_frames(potential):
+    """Return True when stacking arbitrary independent frames into one evaluate() call is safe."""
+    from collections.abc import Mapping
+
+    meta = getattr(potential, "metadata", None)
+    if isinstance(meta, Mapping):
+        caps = meta.get("capabilities", {})
+        caps = caps if isinstance(caps, Mapping) else {}
+        if (
+            meta.get("batch_independent") is False
+            or meta.get("trajectory_batch_safe") is False
+            or any(
+                src.get(key) is True
+                for src in (meta, caps)
+                for key in (
+                    "stateful",
+                    "history_dependent",
+                    "time_dependent",
+                    "coupled_frames",
+                    "ring_polymer_coupled",
+                )
+            )
+        ):
+            return False
+    if getattr(potential, "batched", None) is False or getattr(potential, "_resolved_batched", None) is False:
+        return False
+    return True
+
+
 def _potential_batch(provider, coords):
     """Evaluate a batch of geometries in one PES call, copying outputs immediately."""
     from ..potentials import as_potential
@@ -87,10 +116,22 @@ def _potential_batch(provider, coords):
 
     wrapped = as_potential(provider)
     batch = coordinates(np.asarray(coords, dtype=float))
+    if len(batch) > 1 and not _can_batch_independent_frames(wrapped):
+        energies = np.empty(len(batch), dtype=float)
+        forces = np.empty_like(batch)
+        for idx in range(len(batch)):
+            energies[idx], forces[idx] = _potential_values(wrapped, batch[idx])
+        return energies, forces
     try:
         r = evaluate_checked(wrapped, batch)
         return np.array(r.energy, dtype=float, copy=True), np.array(r.forces, dtype=float, copy=True)
     except PotentialError as error:
+        if len(batch) > 1 and "shape mismatch" in str(error):
+            energies = np.empty(len(batch), dtype=float)
+            forces = np.empty_like(batch)
+            for idx in range(len(batch)):
+                energies[idx], forces[idx] = _potential_values(wrapped, batch[idx])
+            return energies, forces
         raise ValueError(f"PES failed during transition-state preparation: {error}") from error
     except (ValueError, TypeError):
         if len(batch) <= 1:
@@ -109,7 +150,8 @@ def numerical_hessian(provider, geometry, step=1e-4):
     q = coordinates(np.asarray(geometry)[None])[0]
     if isinstance(step, (bool, np.bool_)) or not np.isscalar(step) or not np.isfinite(step) or step <= 0:
         raise ValueError("Hessian displacement must be positive and finite")
-    analytic = getattr(provider, "hessian", None)
+    wrapped = as_potential(provider)
+    analytic = getattr(wrapped, "hessian", getattr(provider, "hessian", None))
     if callable(analytic):
         n = len(q)
         raw = np.asarray(analytic(q[None]))
@@ -125,7 +167,6 @@ def numerical_hessian(provider, geometry, step=1e-4):
         if not np.allclose(mat, mat.T, rtol=1e-8, atol=1e-12):
             raise ValueError("potential.hessian returned a nonsymmetric matrix")
         return 0.5 * (mat + mat.T)
-    wrapped = as_potential(provider)
     flat = q.ravel()
     dim = flat.size
     batch = np.broadcast_to(flat, (2 * dim, dim)).copy()

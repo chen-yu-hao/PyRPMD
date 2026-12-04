@@ -164,7 +164,7 @@ _DIABATIC_PYTHON_FIELDS = frozenset((
 
 
 def _diabatic_python_model(raw, base_directory, system_spec):
-    from .io import file_sha256, jsonable
+    from .io import file_sha256, jsonable, split_plugin_reference
     from .nonadiabatic import validate_diabatic_result
     from .nonadiabatic_registry import _diabatic_python_from_dict
     from .potentials.base import PotentialError
@@ -184,13 +184,13 @@ def _diabatic_python_model(raw, base_directory, system_spec):
         raise _error("diabatic_python model requires exactly one of factory or function")
     key = "factory" if "factory" in cfg else "function"
     target = cfg[key]
-    if not isinstance(target, str) or ":" not in target:
+    if not isinstance(target, str):
         raise _error(f"diabatic_python {key} must be module:callable or file.py:callable")
-    module, attr = target.rsplit(":", 1)
-    if not module.strip() or not attr.strip():
+    module, sep, attr = split_plugin_reference(target)
+    if sep != ":" or not module.strip() or not attr.strip():
         raise _error(f"diabatic_python {key} must be module:callable or file.py:callable")
     file_hash = None
-    if module.endswith(".py"):
+    if module.lower().endswith(".py"):
         path = Path(module).expanduser()
         path = (Path(base_directory) / path).resolve() if not path.is_absolute() else path.resolve()
         if not path.is_file():
@@ -264,6 +264,8 @@ def _diabatic_python_model(raw, base_directory, system_spec):
             pot.coordinates = tuple(range(3 * pot.natoms))
         if not hasattr(pot, "nstates"):
             probe_q = np.zeros((1, pot.natoms, 3), dtype=float)
+            if pot.natoms > 1:
+                probe_q[0, :, 0] = np.arange(pot.natoms, dtype=float) * 2.0
             if isinstance(system_spec, Mapping) and "positions" in system_spec:
                 try:
                     pos = np.asarray(system_spec["positions"], dtype=float)

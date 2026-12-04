@@ -6,6 +6,7 @@ minimizing that shared number would couple beads and violate this PES contract.
 """
 
 from dataclasses import dataclass
+import threading
 import numpy as np
 
 from ..geometry import validate_cell_pbc
@@ -159,8 +160,23 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
             raise ValueError("max_iterations must be a positive integer")
         self.max_iterations = int(max_iterations)
         self.metadata["electrode_approximation"] = "independent_frame_adiabatic_minimum"
-        self._warm_root = None
-        self._warm_slope = None
+        self._tls = threading.local()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state.pop("_tls", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._tls = threading.local()
+
+    def _warm_cache(self):
+        tls = getattr(self, "_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._tls = tls
+        return tls
 
     def solve(self, q):
         q = coordinates(q)
@@ -220,8 +236,9 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
             else:
                 slope = (rhi - rlo) / np.maximum(hi - lo, np.finfo(float).tiny)
             if np.all(np.isfinite(slope)) and np.all(slope > 0.0):
-                self._warm_root = number.copy()
-                self._warm_slope = slope.copy()
+                cache = self._warm_cache()
+                cache.root = number.copy()
+                cache.slope = slope.copy()
             return AdiabaticElectrodeResult(
                 pes, number.copy(), chemical_potentials, iteration,
             )
@@ -229,12 +246,15 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
         # Try warm-started local quasi-Newton bracket when a previous solve
         # succeeded with the same batch size. Failures clear the warm-start
         # cache so no stale solution is ever reused across errors.
+        cache = self._warm_cache()
+        warm_root = getattr(cache, "root", None)
+        warm_slope = getattr(cache, "slope", None)
         try:
             lo = hi = rlo = rhi = None
-            if (self._warm_root is not None and self._warm_slope is not None
-                    and len(self._warm_root) == nframes):
+            if (warm_root is not None and warm_slope is not None
+                    and len(warm_root) == nframes):
                 eps_margin = 1e-12 * width
-                n0 = np.clip(self._warm_root, lower + eps_margin, upper - eps_margin)
+                n0 = np.clip(warm_root, lower + eps_margin, upper - eps_margin)
                 res0 = evaluate_electronic(self.model, q, n0)
                 r0 = residual_of(res0)
                 tol = self.chemical_potential_tolerance_au
@@ -245,7 +265,7 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
                                          np.full(nframes, upper), np.full(nframes, 1.0))
                     # Already within tolerance; take one Newton polish step so
                     # residual reaches machine precision without extra iterations.
-                    n_pol = n0 - r0 / self._warm_slope
+                    n_pol = n0 - r0 / warm_slope
                     if np.all(np.isfinite(n_pol)) and np.all((n_pol > lower + eps_margin) & (n_pol < upper - eps_margin)):
                         res_p = evaluate_electronic(self.model, q, n_pol)
                         r_p = residual_of(res_p)
@@ -257,7 +277,7 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
                 # the midpoint (fraction ~0.5) of the safeguarded secant bracket,
                 # hitting machine precision in 1 secant update on linear models
                 # and avoiding clipping or number_tolerance collapse.
-                raw_step = -2.0 * (r0 / self._warm_slope)
+                raw_step = -2.0 * (r0 / warm_slope)
                 min_span = np.maximum(100.0 * self.number_tolerance,
                                       1e-6 * np.maximum(1.0, np.abs(n0)))
                 max_step = 0.25 * width
@@ -333,8 +353,8 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
                     raise PotentialError("electronic bracket reached number_tolerance before chemical-potential convergence")
             raise PotentialError("electronic minimization exceeded max_iterations")
         except BaseException:
-            self._warm_root = None
-            self._warm_slope = None
+            cache.root = None
+            cache.slope = None
             raise
 
     def evaluate(self, q):

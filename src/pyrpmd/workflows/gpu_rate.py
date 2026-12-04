@@ -41,6 +41,10 @@ def _seed(config, *parts):
 
 
 def _engine(provider, config, system, *, seed, bias=None, warmup_frames=None):
+    if getattr(system, "fixed_atoms", ()):
+        raise ValueError(
+            "sampling.engine='torch' rate workflow currently requires all atoms mobile (fixed_atoms is unsupported)"
+        )
     sampling = config.get("sampling", {})
     pot_spec = config.get("potential", {})
     default_device = (
@@ -49,6 +53,13 @@ def _engine(provider, config, system, *, seed, bias=None, warmup_frames=None):
         else getattr(provider, "device", "cpu")
     )
     device = sampling.get("device", default_device)
+    if isinstance(device, str) and device.strip().lower() == "auto":
+        inferred = getattr(provider, "device", None)
+        device = (
+            str(inferred)
+            if inferred is not None and str(inferred).strip().lower() != "auto"
+            else ("cuda" if torch.cuda.is_available() else "cpu")
+        )
     layout = sampling.get("normal_mode_layout", "rfft")
     potential = make_workflow_torch_pes(provider, device=device)
     scheme = config.get("dynamics", {}).get("integrator", "cayley-bcb")
@@ -567,7 +578,7 @@ def sample_window_batch(tasks):
 
 def _surface_engine(task, *, seed, warmup_frames=None):
     surface = rate_coordinate(task["config"], task["system"]).dividing_surface(task["xi_star"])
-    tensor_surface = TorchRateSurface(surface)
+    tensor_surface = torch_cv_from_cpu(surface)
     provider = make_potential(task["config"]["potential"], task["system"])
     _, engine = _engine(provider, task["config"], task["system"], seed=seed,
                         warmup_frames=warmup_frames)
@@ -575,7 +586,7 @@ def _surface_engine(task, *, seed, warmup_frames=None):
 
 
 @torch.no_grad()
-def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=None):
+def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=None, tolerance=1e-10):
     q, p = state.q.clone(), state.p.clone()
     mass = engine._masses[None, :, None]
     dt = engine.dt
@@ -603,11 +614,12 @@ def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=
         if not (torch.isfinite(value).all() & torch.isfinite(grad).all()
                 & torch.isfinite(derivative).all() & (torch.abs(derivative) > 1e-30).all()).item():
             raise FloatingPointError("nonfinite GPU centroid RATTLE derivative or residual")
-        delta = -value / derivative
+        active = torch.abs(value) >= tolerance
+        if not bool(active.any().item()):
+            break
+        delta = torch.where(active, -value / derivative, torch.zeros_like(value))
         lam = lam + delta
         q = free + lam[:, None, None, None] * direction[:, None]
-        if torch.max(torch.abs(value)).item() < 1e-10:
-            break
     else:
         raise RuntimeError("GPU centroid RATTLE failed to converge")
     p = p + lam[:, None, None, None] / dt * g0[:, None]
@@ -634,7 +646,7 @@ def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=
 @torch.no_grad()
 def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
                        cached_force=None, cached_grad=None, max_newton_iters=3,
-                       refresh_momenta=None, return_batch=False):
+                       refresh_momenta=None, return_batch=False, tolerance=1e-10):
     """Device-resident multi-step centroid RATTLE block with FSAL force reuse.
 
     Supports arbitrary batch size ``B`` (``state.q[B,P,N,3]``), centroid-only
@@ -697,7 +709,7 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
 
         q = q + lam[:, None, None, None] * direction[:, None]
         val_end, grad_end, end_ok = surface._evaluate_centroid_with_valid(q.mean(dim=1))
-        step_conv = end_ok.all() & (torch.abs(val_end) < 1e-10).all()
+        step_conv = end_ok.all() & (torch.abs(val_end) < tolerance).all()
         # Distinguish finite >max_newton_iters non-convergence (which should
         # trigger the 50-iter retry even if later fast steps drift off-surface)
         # from a PES/state NaN while still on the surface.
@@ -748,7 +760,8 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
                     else:
                         state.p.copy_(torch.where(lane_mask[:, None, None, None], p_ref, state.p))
                 _, f_cur, g_cur = _constrained_step(
-                    state, engine, surface, cached_force=f_cur, cached_grad=g_cur
+                    state, engine, surface, cached_force=f_cur, cached_grad=g_cur,
+                    tolerance=tolerance,
                 )
                 if local_step in observe_offsets:
                     obs_q.append(state.q.clone() if return_batch else state.q[0].clone())
@@ -781,20 +794,29 @@ def _parent_identity(task):
 
 def parent_task(task):
     """GPU constrained parent chain used by the rate recrossing stage."""
+    from .rate_constraints import project_momenta, project_positions
     from .rate_recrossing import _parent_thermostat
     config, system = task["config"], task["system"]
     options = task["options"]
+    tol = float(options.get("constraint_tolerance", 1e-10))
     chain = int(task["chain"])
     checkpoint = Path(task["output"]) / "checkpoints" / f"parent_{chain:04d}.npz"
     identity = _parent_identity(task)
-    provider, engine, surface, _ = _surface_engine(task, seed=_seed(config, 211, chain),
-                                                   warmup_frames=config["beads"])
+    provider, engine, surface, cpu_surface = _surface_engine(task, seed=_seed(config, 211, chain),
+                                                             warmup_frames=config["beads"])
     try:
         saved = _read_checkpoint(checkpoint, identity)
         rng = np.random.default_rng(_seed(config, 211, chain, 991))
         if saved is None:
-            q = np.asarray(task["initial_q"], dtype=np.float64)
+            q = project_positions(
+                np.asarray(task["initial_q"], dtype=np.float64),
+                cpu_surface,
+                system.masses,
+                tolerance=tol,
+            )
             state = TorchState.from_arrays(q[None], engine.sample_momenta(), device=engine.device)
+            p0_np = project_momenta(state.p[0].detach().cpu().numpy().copy(), q, cpu_surface, system.masses)
+            state.p.copy_(torch.as_tensor(p0_np[None], dtype=state.p.dtype, device=state.p.device))
             snapshots, elapsed = [], 0
         else:
             state = TorchState.from_arrays(saved["q"], saved["p"], device=engine.device,
@@ -836,6 +858,7 @@ def parent_task(task):
                     cached_force=cached_force,
                     cached_grad=cached_grad,
                     refresh_momenta=refresh_momenta or None,
+                    tolerance=tol,
                 )
             except BaseException:
                 rng.bit_generator.state = rng_state0
@@ -908,7 +931,7 @@ def parent_task_batch(tasks):
     config, system = tasks[0]["config"], tasks[0]["system"]
     options = tasks[0]["options"]
     target = options["equilibration_steps"] + options["parent_samples"] * options["parent_interval_steps"]
-    provider, engine, surface, _ = _surface_engine(
+    provider, engine, surface, cpu_surface = _surface_engine(
         tasks[0], seed=_seed(config, 211, int(tasks[0]["chain"])),
         warmup_frames=len(tasks) * config["beads"],
     )
@@ -924,9 +947,19 @@ def parent_task_batch(tasks):
             gen = torch.Generator(device=engine.device).manual_seed(_seed(config, 211, chain))
             clock = AndersenSchedule(*_parent_thermostat(config))
             if saved is None:
-                q_arr = np.asarray(task["initial_q"], dtype=np.float64)
+                from .rate_constraints import project_momenta, project_positions
+
+                tol_chain = float(options.get("constraint_tolerance", 1e-10))
+                q_arr = project_positions(
+                    np.asarray(task["initial_q"], dtype=np.float64),
+                    cpu_surface,
+                    system.masses,
+                    tolerance=tol_chain,
+                )
                 p_t = torch.randn((1, config["beads"], system.natoms, 3), dtype=torch.float64,
                                   device=engine.device, generator=gen) * engine._sigma
+                p_proj = project_momenta(p_t[0].detach().cpu().numpy().copy(), q_arr, cpu_surface, system.masses)
+                p_t = torch.as_tensor(p_proj[None], dtype=torch.float64, device=engine.device)
                 q_t = torch.as_tensor(q_arr[None], dtype=torch.float64, device=engine.device)
                 step0, time0, elapsed = 0, 0.0, 0
                 snapshots = []
@@ -1012,6 +1045,7 @@ def parent_task_batch(tasks):
                         cached_grad=cached_grad,
                         refresh_momenta=refresh_momenta or None,
                         return_batch=True,
+                        tolerance=float(options.get("constraint_tolerance", 1e-10)),
                     )
                 except BaseException:
                     for e, (r_s, g_s, d_s) in zip(group, saved_states):

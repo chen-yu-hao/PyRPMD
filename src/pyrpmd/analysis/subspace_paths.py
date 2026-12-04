@@ -123,9 +123,9 @@ def refine_saddle(gradient: Callable[[np.ndarray], np.ndarray], x0: Any, masses:
         if length > trust_radius:
             step *= trust_radius / length
         x = x + (basis @ (vectors @ step)) / sqrt_m
-    negative = int(np.count_nonzero(values < 0))
+    negative = int(np.count_nonzero(values < -1e-10))
     record.update(negative_modes=negative, saddle=bool(record["converged"] and negative == 1),
-                  imaginary_frequency=float(np.sqrt(-values[0])) if values[0] < 0 else None,
+                  imaginary_frequency=float(np.sqrt(-values[0])) if values[0] < -1e-10 else None,
                   lowest_curvature=float(values[0]))
     record["mode"] = (basis @ vectors[:, 0]).tolist()
     return x, record
@@ -148,18 +148,18 @@ def mep_core(run: Any, options: Mapping[str, Any]) -> tuple[np.ndarray, dict]:
                                    rigid_body=getattr(run, "rigid_body", True), trust_radius=0.5 * step,
                                    gradient_tolerance=float(options.get("ts_gradient_tolerance", 1e-5)),
                                    displacement=float(options.get("hessian_displacement", 5e-3)))
-    if not record["saddle"]:
+    moved = float(np.linalg.norm((saddle - np.asarray(run.system.geometry, dtype=float).ravel()) * sqrt_m))
+    if not record["saddle"] or moved > max(10.0 * step, 100.0):
         raise ValueError(
             "path.source = 'mep' needs a first-order saddle near the transition-state geometry of the rate run; "
-            f"refinement ended with {record['negative_modes']} negative curvature(s) and largest gradient "
-            f"{record['gradient_max']:.3g} Eh/bohr after {record['iterations']} iterations")
+            f"refinement ended with {record['negative_modes']} negative curvature(s), shift {moved:.3g}, "
+            f"and largest gradient {record['gradient_max']:.3g} Eh/bohr after {record['iterations']} iterations")
     mode = np.asarray(record.pop("mode"))
     ends = [saddle - displacement * mode / sqrt_m, saddle + displacement * mode / sqrt_m]
     values = [run.xi_value_gradient(end)[0] for end in ends]
     if values[0] > values[1]:
         ends = ends[::-1]
     core = np.vstack([ends[0], saddle, ends[1]])
-    moved = float(np.linalg.norm((saddle - np.asarray(run.system.geometry, dtype=float).ravel()) * sqrt_m))
     record.update(displacement=displacement, saddle_shift_mass_weighted=moved,
                   saddle_energy=float(run.energy(saddle)), saddle_xi=float(run.xi_value_gradient(saddle)[0]),
                   xi_of_ends=sorted(float(v) for v in values))

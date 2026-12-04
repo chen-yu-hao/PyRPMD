@@ -148,9 +148,8 @@ class RPMASHDynamics:
         self._fsal_cache = None
         self._step_eval_cache = None
         self._can_fsal = _is_stateless_diabatic(self.potential)
-        self._batch_ok = getattr(self.potential, "metadata", {}).get("batch_independent") is not False
+        self._batch_ok = (getattr(self.potential, "metadata", None) or {}).get("batch_independent") is not False
         self._yoshida_plans = None
-        self._prefer_yoshida = False
 
     def _check_parameters(self):
         if ((self.beta, self.dt, self.nbeads, self.nstates, self.rtol, self.atol, self.max_step,
@@ -453,9 +452,9 @@ class RPMASHDynamics:
             return None
         if (dt * dt / 12.0) * (df_max / float(np.min(self.masses))) * rel2 > 0.1 * tol_q:
             return None
-        return q, p, s, (b1, c1), (active, f0, h0)
+        return q, p, s, (b1, c1)
 
-    def _try_symplectic_step(self, trial, prev_derivs):
+    def _try_symplectic_step(self, trial):
         if self.integrator_name != "symplectic" and self.dt > 4.0 * self.max_step + 1e-15:
             return None
         active = trial.active_surface
@@ -469,12 +468,8 @@ class RPMASHDynamics:
         h0 = c0[1][0]
         e0 = self._ring_energy(trial.q, trial.p, active, b0)
 
-        if self._prefer_yoshida and self.integrator_name != "symplectic":
-            y4 = self._try_yoshida_step(trial, b0, c0, f0, h0, e0, sz0)
-            if y4 is not None:
-                return y4
-            self._prefer_yoshida = False
-            return None
+        if self.integrator_name != "symplectic":
+            return self._try_yoshida_step(trial, b0, c0, f0, h0, e0, sz0)
 
         q1 = trial.q.copy()
         p1 = trial.p + 0.5 * self.dt * f0
@@ -486,7 +481,6 @@ class RPMASHDynamics:
 
         s_mid = _rodrigues_rotate(s0, 2.0 * h0, 0.5 * self.dt)
         s1 = _rodrigues_rotate(s_mid, 2.0 * h1, 0.5 * self.dt)
-        s_trap = _rodrigues_rotate(s0, h0 + h1, self.dt)
         if not (np.isfinite(q1).all() and np.isfinite(p1).all() and np.isfinite(s1).all()):
             return None
 
@@ -497,33 +491,7 @@ class RPMASHDynamics:
         dtheta = 2.0 * self.dt * max(float(c0[2][0]), float(c1[2][0])) + float(np.arccos(axis_dot))
         if sz1 <= 0.0 or sz_mid <= 0.0 or min(sz0, sz1, sz_mid) <= max(1e-4, dtheta):
             return None
-
-        if self.integrator_name != "symplectic":
-            e1 = self._ring_energy(q1, p1, active, b1)
-            de = abs(e1 - e0)
-            tol_e = self.atol + self.rtol * max(1.0, abs(e0))
-            df = f1 - f0
-            err_q = (self.dt * self.dt / 12.0) * float(np.max(np.abs(df / self.masses[None, :, None])))
-            tol_q = self.atol + self.rtol * max(float(np.max(np.abs(trial.q))), float(np.max(np.abs(q1))))
-            err_s_comm = float(np.linalg.norm(s1 - s_trap))
-            tol_s = 0.25 * (self.atol + self.rtol)
-            if prev_derivs is not None and prev_derivs[0] == active:
-                f_prev, h_prev = prev_derivs[1], prev_derivs[2]
-                err_p = (self.dt / 12.0) * float(np.max(np.abs(f1 - 2.0 * f0 + f_prev)))
-                err_h = (self.dt / 6.0) * float(np.linalg.norm(h1 - 2.0 * h0 + h_prev))
-            else:
-                err_p = (self.dt / 6.0) * float(np.max(np.abs(df)))
-                dh = self.dt * float(np.linalg.norm(h1 - h0))
-                err_h = dh * dh
-            tol_p = self.atol + self.rtol * max(float(np.max(np.abs(trial.p))), float(np.max(np.abs(p1))))
-            if de > tol_e or err_q > tol_q or err_s_comm > tol_s or err_p > tol_p or err_h > tol_s:
-                if dtheta <= 0.25 and min(sz0, sz1, sz_mid) > max(1e-4, 2.0 * dtheta):
-                    y4 = self._try_yoshida_step(trial, b0, c0, f0, h0, e0, sz0)
-                    if y4 is not None:
-                        self._prefer_yoshida = True
-                        return y4
-                return None
-        return q1, p1, s1, (b1, c1), (active, f0, h0)
+        return q1, p1, s1, (b1, c1)
 
     def _can_cache_electronic(self):
         return (
@@ -537,25 +505,22 @@ class RPMASHDynamics:
         can_cache = self._can_cache_electronic()
         self._in_step = True
         self._step_eval_cache = None
-        prev_derivs = None
         try:
             cache = self._fsal_cache if can_cache else None
             if (cache is not None and cache[0] == id(self.potential)
                     and isinstance(state, State) and isinstance(state.q, np.ndarray)
                     and cache[1].shape == state.q.shape and np.array_equal(state.q, cache[1])):
                 self._step_eval_cache = (cache[1], cache[2], cache[3])
-                prev_derivs = cache[4]
             self._check(state)
             trial = state.copy()
             try:
-                symp = self._try_symplectic_step(trial, prev_derivs)
+                symp = self._try_symplectic_step(trial)
             except PotentialError:
                 if self.integrator_name == "symplectic":
                     raise
-                self._prefer_yoshida = False
                 symp = None
             if symp is not None:
-                q, p, spin, end_vals, next_derivs = symp
+                q, p, spin, end_vals = symp
                 events = []
                 self._step_eval_cache = (q.copy(), end_vals[0], end_vals[1])
             else:
@@ -584,7 +549,6 @@ class RPMASHDynamics:
                         trial.active_surface = hop.target
                     events.append(hop)
                 q, p, spin = self._unpack(y)
-                next_derivs = None
             trial.q[:], trial.p[:], trial.spin[:] = q, p, spin
             trial.step += 1
             trial.time += self.dt
@@ -603,7 +567,7 @@ class RPMASHDynamics:
         self.last_hop = events[-1] if events else None
         if (can_cache and end_cache is not None
                 and end_cache[0].shape == state.q.shape and np.array_equal(state.q, end_cache[0])):
-            self._fsal_cache = (id(self.potential), state.q.copy(), end_cache[1], end_cache[2], next_derivs)
+            self._fsal_cache = (id(self.potential), state.q.copy(), end_cache[1], end_cache[2])
         else:
             self._fsal_cache = None
         return state

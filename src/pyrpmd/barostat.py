@@ -70,8 +70,11 @@ def _copy_stats(stats):
 
 def _is_stateless_potential(potential):
     seen = set()
-    cur = potential
-    while cur is not None and id(cur) not in seen:
+    stack = [potential]
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
         seen.add(id(cur))
         meta = getattr(cur, "metadata", None)
         if isinstance(meta, Mapping):
@@ -80,7 +83,14 @@ def _is_stateless_potential(potential):
             if any(src.get(key) is True for src in (meta, caps)
                    for key in ("stateful", "history_dependent", "time_dependent")):
                 return False
-        cur = getattr(cur, "potential", None)
+        for attr in ("potential", "base_potential", "_potential", "fast"):
+            child = getattr(cur, attr, None)
+            if child is not None:
+                stack.append(child)
+        slow = getattr(cur, "slow", None)
+        if isinstance(slow, (list, tuple)):
+            for term in slow:
+                stack.append(getattr(term, "potential", term))
     return True
 
 
@@ -168,9 +178,11 @@ class BZPBarostat:
 
     def _evaluate(self, q):
         eval_fn = getattr(self.potential, "evaluate", None)
+        pot_cell = getattr(self.potential, "cell", self._cell)
         cache = self._eval_cache
         if (cache is not None and cache[2] == eval_fn
                 and np.array_equal(self._cell, cache[1])
+                and (pot_cell is None or np.array_equal(pot_cell, cache[1]))
                 and np.array_equal(q, cache[0])):
             return cache[3]
         result = evaluate_checked(self.potential, q)

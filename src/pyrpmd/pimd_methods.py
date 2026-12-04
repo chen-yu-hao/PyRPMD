@@ -34,17 +34,45 @@ def _fast_logsumexp(a):
         return m + math.log(float(np.sum(np.exp(arr - m))))
 
 
+def _propagate_statefulness(target_meta, source_potential):
+    from collections.abc import Mapping
+
+    src_meta = getattr(source_potential, "metadata", None)
+    if not isinstance(src_meta, Mapping):
+        return
+    for key in ("stateful", "history_dependent", "time_dependent", "reuse_across_tasks"):
+        if key in src_meta:
+            target_meta[key] = src_meta[key]
+    caps = src_meta.get("capabilities")
+    if isinstance(caps, Mapping):
+        merged_caps = dict(target_meta.get("capabilities", {})) if isinstance(target_meta.get("capabilities"), Mapping) else {}
+        for key in ("stateful", "history_dependent", "time_dependent"):
+            if key in caps:
+                merged_caps[key] = caps[key]
+        if merged_caps:
+            target_meta["capabilities"] = merged_caps
+
+
 def _batch_independent_potential(potential):
+    from collections.abc import Mapping
+
     meta = getattr(potential, "metadata", None)
-    if not isinstance(meta, dict):
-        return True
+    if not isinstance(meta, Mapping):
+        return False
+    caps = meta.get("capabilities", {})
+    caps = caps if isinstance(caps, Mapping) else {}
     if (meta.get("batch_independent") is False
+            or meta.get("trajectory_batch_safe") is False
             or meta.get("coupled_frames") is True
             or meta.get("ring_polymer_coupled") is True
-            or meta.get("stateful") is True
-            or meta.get("capabilities", {}).get("stateful") is True):
+            or any(src.get(key) is True for src in (meta, caps)
+                   for key in ("stateful", "history_dependent", "time_dependent"))):
         return False
-    return True
+    if getattr(potential, "batched", None) is False or getattr(potential, "_resolved_batched", None) is False:
+        return False
+    if meta.get("batch_independent") is True or meta.get("trajectory_batch_safe") is True:
+        return True
+    return meta.get("provider") in ("free", "harmonic", "morse_pair", "double_well", "periodic_cosine")
 
 
 def _ring_terms(q, masses, beta):
@@ -72,6 +100,7 @@ class _SamplingPotential(Potential):
             "energy_convention": "sum_beads_beta_over_P_sampling_action",
             "thread_safety": "context_serial",
         }
+        _propagate_statefulness(self.metadata, self.potential)
 
     def _q(self, positions):
         q = coordinates(positions)

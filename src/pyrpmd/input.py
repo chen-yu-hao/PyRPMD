@@ -89,8 +89,10 @@ _MODEL_PATH_PROVIDERS = frozenset(
 
 
 def _resolve_cli_plugin_ref(target):
-    module, sep, attr = target.partition(":")
-    if sep and module.endswith((".py", ".so")):
+    from .io import _PLUGIN_FILE_SUFFIXES, split_plugin_reference
+
+    module, sep, attr = split_plugin_reference(target)
+    if sep and module.lower().endswith(_PLUGIN_FILE_SUFFIXES):
         return f"{Path(module).resolve()}{sep}{attr}"
     return target
 
@@ -200,13 +202,16 @@ def parse_pes_cli_spec(
                     use_factory = use_factory or prefix_factory
                     raw = rest
 
+            from .io import split_plugin_reference
+
+            _, plugin_sep, _ = split_plugin_reference(raw)
             if resolved_provider is None:
                 suffix = Path(raw).suffix.lower()
                 if raw in _BUILTIN_MODELS:
                     resolved_provider = "builtin"
-                elif suffix in (".pt", ".pth", ".ts"):
+                elif suffix in (".pt", ".pth", ".ts") and not plugin_sep:
                     resolved_provider = "torch"
-                elif ":" in raw and not (len(raw) >= 2 and raw[1] == ":" and raw[0].isalpha() and ("\\" in raw or "/" in raw)):
+                elif plugin_sep:
                     resolved_provider = "python"
                 elif Path(raw).is_dir() and (Path(raw) / "model.json").is_file():
                     resolved_provider = "jaxpip"
@@ -234,10 +239,33 @@ def parse_pes_cli_spec(
                 spec = {"provider": "builtin", "model": raw}
             elif resolved_provider == "python":
                 ref = _resolve_cli_plugin_ref(raw)
-                key = "factory" if (use_factory or parsed_params) else "function"
+                use_as_factory = bool(use_factory or parsed_params)
+                if not use_as_factory:
+                    try:
+                        import inspect as _inspect
+                        from .potentials.python import import_object as _import_obj
+
+                        _target_obj = _import_obj(ref)
+                        if callable(_target_obj) and not isinstance(_target_obj, type):
+                            _sig = _inspect.signature(_target_obj)
+                            if not any(
+                                p.default is _inspect.Parameter.empty
+                                and p.kind in (
+                                    _inspect.Parameter.POSITIONAL_ONLY,
+                                    _inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                                )
+                                for p in _sig.parameters.values()
+                            ) and not any(
+                                p.kind is _inspect.Parameter.VAR_POSITIONAL
+                                for p in _sig.parameters.values()
+                            ):
+                                use_as_factory = True
+                    except Exception:
+                        pass
+                key = "factory" if use_as_factory else "function"
                 spec = {"provider": "python", key: ref}
             elif resolved_provider == "torch":
-                if use_factory or (":" in raw and not Path(raw).is_file()):
+                if use_factory or (plugin_sep and not Path(raw).is_file()):
                     spec = {"provider": "torch", "factory": _resolve_cli_plugin_ref(raw)}
                 else:
                     spec = {"provider": "torch", "model": str(Path(raw).resolve())}
@@ -245,7 +273,7 @@ def parse_pes_cli_spec(
                 ref = _resolve_cli_plugin_ref(raw)
                 if use_factory:
                     spec = {"provider": "jax-dlpack", "factory": ref}
-                elif ":" in raw:
+                elif plugin_sep:
                     spec = {"provider": "jax-dlpack", "function": ref}
                 else:
                     spec = {"provider": "jax-dlpack", "model": str(Path(raw).resolve())}
@@ -268,9 +296,16 @@ def parse_pes_cli_spec(
                     )
                     spec = {"provider": resolved_provider, "model": model_val}
             elif resolved_provider == "ipi":
-                if ":" in raw and not Path(raw).exists():
+                import ntpath as _ntpath
+
+                _, _ipi_tail = _ntpath.splitdrive(raw)
+                if ":" in _ipi_tail and not Path(raw).exists():
                     host, _, port = raw.rpartition(":")
-                    spec = {"provider": "ipi", "params": {"host": host or "127.0.0.1", "port": int(port)}}
+                    try:
+                        port_num = int(port)
+                    except ValueError as error:
+                        raise InputError(f"Invalid i-PI TCP port in {raw!r}") from error
+                    spec = {"provider": "ipi", "params": {"host": host or "127.0.0.1", "port": port_num}}
                 else:
                     spec = {"provider": "ipi", "params": {"unix": raw}}
             else:
@@ -393,7 +428,12 @@ class JobSpec:
                     f"PCET supports only temperature/output overrides; {key} is not applicable to this serial model"
                 )
             if key == "pes":
-                existing = table("potential")
+                from .potentials.base import Potential
+
+                raw_existing = d.get("potential")
+                if raw_existing is not None and not isinstance(raw_existing, (Mapping, Potential)):
+                    raise InputError("potential must be a table")
+                existing = raw_existing if isinstance(raw_existing, Mapping) else {}
                 parsed = parse_pes_cli_spec(value, existing=existing)
                 if (
                     parsed.get("provider") == "cabi"

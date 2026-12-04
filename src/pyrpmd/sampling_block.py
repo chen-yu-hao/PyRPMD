@@ -244,28 +244,13 @@ def _exact_ring_energies(dynamics, energy_states, energy_potentials, count, has_
     if count <= 0:
         return np.empty(0, dtype=np.float64)
     nbeads = dynamics.nbeads
-    m4 = dynamics.masses[None, None, :, None]
-    two_m4 = 2.0 * m4
-    pref = 0.5 * (nbeads / dynamics.beta) ** 2
-    q = energy_states[:count, 0]
-    p = energy_states[:count, 1]
-    # Reduce contiguous inner frame slices via axis=1 on (count, P*N*3) so
-    # NumPy invokes the exact same pairwise summation kernel as per-frame np.sum().
-    out = np.sum(energy_potentials[:count, :nbeads], axis=1)
-    work = np.multiply(p, p)
-    np.divide(work, two_m4, out=work)
-    out += np.sum(work.reshape(count, -1), axis=1)
-    dq = np.empty_like(q)
-    if nbeads > 1:
-        np.subtract(q[:, :-1], q[:, 1:], out=dq[:, :-1])
-        np.subtract(q[:, -1], q[:, 0], out=dq[:, -1])
-    else:
-        dq.fill(0.0)
-    np.multiply(m4, dq, out=work)
-    np.multiply(work, dq, out=work)
-    out += pref * np.sum(work.reshape(count, -1), axis=1)
-    if has_bias:
-        out += energy_potentials[:count, nbeads]
+    out = np.empty(count, dtype=np.float64)
+    for idx in range(count):
+        pot_sum = float(np.sum(np.ascontiguousarray(energy_potentials[idx, :nbeads], dtype=np.float64)))
+        bias_val = float(energy_potentials[idx, nbeads]) if has_bias else None
+        out[idx] = _ring_energy_from_potential(
+            dynamics, energy_states[idx, 0], energy_states[idx, 1], pot_sum, bias_val
+        )
     return out
 
 

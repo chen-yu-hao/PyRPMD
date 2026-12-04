@@ -229,7 +229,7 @@ class AdvancedRPSHDynamics:
         self._fsal_cache = None
         self._step_cache = None
         self._can_fsal = _is_stateless_diabatic(self.potential)
-        self._batch_ok = getattr(self.potential, "metadata", {}).get("batch_independent") is not False
+        self._batch_ok = (getattr(self.potential, "metadata", None) or {}).get("batch_independent") is not False
 
     def _parameter_values(self):
         return (self.method, self.dt, self.beta, self.nbeads, self.nstates,
@@ -607,7 +607,9 @@ class AdvancedRPSHDynamics:
             return HopResult(source, target, False, False, self.rescaling, 0.)
         q_c = state.q.mean(axis=0, keepdims=True)
         sc = self._step_cache
-        if sc is not None and np.array_equal(state.q, sc[0]) and np.array_equal(q_c, sc[2]):
+        need_center = not (self.method == "ba" and self.rescaling == "bead")
+        if (sc is not None and np.array_equal(state.q, sc[0])
+                and (not need_center or (sc[3] is not None and np.array_equal(q_c, sc[2])))):
             bead_raw = sc[1]
             center = sc[3]
             if self.rescaling == "bead":
@@ -618,7 +620,7 @@ class AdvancedRPSHDynamics:
             else:
                 data = bead_raw
         else:
-            center = self._geometry(q_c, gradients=False)
+            center = self._geometry(q_c, gradients=False) if need_center else None
             reference = (state.basis_vectors if self.method == "ba" else
                          np.broadcast_to(center.vectors, (self.nbeads, self.nstates, self.nstates)))
             data = self._geometry(state.q, gradients=False,
@@ -671,7 +673,7 @@ class AdvancedRPSHDynamics:
             return
         q_c = state.q.mean(axis=0, keepdims=True)
         sc = self._step_cache
-        if sc is not None and np.array_equal(q_c, sc[2]):
+        if sc is not None and sc[3] is not None and np.array_equal(q_c, sc[2]):
             data = sc[3]
         else:
             data = self._geometry(q_c, gradients=False)
@@ -760,21 +762,31 @@ class AdvancedRPSHDynamics:
                     q_mids = (state.q[None] + (trial.q - state.q)[None] * fracs[:, None, None, None]).reshape(
                         m_sub * p_n, atoms, 3
                     )
-                    stacked = np.concatenate((trial.q, q1_c, q_mids), axis=0)
-                    e_a, u_a, g_a, d_a = self._bare(stacked)
-                    data1 = self._geometry_from_bare(
-                        trial.q, e_a[:p_n], u_a[:p_n], g_a[:p_n], d_a[:p_n], gradients=True
-                    )
-                    centroid_data1 = self._geometry_from_bare(
-                        q1_c, e_a[p_n:p_n + 1], u_a[p_n:p_n + 1], g_a[p_n:p_n + 1], d_a[p_n:p_n + 1],
-                        gradients=False,
-                    )
-                    e_m = e_a[p_n + 1:]
-                    d_m = d_a[p_n + 1:]
+                    need_c = (self.rescaling == "centroid" or self.decoherence != "none")
+                    if need_c:
+                        stacked = np.concatenate((trial.q, q1_c, q_mids), axis=0)
+                        e_a, u_a, g_a, d_a = self._bare(stacked)
+                        data1 = self._geometry_from_bare(
+                            trial.q, e_a[:p_n], u_a[:p_n], g_a[:p_n], d_a[:p_n], gradients=True
+                        )
+                        centroid_data1 = self._geometry_from_bare(
+                            q1_c, e_a[p_n:p_n + 1], u_a[p_n:p_n + 1], g_a[p_n:p_n + 1], d_a[p_n:p_n + 1],
+                            gradients=False,
+                        )
+                        off_m = p_n + 1
+                    else:
+                        stacked = np.concatenate((trial.q, q_mids), axis=0)
+                        e_a, u_a, g_a, d_a = self._bare(stacked)
+                        data1 = self._geometry_from_bare(
+                            trial.q, e_a[:p_n], u_a[:p_n], g_a[:p_n], d_a[:p_n], gradients=True
+                        )
+                        off_m = p_n
+                    e_m = e_a[off_m:]
+                    d_m = d_a[off_m:]
                     if self.dboc:
                         e_m = e_m + self._dboc_values(d_m)
                     precomputed = {
-                        "mid_beads": (e_m, u_a[p_n + 1:], d_m),
+                        "mid_beads": (e_m, u_a[off_m:], d_m),
                         "end_vectors": data1.vectors,
                     }
                 else:  # dm

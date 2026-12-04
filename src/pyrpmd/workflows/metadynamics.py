@@ -493,25 +493,45 @@ _MW_WORKER_STATE = {}
 
 
 def _close_mw_worker():
+    blas_cm = _MW_WORKER_STATE.pop("blas_cm", None)
     provider = _MW_WORKER_STATE.pop("provider", None)
     _MW_WORKER_STATE.clear()
-    if provider is not None and hasattr(provider, "close"):
-        provider.close()
+    try:
+        if provider is not None and hasattr(provider, "close"):
+            provider.close()
+    finally:
+        if blas_cm is not None:
+            blas_cm.__exit__(None, None, None)
 
 
 def _init_mw_worker(config, system, output):
+    from multiprocessing.util import Finalize
+    from ..parallel.execution import _blas_thread_limit
+
     _close_mw_worker()
-    cv, _, options = resolve_metadynamics(config, system)
-    provider = make_task_potential(config["potential"], system)
-    thermostat = config["sampling"].get("thermostat", "andersen")
-    sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
-    walls = resolve_walls(config, system)
-    metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
-              if options["measure"] == "rate_flux" else None)
+    blas_cm = _blas_thread_limit()
+    blas_cm.__enter__()
+    provider = None
+    try:
+        cv, _, options = resolve_metadynamics(config, system)
+        provider = make_task_potential(config["potential"], system)
+        thermostat = config["sampling"].get("thermostat", "andersen")
+        sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
+        walls = resolve_walls(config, system)
+        metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
+                  if options["measure"] == "rate_flux" else None)
+    except BaseException:
+        try:
+            if provider is not None and hasattr(provider, "close"):
+                provider.close()
+        finally:
+            blas_cm.__exit__(None, None, None)
+        raise
     _MW_WORKER_STATE.update(
         config=config,
         system=system,
         output=str(output),
+        blas_cm=blas_cm,
         cv=cv,
         options=options,
         provider=provider,
@@ -523,6 +543,7 @@ def _init_mw_worker(config, system, output):
         chains_by_replica={},
         global_hills=[],
     )
+    Finalize(None, _close_mw_worker, exitpriority=10)
     atexit.register(_close_mw_worker)
 
 
@@ -727,14 +748,19 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
         return {"streams": [None] * replicas, "hills": [], "grid_state": None, "elapsed": 0}
 
     ensemble = root_call(prepare)
+    from ..parallel.execution import _can_reuse_potential, _optional_world
+
     total = options["neq"] + options["nprod"]
     plan = execution_plan(config.get("parallel", {}))
+    world = _optional_world()
     use_persistent = (
         executor is None
         and _sample_replica is _ORIGINAL_SAMPLE_REPLICA
         and plan.backend in ("serial", "process")
+        and (world is None or world.Get_size() <= 1)
         and plan.mode == "serial"
         and plan.bead_workers == 1
+        and bool(config.get("parallel", {}).get("reuse_potentials", True))
         and ensemble["elapsed"] < total
     )
     use_pool = (
@@ -767,21 +793,26 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
                 )
             else:
                 provider = make_task_potential(config["potential"], system)
-                thermostat = config["sampling"].get("thermostat", "andersen")
-                sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
-                walls = resolve_walls(config, system)
-                metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
-                          if options["measure"] == "rate_flux" else None)
-                local_ws = {
-                    "config": config, "system": system, "output": str(output),
-                    "cv": cv, "options": options, "provider": provider,
-                    "thermostat": thermostat, "sampler": sampler,
-                    "walls": walls, "metric": metric,
-                    "dynamics_by_replica": {}, "chains_by_replica": {},
-                    "global_hills": [],
-                }
+                if not _can_reuse_potential(provider):
+                    if hasattr(provider, "close"):
+                        provider.close()
+                    use_persistent = False
+                else:
+                    thermostat = config["sampling"].get("thermostat", "andersen")
+                    sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
+                    walls = resolve_walls(config, system)
+                    metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
+                              if options["measure"] == "rate_flux" else None)
+                    local_ws = {
+                        "config": config, "system": system, "output": str(output),
+                        "cv": cv, "options": options, "provider": provider,
+                        "thermostat": thermostat, "sampler": sampler,
+                        "walls": walls, "metric": metric,
+                        "dynamics_by_replica": {}, "chains_by_replica": {},
+                        "global_hills": [],
+                    }
             sent_hills_count = 0
-            while ensemble["elapsed"] < total:
+            while use_persistent and ensemble["elapsed"] < total:
                 stop = min(total, ensemble["elapsed"] + options["block_steps"])
                 all_hills = ensemble["hills"]
                 # Process pool workers may handle any subset of replicas across blocks,
@@ -806,10 +837,10 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
                     else:
                         s = st_entry["state"]
                         state_in = (s.q, s.p, s.step, s.time)
-                        rng_st = st_entry["rng"]
-                        stats_st = st_entry["propagation"]
-                        chain_st = st_entry["thermostat_state"]
-                        op_st = st_entry.get("operator_state")
+                        rng_st = copy.deepcopy(st_entry["rng"])
+                        stats_st = copy.deepcopy(st_entry["propagation"])
+                        chain_st = copy.deepcopy(st_entry["thermostat_state"])
+                        op_st = copy.deepcopy(st_entry.get("operator_state"))
                     payloads.append((
                         walker, state_in, ensemble["elapsed"], rng_st, stats_st,
                         chain_st, op_st, delta_hills, grid_st, stop, reset_hills,
@@ -847,10 +878,10 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
                 }
         finally:
             if pool is not None:
-                pool.shutdown(wait=True)
+                pool.shutdown(wait=True, cancel_futures=True)
             if local_ws is not None and hasattr(local_ws["provider"], "close"):
                 local_ws["provider"].close()
-    else:
+    if not use_persistent:
         while ensemble["elapsed"] < total:
             stop = min(total, ensemble["elapsed"] + options["block_steps"])
             tasks = [{"config": copy.deepcopy(config), "system": system, "output": str(output),

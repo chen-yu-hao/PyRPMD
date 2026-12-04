@@ -87,8 +87,10 @@ def resolve_torch_materials(config, system):
     else:
         meta = getattr(potential, "metadata", {}) or {}
         provider = meta.get("provider", "live_python") if isinstance(meta, Mapping) else "live_python"
+    from ..potentials.torch_workflow import TENSOR_WORKFLOW_BRIDGE_PROVIDERS
+
     analytic = ("free", "harmonic", "periodic_cosine")
-    bridges = ("jaxpip", "jax-dlpack", "torch", "mace-batched", "nequip-batched", "fairchem-batched", "deepmd-batched", "metatomic", "cabi", "native")
+    bridges = TENSOR_WORKFLOW_BRIDGE_PROVIDERS
     if provider == "builtin" or provider in analytic:
         model = (potential.get("name", potential.get("model", "harmonic" if provider == "builtin" else provider))
                  if hasattr(potential, "get") else provider)
@@ -97,7 +99,21 @@ def resolve_torch_materials(config, system):
     elif provider not in (*analytic, *bridges):
         raise ValueError("Torch materials require a supported analytic, Torch or explicit batched tensor potential")
     inferred_device = _inferred_potential_device(potential)
+    if isinstance(inferred_device, str) and inferred_device.strip().lower() == "auto":
+        try:
+            import torch as _torch
+
+            inferred_device = "cuda" if _torch.cuda.is_available() else "cpu"
+        except ImportError:
+            inferred_device = "cpu"
     device = sampling.get("device", inferred_device if inferred_device is not None else "cpu")
+    if isinstance(device, str) and device.strip().lower() == "auto":
+        try:
+            import torch as _torch
+
+            device = "cuda" if _torch.cuda.is_available() else "cpu"
+        except ImportError:
+            device = "cpu"
     if not isinstance(device, str) or not _DEVICE.fullmatch(device):
         raise ValueError("sampling.device must be cpu, cuda or cuda:<index>")
     if provider in ("cabi", "native") and device == "cpu":
@@ -122,7 +138,9 @@ def resolve_torch_materials(config, system):
     # Reuse the mature schedule, transport-selection and analysis validation.
     # This local copy only selects compatible validation controls; it never
     # changes the engine or re-enters dispatch. Scientific identity is untouched.
-    legacy = copy.deepcopy(config)
+    from ..input import _copy_job_data
+
+    legacy = _copy_job_data(config)
     legacy.setdefault("dynamics", {})["integrator"] = "cayley-bcb"
     from .materials import _resolve_legacy_materials
     options = _resolve_legacy_materials(legacy, system)
@@ -138,7 +156,9 @@ def _path(output):
 
 
 def _identity(config, system):
-    physics = copy.deepcopy(config)
+    from ..input import _copy_job_data
+
+    physics = _copy_job_data(config)
     physics.pop("diffusion", None)  # All atom centroids are already recorded.
     return _fingerprint(physics, system, {
         "materials_torch": 1, "rng_policy": "seedsequence-1306-two-owned-generators",
@@ -340,7 +360,8 @@ class _FP32WorkflowPES:
         import torch
         from ..potentials.base import BackendUnavailableError
         from ..potentials.builtin import (
-            FreePotential, HarmonicPotential, PeriodicCosinePotential, _BUILTIN_EVALUATE,
+            DoubleWellPotential, FreePotential, HarmonicPotential, MorsePairPotential,
+            PeriodicCosinePotential, _BUILTIN_EVALUATE,
         )
         from ..potentials.optional import TorchPotential
         from ..potentials.torch_workflow import _TORCH_EVALUATE
@@ -360,7 +381,7 @@ class _FP32WorkflowPES:
             raise ValueError("tensor workflow cannot bind a closed provider")
         self._kind = None
         kind = type(inner)
-        if kind in (FreePotential, HarmonicPotential, PeriodicCosinePotential):
+        if kind in (FreePotential, HarmonicPotential, MorsePairPotential, DoubleWellPotential, PeriodicCosinePotential):
             if "evaluate" in inner.__dict__ or kind.evaluate is not _BUILTIN_EVALUATE[kind]:
                 raise ValueError("overridden built-in evaluator requires an explicit tensor binding")
             if kind is FreePotential:
@@ -369,6 +390,18 @@ class _FP32WorkflowPES:
                 self._kind = "harmonic"
                 self._k = torch.as_tensor(np.asarray(inner.k, dtype=np.float32), dtype=torch.float32, device=self.device)
                 self._center = torch.as_tensor(np.asarray(inner.center, dtype=np.float32), dtype=torch.float32, device=self.device)
+            elif kind is MorsePairPotential:
+                self._kind = "morse_pair"
+                self._pair = tuple(int(i) for i in inner.atoms)
+                self._depth = float(inner.depth)
+                self._alpha = float(inner.alpha)
+                self._equilibrium = float(inner.equilibrium)
+            elif kind is DoubleWellPotential:
+                self._kind = "double_well"
+                self._dw_atom = int(inner.atom)
+                self._dw_axis = int(inner.axis)
+                self._dw_height = float(inner.height)
+                self._dw_width = float(inner.width)
             else:
                 self._kind = "periodic_cosine"
                 self._height = torch.as_tensor(np.asarray(inner.height, dtype=np.float32), dtype=torch.float32, device=self.device)
@@ -389,7 +422,10 @@ class _FP32WorkflowPES:
                 raise ValueError("tensor workflow provider device declaration is inconsistent")
             if callable(getattr(inner, "as_torch_pes", None)):
                 self._kind = "bridge"
-                self._bridge = inner.as_torch_pes()
+                try:
+                    self._bridge = inner.as_torch_pes(allow_float32=True)
+                except TypeError:
+                    self._bridge = inner.as_torch_pes()
                 _check_fp32_independent(getattr(self._bridge, "metadata", None))
                 b_dev = torch.empty(0, device=torch.device(self._bridge.device)).device
                 if b_dev != self.device:
@@ -440,6 +476,26 @@ class _FP32WorkflowPES:
             diff = x - self._center
             e = 0.5 * (self._k * diff.square()).sum(dim=(1, 2))
             f = -self._k * diff
+        elif self._kind == "morse_pair":
+            i, j = self._pair
+            d = x[:, i] - x[:, j]
+            r = torch.linalg.vector_norm(d, dim=-1)
+            safe_r = torch.where(r > 1e-14, r, torch.ones_like(r))
+            exp_term = torch.exp(-self._alpha * (safe_r - self._equilibrium))
+            one_minus = 1.0 - exp_term
+            e = torch.where(r > 1e-14, self._depth * one_minus.square(), torch.full_like(r, float("nan")))
+            dv_dr = 2.0 * self._depth * self._alpha * exp_term * one_minus / safe_r
+            pair_f = -(dv_dr[:, None] * d)
+            pair_f = torch.where((r > 1e-14)[:, None], pair_f, torch.full_like(pair_f, float("nan")))
+            f = torch.zeros_like(x)
+            f[:, i] = pair_f
+            f[:, j] = -pair_f
+        elif self._kind == "double_well":
+            y = x[:, self._dw_atom, self._dw_axis] / self._dw_width
+            y2m1 = y.square() - 1.0
+            e = self._dw_height * y2m1.square()
+            f = torch.zeros_like(x)
+            f[:, self._dw_atom, self._dw_axis] = -4.0 * self._dw_height * y * y2m1 / self._dw_width
         elif self._kind == "periodic_cosine":
             selected = x if self._atoms is None else x[:, self._atoms]
             phase = (2.0 * math.pi) * (selected @ self._inverse) * self._repeats

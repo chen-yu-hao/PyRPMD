@@ -126,7 +126,7 @@ class NRPMDAuxiliaryOperator:
         else:
             from .electronic_backends import _electronic_mapping_flow_prepared
             cache_eigs = self.dynamics.electronic_backend != "torch"
-            z, change, eigs = _electronic_mapping_flow_prepared(
+            out = _electronic_mapping_flow_prepared(
                 self.state.mapping_q + 1j * self.state.mapping_p,
                 result.matrix, result.gradients, duration,
                 backend=self.dynamics.electronic_backend,
@@ -136,6 +136,7 @@ class NRPMDAuxiliaryOperator:
                 eigensystem=eigs if cache_eigs else None,
                 return_eigensystem=cache_eigs,
             )
+            z, change, eigs = out if cache_eigs else (*out, None)
             self.state.p += change
             self.state.mapping_q[:], self.state.mapping_p[:] = z.real, z.imag
         if q_key is not None:

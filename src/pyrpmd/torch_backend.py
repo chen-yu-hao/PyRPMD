@@ -991,16 +991,20 @@ class TorchDynamics:
             else:
                 result = physical
             if self.reuse_endpoint_forces and not self.potential.slow:
-                cloned_tot = self._clone_result(result)
-                cloned_phys = cloned_tot if self.bias is None else self._clone_result(physical)
-                state._set_pes_cache(
-                    potential=self.potential,
-                    bias=self.bias,
-                    physical=cloned_phys,
-                    fast_physical=cloned_phys,
-                    fast_total=cloned_tot,
-                    slow=None,
-                )
+                finite_check = [result.energy, result.forces]
+                if result.virial is not None:
+                    finite_check.append(result.virial)
+                if torch.stack([torch.isfinite(v).all() for v in finite_check]).all().item():
+                    cloned_tot = self._clone_result(result)
+                    cloned_phys = cloned_tot if self.bias is None else self._clone_result(physical)
+                    state._set_pes_cache(
+                        potential=self.potential,
+                        bias=self.bias,
+                        physical=cloned_phys,
+                        fast_physical=cloned_phys,
+                        fast_total=cloned_tot,
+                        slow=None,
+                    )
         kinetic = (state.p.square() / (2 * self._mass)).sum(dim=(1, 2, 3))
         dq = state.q - torch.roll(state.q, -1, dims=1)
         spring = 0.5 * (self.nbeads / self.beta) ** 2 * (self._mass * dq.square()).sum(dim=(1, 2, 3))

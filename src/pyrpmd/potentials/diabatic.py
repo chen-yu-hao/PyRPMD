@@ -106,24 +106,17 @@ class DiabaticPythonPotential(Potential):
         return DiabaticResult(np.stack(matrices, axis=0), np.stack(gradients, axis=0))
 
     def _raw_evaluate(self, q_scaled, shape):
-        from ..nonadiabatic import validate_diabatic_result
+        from ..nonadiabatic import DiabaticResult, validate_diabatic_result
 
         if self._batched is True:
             return validate_diabatic_result(self.fn(q_scaled), shape)
         if self._batched is False:
             return self._eval_unbatched(q_scaled, shape)
-        # Auto-detect calling convention once.
+        # Auto-detect calling convention without swallowing PotentialError on 3D outputs.
         try:
             raw = self.fn(q_scaled)
-            m, g, _, _ = _extract_diabatic_pair(raw)
+            m, _, _, _ = _extract_diabatic_pair(raw)
             m_arr = np.asarray(m)
-            if m_arr.ndim == 2 and shape[0] == 1:
-                result = self._eval_unbatched(q_scaled, shape)
-                self._batched = False
-                return result
-            result = validate_diabatic_result(raw, shape)
-            self._batched = True
-            return result
         except Exception as batched_err:
             try:
                 result = self._eval_unbatched(q_scaled, shape)
@@ -131,6 +124,23 @@ class DiabaticPythonPotential(Potential):
                 raise batched_err
             self._batched = False
             return result
+        if m_arr.ndim == 2 and shape[0] == 1:
+            natoms = shape[1]
+            single = _as_single_frame(raw, natoms)
+            validated = validate_diabatic_result(single, (1, natoms, 3))
+            self._batched = False
+            return DiabaticResult(validated.matrix.copy(), validated.gradients.copy())
+        if m_arr.ndim != 3:
+            try:
+                result = self._eval_unbatched(q_scaled, shape)
+            except Exception:
+                return validate_diabatic_result(raw, shape)
+            self._batched = False
+            return result
+        result = validate_diabatic_result(raw, shape)
+        if shape[0] > 1:
+            self._batched = True
+        return result
 
     def evaluate(self, q):
         from ..nonadiabatic import DiabaticResult

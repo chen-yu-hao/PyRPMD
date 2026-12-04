@@ -209,10 +209,18 @@ def _electronic_mapping_flow_prepared(
         g_tdtype = torch.float64 if flat_g.dtype == np.float64 else torch.complex128
         tv_in = torch.as_tensor(flat_v, dtype=v_tdtype, device=device)
         tg_in = torch.as_tensor(flat_g, dtype=g_tdtype, device=device)
+        eigs_in = None
+        if eigensystem is not None:
+            eigs_in = (
+                torch.as_tensor(eigensystem[0], dtype=torch.float64, device=device),
+                torch.as_tensor(eigensystem[1], dtype=v_tdtype, device=device),
+            )
         tz, tp, eigs = _torch_mapping_flow_core(
             tz_in, tv_in, tg_in, duration, gamma=gamma, validate=False,
-            eigensystem=eigensystem, return_eigensystem=return_eigensystem)
+            eigensystem=eigs_in, return_eigensystem=return_eigensystem)
         rotated, delta = tz.cpu().numpy(), tp.cpu().numpy()
+        if return_eigensystem and eigs is not None:
+            eigs = (eigs[0].detach().cpu().numpy(), eigs[1].detach().cpu().numpy())
     if not np.isfinite(rotated).all() or not np.isfinite(delta).all():
         raise FloatingPointError("electronic mapping flow produced nonfinite output")
     out_z = rotated.reshape(*leading, states)

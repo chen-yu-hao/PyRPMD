@@ -230,7 +230,6 @@ class MultistateMASHDynamics:
                             self.native, self.alpha, self.observable_offset)
         self._fsal_state = None
         self._can_fsal = _is_stateless_diabatic(self.potential)
-        self._prefer_yoshida = False
 
     def _check_parameters(self):
         if ((self.beta, self.dt, self.nbeads, self.nstates, self.rtol, self.atol,
@@ -541,9 +540,9 @@ class MultistateMASHDynamics:
             return None
         if (dt * dt / 12.0) * (df_max / float(np.min(self.masses))) * rel2 > 0.1 * tol_q:
             return None
-        return q, p, c, (m1, g1, e1, u1), (active, f0, m0)
+        return q, p, c, (m1, g1, e1, u1)
 
-    def _try_symplectic_step(self, trial, prev_derivs):
+    def _try_symplectic_step(self, trial):
         if self.integrator_name != "symplectic" and self.dt > 4.0 * self.max_step + 1e-15:
             return None
         active = trial.active_surface
@@ -558,12 +557,8 @@ class MultistateMASHDynamics:
         f0 = -np.einsum("i,ijac,j->ac", ua0, g0, ua0)[None]
         e_tot0 = float(e0[active] + np.sum(trial.p ** 2 / (2.0 * self.masses[None, :, None])))
 
-        if self._prefer_yoshida and self.integrator_name != "symplectic":
-            y4 = self._try_yoshida_step(trial, m0, g0, e0, u0, f0, e_tot0, margin0, pop0, other)
-            if y4 is not None:
-                return y4
-            self._prefer_yoshida = False
-            return None
+        if self.integrator_name != "symplectic":
+            return self._try_yoshida_step(trial, m0, g0, e0, u0, f0, e_tot0, margin0, pop0, other)
 
         p_half = trial.p + 0.5 * self.dt * f0
         q1 = trial.q + self.dt * (p_half / self.masses[None, :, None])
@@ -574,8 +569,6 @@ class MultistateMASHDynamics:
 
         c_mid = u0 @ (np.exp((-0.5j * self.dt) * e0) * (u0.T @ c0))
         c1 = u1 @ (np.exp((-0.5j * self.dt) * e1) * (u1.T @ c_mid))
-        em, um = np.linalg.eigh(0.5 * (m0 + m1))
-        c_trap = um @ (np.exp((-1j * self.dt) * em) * (um.T @ c0))
         if not (np.isfinite(q1).all() and np.isfinite(p1).all() and np.isfinite(c1).all()):
             return None
 
@@ -591,33 +584,7 @@ class MultistateMASHDynamics:
         dpop = float(np.max(np.abs(pop1 - pop0)))
         if min_margin <= max(1e-4, 2.0 * dpop):
             return None
-
-        if self.integrator_name != "symplectic":
-            e_tot1 = float(e1[active] + np.sum(p1 ** 2 / (2.0 * self.masses[None, :, None])))
-            tol_e = self.atol + self.rtol * max(1.0, abs(e_tot0))
-            df = f1 - f0
-            err_q = (self.dt * self.dt / 12.0) * float(np.max(np.abs(df / self.masses[None, :, None])))
-            tol_q = self.atol + self.rtol * max(float(np.max(np.abs(trial.q))), float(np.max(np.abs(q1))))
-            err_c_comm = float(np.linalg.norm(c1 - c_trap))
-            tol_c = 0.25 * (self.atol + self.rtol)
-            if prev_derivs is not None and prev_derivs[0] == active:
-                f_prev, m_prev = prev_derivs[1], prev_derivs[2]
-                err_p = (self.dt / 12.0) * float(np.max(np.abs(f1 - 2.0 * f0 + f_prev)))
-                err_m = (self.dt / 6.0) * float(np.linalg.norm(m1 - 2.0 * m0 + m_prev))
-            else:
-                err_p = (self.dt / 6.0) * float(np.max(np.abs(df)))
-                dm = self.dt * float(np.linalg.norm(m1 - m0))
-                err_m = dm * dm
-            tol_p = self.atol + self.rtol * max(float(np.max(np.abs(trial.p))), float(np.max(np.abs(p1))))
-            if (abs(e_tot1 - e_tot0) > tol_e or err_q > tol_q or err_c_comm > tol_c
-                    or err_p > tol_p or err_m > tol_c):
-                if min_margin > max(1e-4, 2.5 * dpop):
-                    y4 = self._try_yoshida_step(trial, m0, g0, e0, u0, f0, e_tot0, margin0, pop0, other)
-                    if y4 is not None:
-                        self._prefer_yoshida = True
-                        return y4
-                return None
-        return q1, p1, c1, (m1, g1, e1, u1), (active, f0, m0)
+        return q1, p1, c1, (m1, g1, e1, u1)
 
     def step(self, state):
         """Advance atomically: a failed integration leaves state and RNG intact."""
@@ -634,7 +601,6 @@ class MultistateMASHDynamics:
             and type(self)._frame is MultistateMASHDynamics._frame
             and "_frame" not in self.__dict__
         )
-        prev_derivs = None
         try:
             if can_fsal and self._fsal_state is not None:
                 fs = self._fsal_state
@@ -644,18 +610,16 @@ class MultistateMASHDynamics:
                         and fs[1].shape == state.q.shape
                         and np.array_equal(state.q, fs[1])):
                     self._frame_cache = (fs[1], fs[2])
-                    prev_derivs = fs[3]
             self._check(state)
             trial = state.copy()
             try:
-                symp = self._try_symplectic_step(trial, prev_derivs)
+                symp = self._try_symplectic_step(trial)
             except PotentialError:
                 if self.integrator_name == "symplectic":
                     raise
-                self._prefer_yoshida = False
                 symp = None
             if symp is not None:
-                q, p, coefficients, end_frame, next_derivs = symp
+                q, p, coefficients, end_frame = symp
                 hops = []
                 self._frame_cache = (q.copy(), end_frame)
             else:
@@ -694,7 +658,6 @@ class MultistateMASHDynamics:
                         trial.active_surface = target
                     hops.append(hop)
                 q, p, coefficients = self._unpack(y)
-                next_derivs = None
             trial.q[:], trial.p[:], trial.coefficients[:] = q, p, coefficients
             trial.step += 1
             trial.time += self.dt
@@ -710,7 +673,7 @@ class MultistateMASHDynamics:
         self.last_hop = hops[-1] if hops else None
         if (can_fsal and end_cache is not None
                 and end_cache[0].shape == state.q.shape and np.array_equal(state.q, end_cache[0])):
-            self._fsal_state = (id(self.potential), state.q.copy(), end_cache[1], next_derivs)
+            self._fsal_state = (id(self.potential), state.q.copy(), end_cache[1])
         else:
             self._fsal_state = None
         return state

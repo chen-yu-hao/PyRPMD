@@ -343,7 +343,7 @@ different dimensions, write each entry as a string with units.
 | `pyrpmd checkpoint FILE` | Verify a checkpoint container | `--require-integrity` rejects legacy containers without checksums |
 | `pyrpmd info` | Show version, native capabilities, tasks, integrators and initial ensembles | |
 | `pyrpmd pes build/inspect/check` | Build and test C ABI potentials | See [Potentials](potentials.md) |
-| `pyrpmd pesgen ...` | Automated PES generation, PIP/JaxPIP fitting, validation, and export workflow | Equivalent to `python -m pyrpmd.pesgen`; supports `plan`, `run`, `status`, `validate`, `export`, and `jaxpip` subcommands |
+| `pyrpmd pesgen ...` | Automated PES generation, PIP/JaxPIP fitting, validation, and export workflow | Equivalent to `python -m pyrpmd.pesgen`; supports `build-native`, `generate`, `run-job`, `jaxpip-data`, `jaxpip-fit`, `jaxpip-export`, and `jaxpip-run` subcommands |
 | `pyrpmd-native INPUT` | Standalone C++ NVT/NPT trajectory driver (separate entry point) | `--output DIR`, `--resume CHECKPOINT`; see [native ensembles](../native-ensembles.md) |
 
 `validate`, `prepare`, `state-check` and `run` accept the overrides `--pes`, `--pes-manifest`, `--temperature`,

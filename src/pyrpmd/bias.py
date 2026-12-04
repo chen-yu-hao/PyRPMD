@@ -308,6 +308,26 @@ class MetadynamicsBias:
         out.update(b"]")
         return out.hexdigest()
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state["_history_hasher"] = None
+        state["_hashed_count"] = 0
+        return state
+
+    def __copy__(self):
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        clone.__dict__.update(self.__dict__)
+        clone._hills = [dict(h) for h in self._hills]
+        clone._centers = self._centers.copy()
+        clone._heights = self._heights.copy()
+        clone._centers_tuples = list(self._centers_tuples)
+        clone._heights_floats = list(self._heights_floats)
+        clone._history_hasher = None
+        clone._hashed_count = 0
+        clone._descriptor_cache = None
+        return clone
+
     @property
     def initial_hills(self):
         """Detached imported initial-bias hills (centers and heights only)."""

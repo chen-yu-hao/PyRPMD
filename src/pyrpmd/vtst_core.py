@@ -167,16 +167,29 @@ def _provider_energy_gradient_batch(
     """Evaluate a batch of geometries in one PES call, copying buffers immediately."""
     from .potentials import as_potential
     from .potentials.base import PotentialError, coordinates, validate_result
+    from .workflows.prepare import _can_batch_independent_frames
 
     wrapped = as_potential(potential)
     q = coordinates(np.asarray(geometries, dtype=float))
+    if len(q) > 1 and not _can_batch_independent_frames(wrapped):
+        energies = np.empty(len(q), dtype=float)
+        gradients = np.empty_like(q)
+        for idx in range(len(q)):
+            energies[idx], gradients[idx] = _provider_energy_gradient(wrapped, q[idx])
+        return energies, gradients
     try:
         result = validate_result(wrapped.evaluate(q), q.shape)
         return (
             np.array(result.energy, dtype=float, copy=True),
             -np.array(result.forces, dtype=float, copy=True),
         )
-    except PotentialError:
+    except PotentialError as error:
+        if len(q) > 1 and "shape mismatch" in str(error):
+            energies = np.empty(len(q), dtype=float)
+            gradients = np.empty_like(q)
+            for idx in range(len(q)):
+                energies[idx], gradients[idx] = _provider_energy_gradient(wrapped, q[idx])
+            return energies, gradients
         raise
     except (ValueError, TypeError):
         if len(q) <= 1:
