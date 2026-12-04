@@ -124,30 +124,75 @@ class NRPMDState(State):
         return np.mean(0.5*(self.mapping_q**2 + self.mapping_p**2 - 1), axis=0)
 
 
-def _mint(state, result, duration):
+_SELF_VALIDATING_DIABATIC = None
+
+
+def _is_stateless_diabatic(potential):
+    """Return False if potential (or any wrapped provider) declares stateful/time/history dependence."""
+    from collections.abc import Mapping
+
+    seen = set()
+    stack = [potential]
+    keys = ("stateful", "time_dependent", "history_dependent")
+    while stack:
+        cur = stack.pop()
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        meta = getattr(cur, "metadata", None)
+        if not isinstance(meta, Mapping):
+            meta = {}
+        caps = meta.get("capabilities")
+        if not isinstance(caps, Mapping):
+            caps = {}
+        if any(getattr(cur, k, False) or meta.get(k, False) or caps.get(k, False) for k in keys):
+            return False
+        for attr in ("obj", "potential", "inner", "matrix_potential", "relative_diabatic",
+                     "electrode_potential", "electrode", "model"):
+            child = getattr(cur, attr, None)
+            if child is not None and id(child) not in seen:
+                stack.append(child)
+    return True
+
+
+def _is_self_validating_diabatic(potential, nstates):
+    """True for exact built-in analytic models that already return validated arrays."""
+    global _SELF_VALIDATING_DIABATIC
+    if _SELF_VALIDATING_DIABATIC is None:
+        from .potentials.nonadiabatic_models import (
+            DiscreteSpinBoson,
+            LinearVibronicCoupling,
+            TullyModelOne,
+            TullyModelThree,
+            TullyModelTwo,
+        )
+        _SELF_VALIDATING_DIABATIC = frozenset({
+            TullyModelOne, TullyModelTwo, TullyModelThree,
+            LinearVibronicCoupling, DiscreteSpinBoson,
+        })
+    return (
+        type(potential) in _SELF_VALIDATING_DIABATIC
+        and potential.nstates == nstates
+        and "evaluate" not in potential.__dict__
+    )
+
+
+def _mint(state, result, duration, *, eigensystem=None):
     """Exact fixed-q flow, including integrated nuclear momentum impulse."""
-    energies, vectors = np.linalg.eigh(result.matrix)
-    z = state.mapping_q + 1j*state.mapping_p
-    ze = np.einsum("bsi,bs->bi", vectors.conj(), z)
-    gaps = energies[:, :, None] - energies[:, None, :]
-    phase = 0.5 * duration * gaps
-    integral = duration * np.sinc(phase/np.pi) * np.exp(1j*phase)
-    density_integral = ze.conj()[:, :, None] * ze[:, None, :] * integral
-    if np.isrealobj(result.matrix) and np.isrealobj(result.gradients):
-        # Preserve the cheaper real basis transform for existing providers.
-        density_integral = density_integral.real
-    # Contract in the original diabatic basis; no eigenvector derivatives.
-    # Two matrix products keep this basis transform cubic in the electronic
-    # state count; a direct three-input einsum contracts four state indices.
-    # This is the integrated z* outer z, so the left transform is U*, not U.
-    # Taking its real part before contraction would discard the SOC force.
-    density = (vectors.conj() @ density_integral) @ vectors.swapaxes(1, 2)
-    impulse = 0.5*np.einsum("bij,bijac->bac", density, result.gradients).real
-    impulse -= 0.5*duration*np.einsum("biiac->bac", result.gradients).real
-    state.p -= impulse
-    rotated = np.einsum("bsi,bi->bs", vectors, ze*np.exp(-1j*duration*energies))
+    from .electronic_backends import _numpy_flow_from_eigh
+
+    if eigensystem is None:
+        energies, vectors = np.linalg.eigh(result.matrix)
+    else:
+        energies, vectors = eigensystem
+    z = state.mapping_q + 1j * state.mapping_p
+    rotated, delta = _numpy_flow_from_eigh(
+        z, energies, vectors, result.gradients, duration, 1.0
+    )
+    state.p += delta
     state.mapping_q[:] = rotated.real
     state.mapping_p[:] = rotated.imag
+    return energies, vectors
 
 
 class NRPMDDynamics:
@@ -156,11 +201,12 @@ class NRPMDDynamics:
                  native=True, integrator="cayley-bcb", electronic_backend="numpy",
                  electronic_device="cpu"):
         from .electronic_backends import validate_electronic_backend
+        from .potentials.diabatic import as_diabatic_potential
         validate_electronic_backend(electronic_backend, electronic_device)
         self.electronic_backend, self.electronic_device = electronic_backend, electronic_device
         self._electronic_parameters = (electronic_backend, electronic_device)
         self.nstates = _positive_integer(nstates, "nstates")
-        self.potential = potential
+        self.potential = as_diabatic_potential(potential)
         self.integrator = CayleyIntegrator(masses, beta, nbeads, dt, threads=threads,
                                           native=native, scheme=integrator)
         self.masses = self.integrator.masses
@@ -188,6 +234,8 @@ class NRPMDDynamics:
             raise ValueError("state arrays must not share memory")
 
     def _evaluate(self, q):
+        if _is_self_validating_diabatic(self.potential, self.nstates):
+            return self.potential.evaluate(q)
         return validate_diabatic_result(self.potential.evaluate(q), q.shape, self.nstates)
 
     def _mapping_step(self, state, duration):
@@ -197,9 +245,9 @@ class NRPMDDynamics:
         else:
             from .electronic_backends import electronic_mapping_flow
             z, change = electronic_mapping_flow(
-                state.mapping_q+1j*state.mapping_p, result.matrix, result.gradients,
+                state.mapping_q + 1j * state.mapping_p, result.matrix, result.gradients,
                 duration, backend=self.electronic_backend, device=self.electronic_device,
-                threads=self.integrator.threads)
+                threads=self.integrator.threads, validate=False)
             state.p += change
             state.mapping_q[:], state.mapping_p[:] = z.real, z.imag
 

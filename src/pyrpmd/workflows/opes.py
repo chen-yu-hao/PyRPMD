@@ -178,13 +178,13 @@ class _OPESUpdate:
                 and (self.options["freeze"] is None or production <= self.options["freeze"]))
 
     def snapshot(self):
-        return self.bias.state_dict()
+        return self.bias._fast_snapshot()
 
     def apply(self, value, state):
         self.bias.update(value, step=state.step, time=state.time)
 
     def restore(self, snapshot):
-        self.bias = _new_bias(self.cv, self.options, self.beta, snapshot)
+        self.bias._fast_restore(snapshot)
 
 
 def _checkpoint_path(output, replica):
@@ -321,10 +321,17 @@ def _sample_replica(task):
         metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
                   if options["measure"] == "rate_flux" else None)
 
+        cached_composite = [None, None]
+
         def total_bias(current):
-            # An OPES rollback reconstructs update.bias. Always compose with
-            # the current object rather than retaining a pre-rollback bias.
-            return current if metric is None else CompositeBias(current, metric)
+            # Preserve object identity when current is unchanged so FSAL can reuse
+            # bias evaluations across steps without retaining a stale pre-rollback bias.
+            if metric is None:
+                return current
+            if cached_composite[0] is not current:
+                cached_composite[0] = current
+                cached_composite[1] = CompositeBias(current, metric)
+            return cached_composite[1]
 
         def save(current):
             operators = ({"operator_state": json.dumps(dynamics.operator_state_dict(), allow_nan=False)}

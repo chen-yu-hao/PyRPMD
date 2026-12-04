@@ -99,29 +99,44 @@ def suzuki_chin_estimators_batch(potential, positions, *, volumes=None,
     energy = dof / (2 * beta) + base_potential + 3 * correction - 0.5 * centroid_force
     physical_potential = base_potential + 2 * correction
 
-    def residual(shift):
-        scale = 1 + shift
-        scaled = centroid + np.sqrt(scale) * offsets
-        q = scaled.reshape(flat.shape)
-        result = evaluate_checked(potential.potential, q)
-        v = (result.energy.reshape(samples, beads) * potential.weights).mean(axis=1)
-        f = result.forces.reshape(paths.shape)
-        g = np.sum(f * f / potential.masses[None, None, :, None], axis=(2, 3))
-        c = (g * potential.coefficients).mean(axis=1)
-        # Subtract the path-specific potential baseline before differencing.
-        # Its known linear beta term is added back to a' analytically, keeping
-        # arbitrary constant PES offsets out of the second derivative.
-        cube_minus_one = shift * (3 + shift * (3 + shift))
-        return beta * (scale * (v - base_potential)
-                       + scale**3 * (c - correction) + cube_minus_one * correction)
+    inv_masses = 1.0 / potential.masses[None, None, :, None]
+    shifts = (relative_step, -relative_step, 0.5 * relative_step, -0.5 * relative_step)
+    if getattr(potential, "_batch_independent_physical", False):
+        scaled_blocks = [(centroid + math.sqrt(1.0 + sh) * offsets).reshape(flat.shape) for sh in shifts]
+        all_res = evaluate_checked(potential.potential, np.concatenate(scaled_blocks, axis=0))
+        n_flat = len(flat)
+        residuals = []
+        for idx, shift in enumerate(shifts):
+            scale = 1.0 + shift
+            sl = slice(idx * n_flat, (idx + 1) * n_flat)
+            v = (all_res.energy[sl].reshape(samples, beads) * potential.weights).mean(axis=1)
+            f = all_res.forces[sl].reshape(paths.shape)
+            g = np.sum(f * f * inv_masses, axis=(2, 3))
+            c = (g * potential.coefficients).mean(axis=1)
+            cube_minus_one = shift * (3.0 + shift * (3.0 + shift))
+            residuals.append(beta * (scale * (v - base_potential)
+                                     + scale**3 * (c - correction) + cube_minus_one * correction))
+    else:
+        def _residual(shift):
+            scale = 1.0 + shift
+            scaled = centroid + math.sqrt(scale) * offsets
+            q = scaled.reshape(flat.shape)
+            result = evaluate_checked(potential.potential, q)
+            v = (result.energy.reshape(samples, beads) * potential.weights).mean(axis=1)
+            f = result.forces.reshape(paths.shape)
+            g = np.sum(f * f * inv_masses, axis=(2, 3))
+            c = (g * potential.coefficients).mean(axis=1)
+            cube_minus_one = shift * (3.0 + shift * (3.0 + shift))
+            return beta * (scale * (v - base_potential)
+                           + scale**3 * (c - correction) + cube_minus_one * correction)
+        residuals = [_residual(sh) for sh in shifts]
 
-    def derivatives(step):
-        plus, minus = residual(step), residual(-step)
-        h = beta * step
-        return base_potential + (plus - minus) / (2 * h), (plus + minus) / h**2
-
-    coarse_first, coarse_second = derivatives(relative_step)
-    fine_first, fine_second = derivatives(relative_step / 2)
+    h_coarse = beta * relative_step
+    coarse_first = base_potential + (residuals[0] - residuals[1]) / (2.0 * h_coarse)
+    coarse_second = (residuals[0] + residuals[1]) / (h_coarse * h_coarse)
+    h_fine = 0.5 * h_coarse
+    fine_first = base_potential + (residuals[2] - residuals[3]) / (2.0 * h_fine)
+    fine_second = (residuals[2] + residuals[3]) / (h_fine * h_fine)
     values = {
         "normalization_dof": np.full(samples, dof, dtype=float),
         "internal_energy_hartree": energy,

@@ -376,7 +376,11 @@ def run_generated_job(directory, job, *, output, allow_unvalidated=False, resume
         raise ValueError("allow_unvalidated must be Boolean")
     if (not summary["within_requested_validation_bounds"] or summary["experimental"]) and not allow_unvalidated:
         raise ValueError("unvalidated/experimental PES; explicit allow_unvalidated is required for pilots")
-    spec = JobSpec.from_file(job) if isinstance(job, (str,Path)) else JobSpec.from_mapping(job)
+    spec = (
+        JobSpec(dict(job.data), job.base_directory, job.input_path)
+        if isinstance(job, JobSpec)
+        else (JobSpec.from_file(job) if isinstance(job, (str, Path)) else JobSpec.from_mapping(job))
+    )
     spec.data["potential"] = {"provider": "cabi", "library": str(directory / "bundle/libpes.so")}
     # JobSpec and the ABI enforce molecular identity, charge, spin and no PBC.
     return run(spec, output=output, resume=resume)

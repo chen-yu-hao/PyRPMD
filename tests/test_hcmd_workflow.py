@@ -77,7 +77,7 @@ def test_zero_correction_matches_classical_and_records_explicit_partitions(tmp_p
             np.testing.assert_array_equal(actual[key], resumed[key])
 
 
-@pytest.mark.parametrize("failure_call", [12, 39])
+@pytest.mark.parametrize("failure_call", [6, 39])
 def test_interrupted_sampling_and_production_restore_exact_state_rng_and_traces(
         tmp_path, monkeypatch, failure_call):
     import pyrpmd.workflows.spectroscopy as workflow
@@ -108,7 +108,7 @@ def test_interrupted_sampling_and_production_restore_exact_state_rng_and_traces(
     checkpoint = output / "checkpoints" / "spectroscopy_0000.npz"
     assert checkpoint.exists()
     with load_checkpoint(checkpoint) as saved:
-        if failure_call == 12:
+        if failure_call == 6:
             assert int(saved["step"]) < config["sampling"]["equilibration_steps"]
         else:
             assert int(saved["step"]) > config["sampling"]["equilibration_steps"]

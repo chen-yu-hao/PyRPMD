@@ -26,7 +26,7 @@ def _distance_with_valid(q: Tensor, a: int, b: int):
     delta = q[:, a] - q[:, b]
     radius = torch.linalg.vector_norm(delta, dim=-1)
     valid = torch.isfinite(radius) & (radius >= 1e-12)
-    safe_radius = torch.where(valid, radius, torch.ones_like(radius))
+    safe_radius = torch.where(valid, radius, 1.0)
     unit = delta / safe_radius[:, None]
     gradient = torch.zeros((*q.shape[:2], 3), dtype=q.dtype, device=q.device)
     gradient[:, a] = unit
@@ -36,10 +36,8 @@ def _distance_with_valid(q: Tensor, a: int, b: int):
 
 def _distance(q: Tensor, a: int, b: int):
     safe_radius, gradient, valid, _ = _distance_with_valid(q, a, b)
-    nan_s = torch.full_like(safe_radius, float("nan"))
-    nan_g = torch.full_like(gradient, float("nan"))
-    return (torch.where(valid, safe_radius, nan_s),
-            torch.where(valid[:, None, None], gradient, nan_g))
+    return (torch.where(valid, safe_radius, float("nan")),
+            torch.where(valid[:, None, None], gradient, float("nan")))
 
 
 def _norm_hvp(unit: Tensor, safe_radius: Tensor, direction: Tensor) -> Tensor:
@@ -91,6 +89,8 @@ class TorchDistanceCV(TorchCV):
         if len(atoms) != 2 or atoms[0] == atoms[1]:
             raise ValueError("distance CV needs two distinct atoms")
         self.atoms = tuple(int(x) for x in atoms)
+        if any(a < 0 for a in self.atoms):
+            raise ValueError("distance CV atom indices must be nonnegative")
 
     def _evaluate_centroid_with_valid(self, centroid):
         safe_radius, gradient, valid, _ = _distance_with_valid(centroid, *self.atoms)
@@ -143,6 +143,166 @@ class TorchCartesianCV(TorchCV):
         return value, gradient, torch.zeros_like(centroid), valid
 
 
+class TorchBondDifferenceCV(TorchCV):
+    """Device-resident bond difference ``|r_a - r_b| - |r_c - r_d|``."""
+
+    def __init__(self, bonds):
+        if len(bonds) != 2 or any(len(b) != 2 or b[0] == b[1] for b in bonds):
+            raise ValueError("bond_difference CV needs two distinct atom pairs")
+        self.bonds = tuple((int(b[0]), int(b[1])) for b in bonds)
+        if any(a < 0 or b < 0 for a, b in self.bonds):
+            raise ValueError("bond_difference CV atom indices must be nonnegative")
+
+    def _evaluate_centroid_with_valid(self, centroid):
+        r0, g0, v0, _ = _distance_with_valid(centroid, *self.bonds[0])
+        r1, g1, v1, _ = _distance_with_valid(centroid, *self.bonds[1])
+        return r0 - r1, g0 - g1, v0 & v1
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        a0, b0 = self.bonds[0]
+        a1, b1 = self.bonds[1]
+        r0 = torch.linalg.vector_norm(centroid[:, a0] - centroid[:, b0], dim=-1)
+        r1 = torch.linalg.vector_norm(centroid[:, a1] - centroid[:, b1], dim=-1)
+        valid = (torch.isfinite(r0) & (r0 >= 1e-12)
+                 & torch.isfinite(r1) & (r1 >= 1e-12))
+        return torch.where(valid, r0 - r1, 0.0), valid
+
+    def evaluate_centroid(self, centroid):
+        value, gradient, valid = self._evaluate_centroid_with_valid(centroid)
+        return (torch.where(valid, value, float("nan")),
+                torch.where(valid[:, None, None], gradient, float("nan")))
+
+    def _evaluate_centroid_metric_hvp_with_valid(self, centroid, masses):
+        a0, b0 = self.bonds[0]
+        a1, b1 = self.bonds[1]
+        r0, g0, v0, u0 = _distance_with_valid(centroid, a0, b0)
+        r1, g1, v1, u1 = _distance_with_valid(centroid, a1, b1)
+        gradient = g0 - g1
+        direction = gradient / masses[None, :, None]
+        h0 = _norm_hvp(u0, r0, direction[:, a0] - direction[:, b0])
+        h1 = _norm_hvp(u1, r1, direction[:, a1] - direction[:, b1])
+        hvp = torch.zeros_like(centroid)
+        hvp[:, a0] += h0
+        hvp[:, b0] -= h0
+        hvp[:, a1] -= h1
+        hvp[:, b1] += h1
+        return r0 - r1, gradient, hvp, v0 & v1
+
+
+class TorchCOMDistanceCV(TorchCV):
+    """Device-resident centre-of-mass separation ``||sum_i w_i r_i||``."""
+
+    def __init__(self, weights):
+        arr = np.asarray(weights, dtype=np.float64)
+        if arr.ndim != 1 or not len(arr) or not np.isfinite(arr).all():
+            raise ValueError("COM distance weights must be a finite 1-D array")
+        self._weights_np = arr.copy()
+        self._device_cache: dict[tuple[torch.device, torch.dtype], Tensor] = {}
+
+    def _weights_tensor(self, q: Tensor) -> Tensor:
+        if q.shape[1] != len(self._weights_np):
+            raise ValueError(
+                f"COMDistance atom count mismatch: got {q.shape[1]}, expected {len(self._weights_np)}"
+            )
+        key = (q.device, q.dtype)
+        cached = self._device_cache.get(key)
+        if cached is None:
+            cached = torch.as_tensor(self._weights_np, dtype=q.dtype, device=q.device)
+            self._device_cache[key] = cached
+        return cached
+
+    def _evaluate_centroid_with_valid(self, centroid):
+        w = self._weights_tensor(centroid)
+        com = (centroid * w[None, :, None]).sum(dim=1)
+        radius = torch.linalg.vector_norm(com, dim=-1)
+        valid = torch.isfinite(radius) & (radius >= 1e-12)
+        safe_radius = torch.where(valid, radius, 1.0)
+        unit = com / safe_radius[:, None]
+        gradient = w[None, :, None] * unit[:, None, :]
+        return safe_radius, gradient, valid
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        w = self._weights_tensor(centroid)
+        com = (centroid * w[None, :, None]).sum(dim=1)
+        radius = torch.linalg.vector_norm(com, dim=-1)
+        valid = torch.isfinite(radius) & (radius >= 1e-12)
+        return torch.where(valid, radius, 1.0), valid
+
+    def evaluate_centroid(self, centroid):
+        value, gradient, valid = self._evaluate_centroid_with_valid(centroid)
+        return (torch.where(valid, value, float("nan")),
+                torch.where(valid[:, None, None], gradient, float("nan")))
+
+    def _evaluate_centroid_metric_hvp_with_valid(self, centroid, masses):
+        w = self._weights_tensor(centroid)
+        com = (centroid * w[None, :, None]).sum(dim=1)
+        radius = torch.linalg.vector_norm(com, dim=-1)
+        valid = torch.isfinite(radius) & (radius >= 1e-12)
+        safe_radius = torch.where(valid, radius, 1.0)
+        unit = com / safe_radius[:, None]
+        gradient = w[None, :, None] * unit[:, None, :]
+        direction = gradient / masses[None, :, None]
+        com_dir = (w[None, :, None] * direction).sum(dim=1)
+        hvp = w[None, :, None] * _norm_hvp(unit, safe_radius, com_dir)[:, None, :]
+        return safe_radius, gradient, hvp, valid
+
+
+class TorchAffineCV(TorchCV):
+    """Device-resident affine centroid coordinate ``sum(G * r) - origin``."""
+
+    def __init__(self, gradient, origin=0.0):
+        arr = np.asarray(gradient, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[-1] != 3 or not len(arr) or not np.isfinite(arr).all():
+            raise ValueError("affine CV gradient must be a finite [N,3] array")
+        self._gradient_np = arr.copy()
+        self.origin = float(origin)
+        if not math.isfinite(self.origin):
+            raise ValueError("affine CV origin must be finite")
+        self._device_cache: dict[tuple[torch.device, torch.dtype], Tensor] = {}
+
+    def _gradient_tensor(self, q: Tensor) -> Tensor:
+        if q.shape[1] != self._gradient_np.shape[0]:
+            raise ValueError(
+                f"Affine CV atom count mismatch: got {q.shape[1]}, expected {self._gradient_np.shape[0]}"
+            )
+        key = (q.device, q.dtype)
+        cached = self._device_cache.get(key)
+        if cached is None:
+            cached = torch.as_tensor(self._gradient_np, dtype=q.dtype, device=q.device)
+            self._device_cache[key] = cached
+        return cached
+
+    def _evaluate_centroid_with_valid(self, centroid):
+        grad = self._gradient_tensor(centroid)
+        value = (centroid * grad[None]).sum(dim=(1, 2)) - self.origin
+        gradient = grad[None].expand(centroid.shape[0], -1, -1)
+        return value, gradient, torch.isfinite(value)
+
+    def _evaluate_value_centroid_with_valid(self, centroid):
+        grad = self._gradient_tensor(centroid)
+        value = (centroid * grad[None]).sum(dim=(1, 2)) - self.origin
+        return value, torch.isfinite(value)
+
+    def evaluate_centroid(self, centroid):
+        value, gradient, valid = self._evaluate_centroid_with_valid(centroid)
+        return (torch.where(valid, value, float("nan")),
+                torch.where(valid[:, None, None], gradient, float("nan")))
+
+    def _evaluate_centroid_metric_hvp_with_valid(self, centroid, masses):
+        value, gradient, valid = self._evaluate_centroid_with_valid(centroid)
+        return value, gradient, torch.zeros_like(centroid), valid
+
+
+class TorchSurfaceHeightCV(TorchAffineCV):
+    """Device-resident ``SurfaceHeight`` projection."""
+
+    def __init__(self, cv_or_gradient, origin=0.0):
+        if hasattr(cv_or_gradient, "_affine_gradient") and hasattr(cv_or_gradient, "origin"):
+            super().__init__(cv_or_gradient._affine_gradient(), cv_or_gradient.origin)
+        else:
+            super().__init__(cv_or_gradient, origin)
+
+
 class TorchRPMDrateCV(TorchCV):
     """Vectorized, zero-sync tensor implementation of ``RPMDrateCoordinate``."""
 
@@ -153,22 +313,39 @@ class TorchRPMDrateCV(TorchCV):
         self.reference_difference = tuple(float(x) for x in coordinate.reference_difference)
         self.regular_branch_only = bool(getattr(coordinate, "regular_branch_only", False))
         self._weights_np = np.asarray(coordinate.com.weights, dtype=np.float64)
+        natoms = len(self._weights_np)
         n_paths = len(self.paths)
         n_bonds = len(self.reference_difference)
         form_a = np.empty((n_paths, n_bonds), dtype=np.int64)
         form_b = np.empty((n_paths, n_bonds), dtype=np.int64)
         break_a = np.empty((n_paths, n_bonds), dtype=np.int64)
         break_b = np.empty((n_paths, n_bonds), dtype=np.int64)
+        form_coeff = np.zeros((n_paths, n_bonds, natoms), dtype=np.float64)
+        break_coeff = np.zeros((n_paths, n_bonds, natoms), dtype=np.float64)
         for s_idx, (forming, breaking) in enumerate(self.paths):
             if len(forming) != n_bonds or len(breaking) != n_bonds:
                 raise ValueError("RPMDrate equivalent paths must match reference bond count")
             for m_idx, (f_pair, b_pair) in enumerate(zip(forming, breaking)):
-                form_a[s_idx, m_idx], form_b[s_idx, m_idx] = int(f_pair[0]), int(f_pair[1])
-                break_a[s_idx, m_idx], break_b[s_idx, m_idx] = int(b_pair[0]), int(b_pair[1])
+                fa, fb = int(f_pair[0]), int(f_pair[1])
+                ba, bb = int(b_pair[0]), int(b_pair[1])
+                form_a[s_idx, m_idx], form_b[s_idx, m_idx] = fa, fb
+                break_a[s_idx, m_idx], break_b[s_idx, m_idx] = ba, bb
+                form_coeff[s_idx, m_idx, fa] += 1.0
+                form_coeff[s_idx, m_idx, fb] -= 1.0
+                break_coeff[s_idx, m_idx, ba] += 1.0
+                break_coeff[s_idx, m_idx, bb] -= 1.0
+        self._single_bond = (n_paths == 1 and n_bonds == 1)
+        self._fa0 = int(form_a[0, 0])
+        self._fb0 = int(form_b[0, 0])
+        self._ba0 = int(break_a[0, 0])
+        self._bb0 = int(break_b[0, 0])
+        self._ref0 = float(self.reference_difference[0])
         self._form_a_np = form_a
         self._form_b_np = form_b
         self._break_a_np = break_a
         self._break_b_np = break_b
+        self._form_coeff_np = form_coeff
+        self._break_coeff_np = break_coeff
         self._ref_diff_np = np.asarray(self.reference_difference, dtype=np.float64).reshape(1, 1, n_bonds)
         self._device_cache: dict[tuple[torch.device, torch.dtype], tuple] = {}
 
@@ -182,7 +359,9 @@ class TorchRPMDrateCV(TorchCV):
             break_a = torch.as_tensor(self._break_a_np, dtype=torch.long, device=q.device)
             break_b = torch.as_tensor(self._break_b_np, dtype=torch.long, device=q.device)
             ref_diff = torch.as_tensor(self._ref_diff_np, dtype=q.dtype, device=q.device)
-            cached = (weights, form_a, form_b, break_a, break_b, ref_diff)
+            form_coeff = torch.as_tensor(self._form_coeff_np, dtype=q.dtype, device=q.device)
+            break_coeff = torch.as_tensor(self._break_coeff_np, dtype=q.dtype, device=q.device)
+            cached = (weights, form_a, form_b, break_a, break_b, ref_diff, form_coeff, break_coeff)
             self._device_cache[key] = cached
             self.weights = weights
         return cached
@@ -192,14 +371,50 @@ class TorchRPMDrateCV(TorchCV):
 
     def _surfaces_core(self, centroid: Tensor, *, need_gradients: bool = True,
                        check_branch: bool = True):
-        batch, atoms = centroid.shape[:2]
-        weights, form_a, form_b, break_a, break_b, ref_diff = self._device_tensors(centroid)
+        weights, form_a, form_b, break_a, break_b, ref_diff, form_coeff, break_coeff = self._device_tensors(centroid)
         com = (centroid * weights[None, :, None]).sum(dim=1)
         radius = torch.linalg.vector_norm(com, dim=-1)
         valid_com = torch.isfinite(radius) & (radius >= 1e-12)
-        safe_radius = torch.where(valid_com, radius, torch.ones_like(radius))
+        safe_radius = torch.where(valid_com, radius, 1.0)
         s0 = self.rinf - radius
 
+        if self._single_bond:
+            df = centroid[:, self._fa0] - centroid[:, self._fb0]   # [B,3]
+            rf = torch.linalg.vector_norm(df, dim=-1)              # [B]
+            db = centroid[:, self._ba0] - centroid[:, self._bb0]   # [B,3]
+            rb = torch.linalg.vector_norm(db, dim=-1)              # [B]
+            valid_rf = torch.isfinite(rf) & (rf >= 1e-12)
+            valid_rb = torch.isfinite(rb) & (rb >= 1e-12)
+            valid_pairs = valid_rf & valid_rb
+            s1 = self._ref0 - rf + rb
+            b = s0 - s1
+            if check_branch:
+                if self.regular_branch_only:
+                    valid_b = torch.isfinite(b) & (b > 1e-10)
+                else:
+                    valid_b = torch.isfinite(b) & (torch.abs(b) >= 1e-10)
+                valid = valid_com & valid_pairs & valid_b
+                safe_b = torch.where(valid_b, b, 1.0)
+            else:
+                valid = valid_com & valid_pairs & torch.isfinite(s0) & torch.isfinite(s1)
+                safe_b = torch.ones_like(b)
+            if not need_gradients:
+                return s0, s1, safe_b, valid
+            com_unit = com / safe_radius[:, None]
+            gs0 = -weights[None, :, None] * com_unit[:, None, :]
+            rf_win = torch.where(valid_rf, rf, 1.0)
+            rb_win = torch.where(valid_rb, rb, 1.0)
+            uf = df / rf_win[:, None]
+            ub = db / rb_win[:, None]
+            gf_coeff = form_coeff[0, 0][None, :, None]             # [1,N,1]
+            gb_coeff = break_coeff[0, 0][None, :, None]            # [1,N,1]
+            g1 = -gf_coeff * uf[:, None, :] + gb_coeff * ub[:, None, :]
+            aux = (True, weights, com_unit, safe_radius,
+                   self._fa0, self._fb0, self._ba0, self._bb0,
+                   uf, rf_win, ub, rb_win, gf_coeff, gb_coeff)
+            return s0, gs0, s1, g1, safe_b, valid, aux
+
+        batch = centroid.shape[0]
         df = centroid[:, form_a] - centroid[:, form_b]       # [B,S,M,3]
         rf = torch.linalg.vector_norm(df, dim=-1)            # [B,S,M]
         db = centroid[:, break_a] - centroid[:, break_b]     # [B,S,M,3]
@@ -222,7 +437,7 @@ class TorchRPMDrateCV(TorchCV):
             else:
                 valid_b = torch.isfinite(b) & (torch.abs(b) >= 1e-10)
             valid = valid_com & valid_pairs & valid_b
-            safe_b = torch.where(valid_b, b, torch.ones_like(b))
+            safe_b = torch.where(valid_b, b, 1.0)
         else:
             valid = valid_com & valid_pairs & torch.isfinite(s0) & torch.isfinite(s1)
             safe_b = torch.ones_like(b)
@@ -237,26 +452,34 @@ class TorchRPMDrateCV(TorchCV):
         fb = form_b[path, bond]
         ba = break_a[path, bond]
         bb = break_b[path, bond]
-        safe_rf = torch.where(valid_rf, rf, torch.ones_like(rf))
-        safe_rb = torch.where(valid_rb, rb, torch.ones_like(rb))
+        safe_rf = torch.where(valid_rf, rf, 1.0)
+        safe_rb = torch.where(valid_rb, rb, 1.0)
         rf_win = safe_rf[rows, path, bond]
         rb_win = safe_rb[rows, path, bond]
         uf = df[rows, path, bond] / rf_win[:, None]
         ub = db[rows, path, bond] / rb_win[:, None]
 
-        gf_coeff = (F.one_hot(fa, atoms).to(dtype=centroid.dtype)
-                    - F.one_hot(fb, atoms).to(dtype=centroid.dtype))
-        gb_coeff = (F.one_hot(ba, atoms).to(dtype=centroid.dtype)
-                    - F.one_hot(bb, atoms).to(dtype=centroid.dtype))
+        gf_coeff = form_coeff[path, bond]                    # [B,N]
+        gb_coeff = break_coeff[path, bond]                   # [B,N]
         g1 = (-gf_coeff[:, :, None] * uf[:, None, :]
               + gb_coeff[:, :, None] * ub[:, None, :])
-        aux = (weights, com_unit, safe_radius, rows, fa, fb, ba, bb,
+        aux = (False, weights, com_unit, safe_radius, rows, fa, fb, ba, bb,
                uf, rf_win, ub, rb_win, gf_coeff, gb_coeff)
         return s0, gs0, s1, g1, safe_b, valid, aux
 
     @staticmethod
     def _surface_hvps(aux, direction: Tensor):
-        (weights, com_unit, safe_radius, rows, fa, fb, ba, bb,
+        if aux[0]:
+            (_, weights, com_unit, safe_radius, fa0, fb0, ba0, bb0,
+             uf, rf_win, ub, rb_win, gf_coeff, gb_coeff) = aux
+            com_dir = (weights[None, :, None] * direction).sum(dim=1)
+            h_s0 = -weights[None, :, None] * _norm_hvp(com_unit, safe_radius, com_dir)[:, None, :]
+            vf = direction[:, fa0] - direction[:, fb0]
+            vb = direction[:, ba0] - direction[:, bb0]
+            h_s1 = (-gf_coeff * _norm_hvp(uf, rf_win, vf)[:, None, :]
+                    + gb_coeff * _norm_hvp(ub, rb_win, vb)[:, None, :])
+            return h_s0, h_s1
+        (_, weights, com_unit, safe_radius, rows, fa, fb, ba, bb,
          uf, rf_win, ub, rb_win, gf_coeff, gb_coeff) = aux
         com_dir = (weights[None, :, None] * direction).sum(dim=1)
         h_s0 = -weights[None, :, None] * _norm_hvp(com_unit, safe_radius, com_dir)[:, None, :]
@@ -388,17 +611,35 @@ class TorchCVStack(TorchCV):
 
 def torch_cv_from_cpu(cv):
     """Convert a checked built-in PyRPMD CV into its tensor counterpart."""
-    from .cv import Cartesian, CVStack, Distance, RPMDrateCoordinate
-    if isinstance(cv, CVStack):
+    from .cv import (
+        BondDifference, COMDistance, Cartesian, CVStack, Distance,
+        RPMDrateCoordinate, RateSurface, SurfaceHeight, SurfaceLateral,
+    )
+    from .workflows.surface import SurfaceCoordinate, _AffineSurface
+
+    if type(cv) is CVStack:
         return TorchCVStack([torch_cv_from_cpu(component) for component in cv.cvs])
-    from .cv import RateSurface
-    if isinstance(cv, RateSurface):
+    if getattr(cv, "estimator", "centroid") != "centroid":
+        raise ValueError(
+            f"GPU rate path supports only estimator='centroid' CVs, got {getattr(cv, 'estimator', None)!r}"
+        )
+    if type(cv) is RateSurface:
         return TorchRateSurface(cv)
-    if isinstance(cv, RPMDrateCoordinate):
+    if type(cv) in (_AffineSurface, SurfaceCoordinate):
+        return TorchAffineCV(cv.gradient, -cv.offset)
+    if type(cv) is RPMDrateCoordinate:
         return TorchRPMDrateCV(cv)
-    if isinstance(cv, Distance):
+    if type(cv) is Distance:
         return TorchDistanceCV(cv.atoms)
-    if isinstance(cv, Cartesian):
+    if type(cv) is BondDifference:
+        return TorchBondDifferenceCV(cv.bonds)
+    if type(cv) is COMDistance:
+        return TorchCOMDistanceCV(cv.weights)
+    if type(cv) is SurfaceHeight:
+        return TorchSurfaceHeightCV(cv)
+    if type(cv) is SurfaceLateral:
+        return TorchAffineCV(cv._affine_gradient(), cv.origin)
+    if type(cv) is Cartesian:
         return TorchCartesianCV(cv.atom, cv.axis)
     raise ValueError(f"GPU rate path does not support CV type {type(cv).__name__}")
 
@@ -615,5 +856,9 @@ class TorchBiasStack:
         return TensorPESResult(energy, force)
 
 
-__all__ = ["TorchCVStack", "TorchRPMDrateCV", "TorchRateSurface", "TorchUmbrellaBias",
-           "TorchFluxMetricBias", "TorchBiasStack", "torch_cv_from_cpu"]
+__all__ = [
+    "TorchCVStack", "TorchDistanceCV", "TorchCartesianCV",
+    "TorchBondDifferenceCV", "TorchCOMDistanceCV", "TorchAffineCV", "TorchSurfaceHeightCV",
+    "TorchRPMDrateCV", "TorchRateSurface", "TorchUmbrellaBias",
+    "TorchFluxMetricBias", "TorchBiasStack", "torch_cv_from_cpu",
+]

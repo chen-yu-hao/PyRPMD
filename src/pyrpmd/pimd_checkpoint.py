@@ -61,13 +61,13 @@ def _fingerprint(value):
     return value
 
 
-def _state_arrays(data, dimensions):
+def _state_arrays(data, dimensions, *, expected_itemsize=8):
     shape = None
     for name in ("q", "p"):
         if name not in data:
             raise CheckpointError(f"PIMD checkpoint is missing {name!r}")
         array = data[name]
-        if (array.dtype.kind != "f" or array.dtype.itemsize != 8
+        if (array.dtype.kind != "f" or array.dtype.itemsize != expected_itemsize
                 or array.ndim != dimensions or array.shape[-1] != 3
                 or any(n < 1 for n in array.shape) or not np.isfinite(array).all()
                 or (shape is not None and array.shape != shape)):
@@ -180,17 +180,21 @@ def _torch_info(data):
 
     if set(data.files) != _FIELDS:
         raise CheckpointError("Invalid Torch PIMD checkpoint fields")
-    shape = _state_arrays(data, 4)
+    runtime = _json(data, "runtime")
+    if runtime.get("normal_mode_layout") not in ("rfft", "rpmdrate"):
+        raise CheckpointError("Invalid Torch PIMD normal-mode layout")
+    if runtime.get("dtype") not in ("float32", "float64"):
+        raise CheckpointError("Invalid Torch PIMD dtype")
+    expected_itemsize = 4 if runtime.get("dtype") == "float32" else 8
+    shape = _state_arrays(data, 4, expected_itemsize=expected_itemsize)
     step = _integer(_scalar(data, "step", "iu"), "step")
     time = _scalar(data, "time", "fiu")
     if not np.isfinite(time) or time < 0:
         raise CheckpointError("Invalid Torch PIMD checkpoint time")
     _scalar(data, "production_started", "b")
     _json(data, "sources")
-    runtime = _json(data, "runtime")
-    if runtime.get("normal_mode_layout") not in ("rfft", "rpmdrate"):
-        raise CheckpointError("Invalid Torch PIMD normal-mode layout")
     runtime = _validate_runtime(runtime, {"device": runtime.get("device"),
+                                         "dtype": runtime.get("dtype"),
                                          "normal_mode_layout": runtime.get("normal_mode_layout")})
     for name in ("rng_sampling", "rng_production"):
         value = data[name]
@@ -199,11 +203,14 @@ def _torch_info(data):
     descriptors = [_descriptor(value) for value in _json(data, "trajectories", list)]
     if len(descriptors) != shape[0]:
         raise CheckpointError("Torch PIMD trajectory count differs from batch state")
+    runtime_summary = {name: runtime[name] for name in ("torch", "device", "normal_mode_layout")}
+    if runtime.get("dtype") == "float32":
+        runtime_summary["dtype"] = "float32"
     return {"engine": "torch", "storage": "stream", "step": step, "time_au": float(time),
             "replicas": shape[0], "frames_per_replica": [value["frames"] for value in descriptors],
             "fingerprint": _fingerprint(_scalar(data, "fingerprint", "US")),
             "rng": {"algorithm": "torch", "generators": 2},
-            "runtime": {name: runtime[name] for name in ("torch", "device", "normal_mode_layout")},
+            "runtime": runtime_summary,
             "external_trajectory_required": True}
 
 

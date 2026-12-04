@@ -226,8 +226,9 @@ class ExchangeBZPBarostat:
         step, time, dt = self._check_dynamics(
             state, dynamics, thermostat, andersen_interval, method)
         previous_state, previous_piston = state.copy(), self.snapshot()
-        previous_rng = copy.deepcopy(dynamics.rng.bit_generator.state)
-        previous_stats = copy.deepcopy(dynamics.propagation_stats)
+        from .barostat import _copy_rng_state, _copy_stats
+        previous_rng = _copy_rng_state(dynamics.rng)
+        previous_stats = _copy_stats(dynamics.propagation_stats)
         previous_backend = dynamics.last_step_backend
         try:
             self._thermostat(dynamics.rng, dt / 2)

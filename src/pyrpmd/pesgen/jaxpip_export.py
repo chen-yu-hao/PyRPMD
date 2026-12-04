@@ -121,12 +121,90 @@ def native_potential_spec(directory, library, *, device="cpu", intra_op_threads=
                        "intra_op_threads": intra_op_threads}}
 
 
-def run_jaxpip_job(directory, library, job, *, output, device="cpu",
-                   allow_unvalidated=False, resume=False):
-    """Inject the fitted native PES into an existing validated JobSpec."""
+def jax_dlpack_potential_spec(
+    directory,
+    *,
+    device="cuda",
+    max_frames_per_call=None,
+    allow_unvalidated=False,
+):
+    """Return a direct GPU/CPU ``jaxpip`` DLPack provider spec without importing JAX/PySCF."""
+    directory = Path(directory).resolve()
+    fitted = load_fit(directory)
+    if type(allow_unvalidated) is not bool:
+        raise ValueError("allow_unvalidated must be Boolean")
+    if not fitted["within_requested_test_bounds"] and not allow_unvalidated:
+        raise ValueError(
+            "no passing explicit test-set bounds; allow_unvalidated=True is required for pilots"
+        )
+    if not isinstance(device, str) or not (
+        device in ("cpu", "cuda")
+        or (device.startswith("cuda:") and device[5:].isdigit())
+    ):
+        raise ValueError("device must be cpu, cuda, or cuda:<nonnegative index>")
+    if max_frames_per_call is not None:
+        if type(max_frames_per_call) is not int or max_frames_per_call < 1:
+            raise ValueError("max_frames_per_call must be a positive integer")
+    spec = {
+        "provider": "jaxpip",
+        "model_directory": str(directory),
+        "device": device,
+        "allow_unvalidated": allow_unvalidated,
+    }
+    if max_frames_per_call is not None:
+        spec["max_frames_per_call"] = max_frames_per_call
+    return spec
+
+
+def run_jaxpip_job(
+    directory,
+    library=None,
+    job=None,
+    *,
+    output,
+    device=None,
+    backend="auto",
+    max_frames_per_call=None,
+    allow_unvalidated=False,
+    resume=False,
+):
+    """Inject a fitted JaxPIP PES (ONNX C-ABI or direct JAX-DLPack GPU) into a JobSpec."""
     from ..input import JobSpec
     from ..runner import run
-    spec = JobSpec.from_file(job) if isinstance(job, (str, Path)) else JobSpec.from_mapping(job)
-    spec.data["potential"] = native_potential_spec(directory, library, device=device,
-                                                   allow_unvalidated=allow_unvalidated)
+
+    if job is None:
+        raise ValueError("job is required")
+    if backend not in ("auto", "onnx", "jax-dlpack"):
+        raise ValueError("backend must be 'auto', 'onnx', or 'jax-dlpack'")
+    resolved_backend = (
+        ("onnx" if library is not None else "jax-dlpack")
+        if backend == "auto"
+        else backend
+    )
+    if resolved_backend == "onnx":
+        if library is None:
+            raise ValueError("backend='onnx' requires library to be supplied")
+        potential_spec = native_potential_spec(
+            directory,
+            library,
+            device="cpu" if device is None else device,
+            allow_unvalidated=allow_unvalidated,
+        )
+    else:
+        if library is not None:
+            raise ValueError(
+                "library is only used with backend='onnx'; omit library for backend='jax-dlpack'"
+            )
+        potential_spec = jax_dlpack_potential_spec(
+            directory,
+            device="cuda" if device is None else device,
+            max_frames_per_call=max_frames_per_call,
+            allow_unvalidated=allow_unvalidated,
+        )
+    spec = (
+        deepcopy(job)
+        if isinstance(job, JobSpec)
+        else (JobSpec.from_file(job) if isinstance(job, (str, Path)) else JobSpec.from_mapping(job))
+    )
+    spec.data["potential"] = potential_spec
     return run(spec, output=output, resume=resume)

@@ -51,7 +51,38 @@ class LAMMPSPotential(Potential):
     def __init__(self, symbols, model=None, *, factory=None, factory_kwargs=None,
                  type_map=None, cell=None, pbc=None, device="cpu", cmdargs=None,
                  library_name="", asset_files=(), batch_mode="serial",
-                 neighbor_skin=None, communicator=None):
+                 neighbor_skin=None, communicator=None,
+                 units=None, position_unit=None, energy_unit=None):
+        from .python import _resolve_units_kwargs, unit_factors
+
+        expected_units = None
+        if units is not None or position_unit is not None or energy_unit is not None:
+            if isinstance(units, str) and position_unit is None and energy_unit is None:
+                style = units.strip().lower()
+                if style not in ("real", "metal"):
+                    raise ValueError("LAMMPS units style must be 'real' or 'metal' (or a matching units mapping)")
+                expected_units = style
+            else:
+                resolved_u = _resolve_units_kwargs(
+                    units=units,
+                    position_unit=position_unit,
+                    energy_unit=energy_unit,
+                    default_positions="angstrom",
+                    default_energy="eV",
+                )
+                lf, ef = unit_factors(resolved_u)
+                if not np.isclose(lf, 1.0 / BOHR_ANGSTROM, rtol=1e-12, atol=0.0):
+                    raise ValueError(
+                        "LAMMPS provider uses angstrom positions ('real' or 'metal' unit styles)"
+                    )
+                if np.isclose(ef, EV_TO_AU, rtol=1e-12, atol=0.0):
+                    expected_units = "metal"
+                elif np.isclose(ef, KCAL_MOL_TO_AU, rtol=1e-12, atol=0.0):
+                    expected_units = "real"
+                else:
+                    raise ValueError(
+                        "LAMMPS provider supports only 'real' (angstrom, kcal/mol) or 'metal' (angstrom, eV) units"
+                    )
         self.closed = False
         self.engine = None
         self._replicas = []
@@ -151,6 +182,10 @@ class LAMMPSPotential(Potential):
             units = _text(self.engine.extract_global("units"))
             if units not in ("real", "metal"):
                 raise PotentialError("LAMMPS provider supports only real or metal units")
+            if expected_units is not None and units != expected_units:
+                raise PotentialError(
+                    f"LAMMPS engine uses {units!r} units, which disagrees with requested {expected_units!r}"
+                )
             self.unit_style = units
             self.energy_factor = KCAL_MOL_TO_AU if units == "real" else EV_TO_AU
             # Native pressure conversion preserves LAMMPS' own constants and

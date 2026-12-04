@@ -59,14 +59,20 @@ class _Driver:
         deadline = time.monotonic() + timeout
         status = self.status(deadline)
         if status == "NEEDINIT":
-            self.header("INIT", deadline)
-            self.send(struct.pack("=ii", bead, len(init)) + init, deadline)
+            self.send(
+                b"INIT        " + struct.pack("=ii", bead, len(init)) + init,
+                deadline,
+            )
             status = self.status(deadline)
         if status != "READY":
             raise PotentialError(f"i-PI expected READY, received {status}")
-        self.header("POSDATA", deadline)
-        self.send(cell_payload + struct.pack("=i", len(frame))
-                  + frame.astype("=f8").tobytes(), deadline)
+        self.send(
+            b"POSDATA     "
+            + cell_payload
+            + struct.pack("=i", len(frame))
+            + np.ascontiguousarray(frame, dtype="=f8").tobytes(),
+            deadline,
+        )
         while True:
             status = self.status(deadline)
             if status == "HAVEDATA":
@@ -142,6 +148,10 @@ class IPIPotential(Potential):
                 self._owns_unix = True
             else:
                 self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    self.server.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
                 self.server.bind((host, int(port)))
             self.server.listen(self.clients)
             self.address = self.server.getsockname()
@@ -208,6 +218,11 @@ class IPIPotential(Potential):
                 raise PotentialError(
                     f"i-PI timed out waiting for clients ({len(self._drivers)}/{self.clients} connected)"
                 ) from exc
+            if not self.unix and getattr(connection, "family", None) in (socket.AF_INET, socket.AF_INET6):
+                try:
+                    connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
             # close() may run while accept() blocks. Never append an unowned
             # connection after the shutdown path has taken its snapshot.
             with self._lifecycle_lock:

@@ -209,13 +209,104 @@ class ElectronicFrictionDynamics(Dynamics):
         return self.step(state, bias)
 
     def propagate(self, state, steps, **options):
+        # Use the native C++ centroid-friction block automatically whenever
+        # the dynamics and options qualify; fall back to transactional Python
+        # propagation otherwise while recording the exact fallback reason.
+        from .friction_block import native_friction_plan, propagate_friction_block
+        from .momentum_refresh import MAX_PREDRAWN_BYTES
+        from .propagation import NativeUnavailableError, PropagationResult
+        from .validation import checked_integer
+
+        bias = options.get("bias", None)
+        observe = options.get("observe", None)
+        sample_interval = options.get("sample_interval", 1)
+        record_centroids = options.get("record_centroids", True)
+        backend = options.get("backend", None)
+        fragment_data = options.get("fragment_data", ())
+        unknown = set(options) - {
+            "bias", "observe", "sample_interval", "record_centroids",
+            "backend", "fragment_data",
+        }
+        selected = self.loop_backend if backend is None else backend
+        if (not unknown and selected in ("auto", "native")
+                and bias is None and observe is None and not fragment_data):
+            try:
+                native_friction_plan(self)
+                can_native = True
+            except NativeUnavailableError:
+                if selected == "native":
+                    raise
+                can_native = False
+            if can_native:
+                nsteps = checked_integer(steps, "steps")
+                stride = checked_integer(sample_interval, "sample_interval")
+                self._check_parameters()
+                self.integrator._check(state.q, state.p)
+                self._check_fixed(state.q, state.p)
+                offsets = np.arange(stride, nsteps + 1, stride, dtype=np.int64)
+                if not len(offsets) or offsets[-1] != nsteps:
+                    offsets = np.append(offsets, nsteps)
+                rows, natoms = len(offsets), len(self.masses)
+                es = np.empty(rows, dtype=float)
+                cs = np.empty((rows, natoms, 3), dtype=float) if record_centroids else None
+                start_step = int(state.step)
+                initial_energy = float(self.energy(state))
+                if not np.isfinite(initial_energy):
+                    raise FloatingPointError("nonfinite ring-polymer energy")
+                nd = 3 * natoms
+                max_chunk = min(4096, max(1, MAX_PREDRAWN_BYTES // max(1, (2 + 4 * nd) * 8)))
+                trial = state.copy()
+                rng0 = copy.deepcopy(self.rng.bit_generator.state)
+                stats0 = copy.deepcopy(self.propagation_stats)
+                last0 = self.last_step_backend
+                min_energy = np.inf
+                max_energy = -np.inf
+                try:
+                    done = 0
+                    row = 0
+                    while done < nsteps:
+                        chunk = min(max_chunk, nsteps - done)
+                        mask = np.ones(chunk, dtype=np.uint8)
+                        block_res = propagate_friction_block(
+                            self, trial, chunk, observe=mask,
+                            record_energy=True, check_energy=True,
+                            record_previous=False, raise_on_error=True,
+                        )
+                        min_energy = min(min_energy, float(np.min(block_res.energies)))
+                        max_energy = max(max_energy, float(np.max(block_res.energies)))
+                        chunk_rows = 0
+                        while row + chunk_rows < rows and offsets[row + chunk_rows] <= done + chunk:
+                            chunk_rows += 1
+                        if chunk_rows:
+                            local_idx = offsets[row:row + chunk_rows] - done - 1
+                            es[row:row + chunk_rows] = block_res.energies[local_idx]
+                            if cs is not None:
+                                cs[row:row + chunk_rows] = block_res.centroids[local_idx]
+                            row += chunk_rows
+                        done += chunk
+                except BaseException:
+                    self.rng.bit_generator.state = rng0
+                    self.propagation_stats = stats0
+                    self.last_step_backend = last0
+                    raise
+                state.q[:] = trial.q
+                state.p[:] = trial.p
+                state.step, state.time = trial.step, trial.time
+                return PropagationResult(
+                    start_step + offsets, es, cs, None,
+                    initial_energy, float(min_energy), float(max_energy),
+                    "native", None,
+                )
+
         # The public function also owns the RNG transaction, so direct imports
         # of pyrpmd.propagation.propagate have the same failure semantics.
         result = super().propagate(state, steps, **options)
         if result.backend == "python":
-            from .friction_block import native_friction_plan
-            from .propagation import NativeUnavailableError
             try:
+                if bias is not None or observe is not None or fragment_data:
+                    raise NativeUnavailableError(
+                        "native electronic friction requires unbiased dynamics without CV callbacks"
+                    )
                 native_friction_plan(self)
                 reason = "transactional EF propagate uses Python; native EF uses propagate_block"
             except NativeUnavailableError as error:

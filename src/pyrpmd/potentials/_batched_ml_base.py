@@ -170,7 +170,7 @@ class _TensorBatchPotential(_BoundPotential):
     def evaluate(self, positions):
         x = self._coordinates(positions)
         q = self.torch.as_tensor(x, dtype=self.dtype, device=self.device)
-        result = self.evaluate_tensor(q)
+        result = self.evaluate_tensor(q, check_finite=False)
         return validate_result(PESResult(
             result.energy.detach().cpu().numpy(),
             result.forces.detach().cpu().numpy(),
@@ -262,7 +262,7 @@ class _TensorBatchPotential(_BoundPotential):
             f"{attempted_frames}, e.g. 1)"
         )
 
-    def evaluate_tensor(self, positions):
+    def evaluate_tensor(self, positions, *, check_finite=None):
         """Evaluate AU coordinates on the declared device, returning AU tensors.
 
         Float64 is directly compatible with the current ``TorchPES`` contract.
@@ -275,6 +275,12 @@ class _TensorBatchPotential(_BoundPotential):
         retry, precision change, device fallback, or dynamic post-failure frame
         splitting is performed after a backend failure, including CUDA
         out-of-memory errors.
+
+        On CUDA, per-call ``.item()`` host synchronizations are deferred by
+        default (``check_finite=None`` resolves to ``False`` on CUDA and
+        ``True`` on CPU): ``TorchDynamics`` checks finiteness once per block on
+        device and ``evaluate()`` validates on the host boundary. Pass
+        ``check_finite=True`` to force synchronous CUDA finite checks.
         """
         from ..torch_backend import TensorPESResult
 
@@ -294,7 +300,8 @@ class _TensorBatchPotential(_BoundPotential):
         if (self.device.type == "cuda" and self.dtype == torch.float32
                 and torch.backends.cuda.matmul.allow_tf32):
             raise PotentialError("TF32 must be disabled for float32 batched ML evaluation; reduced precision is not implicit")
-        if not torch.isfinite(positions).all().item():
+        sync_finite = (self.device.type != "cuda") if check_finite is None else bool(check_finite)
+        if sync_finite and not torch.isfinite(positions).all().item():
             raise PotentialError("PES coordinates contain NaN/Inf")
         frames = len(positions)
         attempted_frames = frames
@@ -353,11 +360,12 @@ class _TensorBatchPotential(_BoundPotential):
                         torch.cat(virials, dim=0) if virials else None,
                     )
                     del energies, forces, virials
-            checked = [result.energy, result.forces]
-            if result.virial is not None:
-                checked.append(result.virial)
-            if not torch.stack([torch.isfinite(v).all() for v in checked]).all().item():
-                raise PotentialError("batched ML model returned nonfinite energy/forces/virial")
+            if sync_finite:
+                checked = [result.energy, result.forces]
+                if result.virial is not None:
+                    checked.append(result.virial)
+                if not torch.stack([torch.isfinite(v).all() for v in checked]).all().item():
+                    raise PotentialError("batched ML model returned nonfinite energy/forces/virial")
             return result
         except PotentialError:
             raise
@@ -367,18 +375,19 @@ class _TensorBatchPotential(_BoundPotential):
                 f"{self.metadata['provider']} batch evaluation failed: {exc}{hint}"
             ) from exc
 
-    def as_torch_pes(self):
-        """Borrow this float64 provider through the existing ``TorchPES`` type.
+    def as_torch_pes(self, *, allow_float32=False):
+        """Borrow this provider through the existing ``TorchPES`` type.
 
         The current dynamics code uses an explicit TorchPES type check. This
-        forwarding adapter satisfies it without editing ``torch_backend.py``,
-        wrapping model inference again, moving data, or changing precision.
-        Keep this provider open for the lifetime of the borrowed adapter.
+        forwarding adapter satisfies it without wrapping model inference again,
+        moving data, or changing precision. Keep this provider open for the
+        lifetime of the borrowed adapter.
         """
         from ..torch_backend import TorchPES
 
-        if (self.dtype != self.torch.float64 or self.energy_dtype != self.torch.float64
-                or (self.virial and self.virial_dtype != self.torch.float64)):
+        target_dtype = self.dtype if (allow_float32 and self.dtype == self.torch.float32) else self.torch.float64
+        if (self.dtype != target_dtype or self.energy_dtype != target_dtype
+                or (self.virial and self.virial_dtype != target_dtype)):
             raise ValueError("the current TorchPES dynamics contract requires float64; no precision conversion")
         if self.closed:
             raise PotentialError("cannot adapt a closed batched ML provider")
@@ -387,6 +396,7 @@ class _TensorBatchPotential(_BoundPotential):
             def __init__(self, provider):
                 self.provider = provider
                 self.device = provider.device
+                self.dtype = provider.dtype
 
             @property
             def metadata(self):

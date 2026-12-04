@@ -122,10 +122,92 @@ def _validate_options(optimizer=None, rate=None, splitting=None):
             rate[name] = positive_integer(rate[name], name)
 
 
-def _provider_identity(potential, declared):
-    identity = _mapping(declared, "potential_identity")
-    if not identity:
-        raise ValueError("potential_identity must explicitly identify the PES and its scientific parameters")
+def _extract_portable_state(obj, depth=0):
+    """Extract deterministic JSON-portable parameter state from a PES object."""
+    if depth > 4:
+        return None
+    if callable(getattr(obj, "to_dict", None)):
+        try:
+            return _portable(obj.to_dict(), "potential_parameters")
+        except Exception:
+            pass
+    attrs = {}
+    if hasattr(obj, "__dict__"):
+        attrs.update(obj.__dict__)
+    for cls in type(obj).__mro__:
+        slots = getattr(cls, "__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for slot in slots:
+            if slot in ("__dict__", "__weakref__"):
+                continue
+            attr_name = (f"_{cls.__name__}{slot}"
+                         if slot.startswith("__") and not slot.endswith("__") else slot)
+            if attr_name not in attrs and hasattr(obj, attr_name):
+                attrs[attr_name] = getattr(obj, attr_name)
+    skip_tokens = ("cache", "lock", "native", "ctx", "context", "pool", "rng")
+    params = {}
+    for key in sorted(attrs):
+        if key.startswith("_") and any(tok in key.lower() for tok in skip_tokens):
+            continue
+        val = attrs[key]
+        if callable(val):
+            continue
+        try:
+            params[key] = _portable(val, "potential_parameters")
+        except (TypeError, ValueError):
+            if hasattr(val, "__dict__") or hasattr(type(val), "__slots__"):
+                nested = _extract_portable_state(val, depth + 1)
+                if nested:
+                    params[key] = nested
+    return params or None
+
+
+def _provider_identity(potential, declared, *, raw_potential=None):
+    from ..io import _stable_live_value
+    from ..potentials import _LivePotentialSpec
+
+    if declared is None:
+        target = potential if raw_potential is None else raw_potential
+        if isinstance(target, _LivePotentialSpec):
+            target = target.potential
+        identity = {
+            "auto_derived": True,
+            "provider": f"{type(target).__module__}:{type(target).__qualname__}",
+        }
+        if callable(target) and not callable(getattr(target, "evaluate", None)):
+            qual = getattr(target, "__qualname__", getattr(target, "__name__", None))
+            if isinstance(qual, str) and qual:
+                identity["callable"] = f"{getattr(target, '__module__', '')}:{qual}"
+            code = getattr(target, "__code__", None)
+            closure = getattr(target, "__closure__", None)
+            if code is not None and closure:
+                captured = {}
+                for var, cell in zip(code.co_freevars, closure):
+                    try:
+                        val = cell.cell_contents
+                    except ValueError:
+                        continue
+                    if not callable(val):
+                        try:
+                            captured[var] = _portable(val, "potential_parameters")
+                        except (TypeError, ValueError):
+                            captured[var] = _stable_live_value(val)
+                if captured:
+                    identity["closure"] = captured
+        else:
+            params = _extract_portable_state(target)
+            if params:
+                identity["parameters"] = params
+            else:
+                identity["live_state"] = _stable_live_value(target)
+        meta = getattr(potential, "metadata", None)
+        if isinstance(meta, dict) and meta:
+            identity["metadata"] = meta
+    else:
+        identity = _mapping(declared, "potential_identity")
+        if not identity:
+            raise ValueError("potential_identity must explicitly identify the PES and its scientific parameters")
     if not callable(getattr(potential, "evaluate", None)):
         raise ValueError("potential must implement evaluate(x) in atomic units")
     sources = {}
@@ -138,6 +220,13 @@ def _provider_identity(potential, declared):
                 filename = None
             if filename and Path(filename).is_file():
                 sources[name] = file_sha256(filename)
+    if raw_potential is not None and raw_potential is not potential and callable(raw_potential):
+        try:
+            filename = inspect.getsourcefile(raw_potential)
+        except (TypeError, OSError):
+            filename = None
+        if filename and Path(filename).is_file():
+            sources["callable"] = file_sha256(filename)
     return _portable({"declared": identity,
                       "provider_class": f"{type(potential).__module__}:{type(potential).__qualname__}",
                       "provider_source_sha256": sources,
@@ -195,7 +284,7 @@ def _convergence(log_values, relative_tolerance, resolutions, minimum_ratio):
             "relative_change_definition": "max(value_a,value_b)/min(value_a,value_b)-1"}
 
 
-def run_instanton(potential, masses, initial_path, *, bead_counts, potential_identity,
+def run_instanton(potential, masses, initial_path, *, bead_counts, potential_identity=None,
                   mode="rate", temperature_kelvin=None, reactants=None,
                   active_mask=None, transition_state=None, energy_reference_hartree=0.0,
                   optimizer_options=None, rate_options=None, imaginary_times_au=None,
@@ -263,7 +352,13 @@ def run_instanton(potential, masses, initial_path, *, bead_counts, potential_ide
     if tolerance >= 1:
         raise ValueError("convergence_relative_tolerance must be smaller than one")
     reference = finite_real(energy_reference_hartree, "energy_reference_hartree")
-    provider = _provider_identity(potential, potential_identity)
+    from ..potentials import as_potential
+    raw_potential = potential
+    try:
+        potential = as_potential(potential)
+    except TypeError as exc:
+        raise ValueError("potential must implement evaluate(x) in atomic units") from exc
+    provider = _provider_identity(potential, potential_identity, raw_potential=raw_potential)
     identity = {"schema": _SCHEMA, "mode": mode, "potential": provider,
                 "masses": masses, "initial_path_bohr": q, "active_mask": mask,
                 "bead_counts": counts, "convergence_relative_tolerance": tolerance,

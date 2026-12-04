@@ -46,8 +46,12 @@ def test_jaxpip_gpu_rate_contract_is_accepted_without_importing_accelerator():
         ("metatomic", {"model": "mta.pt", "device": "cuda:0"}),
         ("free", {}),
         ("harmonic", {"params": {"k": 0.5}}),
+        ("morse_pair", {}),
+        ("double_well", {}),
         ("periodic_cosine", {}),
         ("builtin", {"name": "harmonic"}),
+        ("builtin", {"name": "morse_pair"}),
+        ("builtin", {"name": "double_well"}),
         ("cabi", {"library": "libpes.so", "params": {"device": "cuda:0"}}),
         ("native", {"library": "libpes.so", "params": {"device": "cuda:0"}}),
         ("cabi", {"library": "libpes.so"}),
@@ -69,9 +73,7 @@ def test_torch_rate_widened_provider_validation_accepts_tensor_workflow_provider
         ("lammps", {"model": "in.lammps"}),
         ("openmm", {"model": "system.xml"}),
         ("mace", {"model": "mace.model"}),
-        ("morse_pair", {}),
-        ("double_well", {}),
-        ("builtin", {"name": "morse_pair"}),
+        ("builtin", {"name": "unsupported_model"}),
     ],
 )
 def test_torch_rate_rejects_host_only_and_unsupported_providers_at_preflight(

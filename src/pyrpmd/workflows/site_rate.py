@@ -33,10 +33,12 @@ from ..cv import Cartesian
 from ..cv_periodic import FractionalCoordinate, LinearProjection
 from ..dynamics import Dynamics, State
 from ..parallel import root_call, run_tasks, task_potential
-from ..propagation import combine_propagation_stats, loop_options
+from ..propagation import PropagationError, combine_propagation_stats, loop_options
+from ..momentum_refresh import plan_refresh
 from ..trajectory_batch import map_trajectory_tasks, task_provider, trajectory_batch_size
 from ..units import parse_quantity, unit_factor
 from .fes import resolve_umbrellas, run_fes
+from .sampling import AndersenSchedule
 from .common import _dimension, _fingerprint, checked_integer, jsonable, write_json
 
 
@@ -64,8 +66,14 @@ _CONSTANT_CV_METHODS = {
 }
 
 
+_ORIG_CONSTRAINED_STEP = constrained_step
+_ORIG_DYNAMICS_STEP = Dynamics.step
+
+
 class SiteSurface:
     """Shift a scalar differentiable centroid CV to a zero-level constraint."""
+
+    estimator = "centroid"
 
     def __init__(self, cv, value):
         self.cv = cv
@@ -74,6 +82,24 @@ class SiteSurface:
     def centroid_value_gradient(self, q):
         value, gradient = _centroid_value_gradient(self.cv, q)
         return value - self.value, gradient
+
+
+_ORIG_SITE_SURFACE_METHODS = {
+    "centroid_value_gradient": SiteSurface.centroid_value_gradient,
+}
+
+
+class _SiteObserveAdapter:
+    """Fallback observation wrapper for custom plugins lacking .value(q)."""
+
+    dimension = 1
+
+    def __init__(self, surface):
+        self._surface = surface
+
+    def value(self, q):
+        val, _ = self._surface.centroid_value_gradient(np.asarray(q, dtype=float).mean(axis=0))
+        return np.array([val], dtype=float)
 
 
 def _centroid_value_gradient(cv, q):
@@ -134,8 +160,6 @@ def _setup(config, system):
         raise ValueError("site_rate requires analysis.measure='cv_density'")
     if analysis.get("method", "mbar") != "mbar":
         raise ValueError("site_rate currently requires analysis.method='mbar'")
-    if config.get("dynamics", {}).get("loop_backend") == "native":
-        raise ValueError("site_rate uses checkpointed Python loops; use loop_backend='auto' or 'python'")
     if config.get("sampling", {}).get("thermostat", "andersen") != "andersen":
         raise ValueError("site_rate constrained parents currently use the Andersen thermostat")
     if "dividing_surface" in config.get("recrossing", {}):
@@ -194,6 +218,16 @@ def _setup(config, system):
     if not np.isclose(surface, endpoint, rtol=1e-12, atol=1e-12 * (basin[1] - basin[0])):
         raise ValueError("site dividing surface must be the upper basin boundary for +1 or lower for -1")
     surface = endpoint
+    if config.get("dynamics", {}).get("loop_backend") == "native":
+        if not config.get("native", config.get("dynamics", {}).get("native", True)):
+            raise ValueError("site_rate with loop_backend='native' requires native=True")
+        from ..block_propagation import NotNative, cv_descriptor
+        try:
+            cv_descriptor(SiteSurface(cv, float(surface)), system.natoms)
+        except NotNative as exc:
+            raise ValueError(
+                f"site_rate CV {type(cv).__name__} does not support loop_backend='native'"
+            ) from exc
     _validate_centroid_contract(cv, system.geometry, config["beads"])
     metric = _mass_metric(cv, system.geometry, system.masses)
     beta = float(config["beta"])
@@ -566,26 +600,52 @@ def _parent_task(task):
         interval = checked_integer(config["sampling"].get("andersen_interval", 10), "sampling.andersen_interval")
         checkpoint_steps = checked_integer(config.get("output", {}).get("checkpoint_steps", 1000), "output.checkpoint_steps")
         save()
+        patched_step = constrained_step is not _ORIG_CONSTRAINED_STEP
         try:
-            while elapsed < target:
-                old_rng = copy.deepcopy(dyn.rng.bit_generator.state)
-                candidate = state.copy()
-                try:
-                    if candidate.step % interval == 0:
-                        candidate.p[:] = dyn.sample_momenta()
-                        project_momenta(candidate.p, candidate.q, surface, system.masses)
-                    constrained_step(dyn, candidate, surface, options["constraint_tolerance"])
-                except BaseException:
-                    dyn.rng.bit_generator.state = old_rng
-                    raise
-                production = elapsed + 1 - options["equilibration_steps"]
-                next_snapshots = snapshots
-                if production > 0 and production % options["parent_interval_steps"] == 0:
-                    next_snapshots = [*snapshots, candidate.q.copy()]
-                state, elapsed, snapshots = candidate, elapsed + 1, next_snapshots
-                dyn.propagation_stats["python_steps"] += 1
-                if elapsed % checkpoint_steps == 0:
-                    save()
+            if patched_step:
+                while elapsed < target:
+                    old_rng = copy.deepcopy(dyn.rng.bit_generator.state)
+                    candidate = state.copy()
+                    try:
+                        if candidate.step % interval == 0:
+                            candidate.p[:] = dyn.sample_momenta()
+                            project_momenta(candidate.p, candidate.q, surface, system.masses)
+                        constrained_step(dyn, candidate, surface, options["constraint_tolerance"])
+                    except BaseException:
+                        dyn.rng.bit_generator.state = old_rng
+                        raise
+                    production = elapsed + 1 - options["equilibration_steps"]
+                    next_snapshots = snapshots
+                    if production > 0 and production % options["parent_interval_steps"] == 0:
+                        next_snapshots = [*snapshots, candidate.q.copy()]
+                    state, elapsed, snapshots = candidate, elapsed + 1, next_snapshots
+                    dyn.propagation_stats["python_steps"] += 1
+                    if elapsed % checkpoint_steps == 0:
+                        save()
+            else:
+                clock = AndersenSchedule(interval, "fixed")
+                block_backend = "python" if (not dyn.native and dyn.loop_backend == "auto") else None
+                while elapsed < target:
+                    count = min(dyn.block_steps, 4096, target - elapsed,
+                                checkpoint_steps - elapsed % checkpoint_steps)
+                    plan = plan_refresh(dyn, clock, state.step, count, projection="centroid_constraint")
+                    count = int(plan.steps)
+                    production = elapsed + np.arange(1, count + 1) - options["equilibration_steps"]
+                    observed = (production > 0) & (production % options["parent_interval_steps"] == 0)
+                    block = dyn.propagate_block(
+                        state, count, constraint=surface,
+                        constraint_tolerance=options["constraint_tolerance"],
+                        refresh=plan, observe=observed, record_energy=False,
+                        record_states=True,
+                        backend=block_backend, raise_on_error=False,
+                    )
+                    elapsed += block.completed
+                    if block.q is not None and len(block.q):
+                        snapshots.extend(q.copy() for q in block.q)
+                    if block.error is not None:
+                        raise PropagationError(block)
+                    if elapsed % checkpoint_steps == 0:
+                        save()
         except BaseException:
             save()
             raise
@@ -660,18 +720,46 @@ def _child_task(task):
 
         checkpoint_steps = checked_integer(config.get("output", {}).get("checkpoint_steps", 1000), "output.checkpoint_steps")
         save()
+        patched_step = Dynamics.step is not _ORIG_DYNAMICS_STEP
+        has_cv_value = callable(getattr(cv, "value", None))
+        obs_cv = cv if has_cv_value else _SiteObserveAdapter(surface)
+        block_backend = "python" if (not dyn.native and dyn.loop_backend == "auto") else None
         try:
             for branch, sign in enumerate((1, -1)):
-                while states[branch].step < nsteps:
-                    candidate = states[branch].copy()
-                    dyn.step(candidate)  # No thermostat, constraint, or umbrella.
-                    value, _ = surface.centroid_value_gradient(candidate.q.mean(axis=0))
-                    contribution = sign * velocity * (metadata["direction"] * value > 0)
-                    numerator[branch, candidate.step - 1] = contribution
-                    states[branch] = candidate
-                    dyn.propagation_stats["python_steps"] += 1
-                    if sum(state.step for state in states) % checkpoint_steps == 0:
-                        save()
+                if patched_step:
+                    while states[branch].step < nsteps:
+                        candidate = states[branch].copy()
+                        dyn.step(candidate)  # No thermostat, constraint, or umbrella.
+                        value, _ = surface.centroid_value_gradient(candidate.q.mean(axis=0))
+                        contribution = sign * velocity * (metadata["direction"] * value > 0)
+                        numerator[branch, candidate.step - 1] = contribution
+                        states[branch] = candidate
+                        dyn.propagation_stats["python_steps"] += 1
+                        if sum(state.step for state in states) % checkpoint_steps == 0:
+                            save()
+                else:
+                    while states[branch].step < nsteps:
+                        start = states[branch].step
+                        total_done = states[0].step + states[1].step
+                        count = min(
+                            dyn.block_steps, 4096, nsteps - start,
+                            checkpoint_steps - total_done % checkpoint_steps,
+                        )
+                        block = dyn.propagate_block(
+                            states[branch], count, cv=obs_cv,
+                            record_energy=False,
+                            backend=block_backend, raise_on_error=False,
+                        )
+                        if block.completed:
+                            shifted = (block.values[:, 0] - surface.value
+                                       if has_cv_value else block.values[:, 0])
+                            numerator[branch, start:start + block.completed] = (
+                                sign * velocity * (metadata["direction"] * shifted > 0)
+                            )
+                        if block.error is not None:
+                            raise PropagationError(block)
+                        if (states[0].step + states[1].step) % checkpoint_steps == 0:
+                            save()
                 if not np.isfinite(final[branch]):
                     final[branch] = dyn.energy(states[branch])
                 save()

@@ -157,7 +157,140 @@ def _complex_array(value, name):
     return real + 1j * imag if np.any(imag != 0) else real
 
 
-def _model(raw):
+_DIABATIC_PYTHON_FIELDS = frozenset((
+    "factory", "function", "params", "units", "derivative", "batched",
+    "trajectory_batch_safe", "natoms", "nstates", "coordinates",
+))
+
+
+def _diabatic_python_model(raw, base_directory, system_spec):
+    from .io import file_sha256, jsonable, split_plugin_reference
+    from .nonadiabatic import validate_diabatic_result
+    from .nonadiabatic_registry import _diabatic_python_from_dict
+    from .potentials.base import PotentialError
+
+    if not isinstance(raw, Mapping):
+        raise _error("model must be a table")
+    # Accept either nested model={name="diabatic_python", params={factory=...}}
+    # or flat model={name|provider="diabatic_python", factory=..., params={...}}.
+    if "factory" in raw or "function" in raw:
+        allowed_outer = {"name", "provider"} | _DIABATIC_PYTHON_FIELDS
+        spec = _table(raw, "model", allowed_outer)
+        cfg = {k: spec[k] for k in spec if k not in ("name", "provider")}
+    else:
+        spec = _table(raw, "model", {"name", "provider", "params"})
+        cfg = _table(spec.get("params", {}), "model.params", _DIABATIC_PYTHON_FIELDS)
+    if ("factory" in cfg) == ("function" in cfg):
+        raise _error("diabatic_python model requires exactly one of factory or function")
+    key = "factory" if "factory" in cfg else "function"
+    target = cfg[key]
+    if not isinstance(target, str):
+        raise _error(f"diabatic_python {key} must be module:callable or file.py:callable")
+    module, sep, attr = split_plugin_reference(target)
+    if sep != ":" or not module.strip() or not attr.strip():
+        raise _error(f"diabatic_python {key} must be module:callable or file.py:callable")
+    file_hash = None
+    if module.lower().endswith(".py"):
+        path = Path(module).expanduser()
+        path = (Path(base_directory) / path).resolve() if not path.is_absolute() else path.resolve()
+        if not path.is_file():
+            raise _error(f"diabatic_python {key} file does not exist: {path}")
+        target = f"{path}:{attr}"
+        file_hash = file_sha256(path)
+    factory_params = cfg.get("params", {})
+    if not isinstance(factory_params, Mapping):
+        raise _error("diabatic_python params must be a table")
+    if key == "function" and factory_params:
+        raise _error("diabatic_python params require factory, not function")
+    units = cfg.get("units")
+    if units is not None and not isinstance(units, Mapping):
+        raise _error("diabatic_python units must be a table")
+    derivative = _choice(cfg.get("derivative", "gradient"), "model.derivative", {"gradient", "force"})
+    batched = cfg.get("batched", "auto")
+    if batched not in ("auto", True, False) or (isinstance(batched, (int, np.integer)) and not isinstance(batched, (bool, np.bool_))):
+        raise _error("diabatic_python batched must be 'auto', true, or false")
+    if isinstance(batched, np.bool_):
+        batched = bool(batched)
+    tbs = cfg.get("trajectory_batch_safe")
+    if tbs is not None:
+        tbs = _boolean(tbs, "diabatic_python.trajectory_batch_safe")
+    natoms = _integer(cfg["natoms"], "diabatic_python.natoms") if "natoms" in cfg else None
+    nstates = _integer(cfg["nstates"], "diabatic_python.nstates") if "nstates" in cfg else None
+    identity = {
+        "schema": "pyrpmd.diabatic_python_model",
+        "version": 1,
+        "model": "diabatic_python",
+        "provider": "diabatic_python",
+        key: target,
+        "params": jsonable(dict(factory_params)),
+        "units": None if units is None else jsonable(dict(units)),
+        "derivative": derivative,
+        "batched": batched,
+        "trajectory_batch_safe": tbs,
+    }
+    if file_hash is not None:
+        identity["factory_sha256"] = file_hash
+    if natoms is not None:
+        identity["natoms"] = natoms
+    if nstates is not None:
+        identity["nstates"] = nstates
+    try:
+        pot = _diabatic_python_from_dict(identity)
+    except (ImportError, AttributeError, TypeError, ValueError, OverflowError, PotentialError) as exc:
+        raise _error(f"diabatic_python model: {exc}") from exc
+    try:
+        if not hasattr(pot, "natoms"):
+            inferred = None
+            if isinstance(system_spec, Mapping):
+                if "masses" in system_spec and isinstance(system_spec["masses"], (list, tuple, np.ndarray)):
+                    inferred = len(system_spec["masses"])
+                elif "positions" in system_spec and isinstance(system_spec["positions"], (list, tuple, np.ndarray)):
+                    inferred = len(system_spec["positions"])
+            if not inferred or inferred < 1:
+                raise _error("diabatic_python model requires natoms or system.masses")
+            pot.natoms = int(inferred)
+        elif natoms is not None and pot.natoms != natoms:
+            raise _error("diabatic_python natoms disagrees with model")
+        if "coordinates" in cfg:
+            coords_raw = cfg["coordinates"]
+            _no_booleans(coords_raw, "diabatic_python.coordinates")
+            coords_arr = np.asarray(coords_raw)
+            if (coords_arr.ndim != 1 or coords_arr.dtype.kind not in "iu"
+                    or np.any(coords_arr < 0) or np.any(coords_arr >= 3 * pot.natoms)
+                    or len(np.unique(coords_arr)) != len(coords_arr)):
+                raise _error("diabatic_python.coordinates must be distinct integers in [0, 3*natoms)")
+            pot.coordinates = tuple(int(c) for c in coords_arr)
+        elif not hasattr(pot, "coordinates"):
+            pot.coordinates = tuple(range(3 * pot.natoms))
+        if not hasattr(pot, "nstates"):
+            probe_q = np.zeros((1, pot.natoms, 3), dtype=float)
+            if pot.natoms > 1:
+                probe_q[0, :, 0] = np.arange(pot.natoms, dtype=float) * 2.0
+            if isinstance(system_spec, Mapping) and "positions" in system_spec:
+                try:
+                    pos = np.asarray(system_spec["positions"], dtype=float)
+                    if pos.shape == (pot.natoms, 3) and np.isfinite(pos).all():
+                        factor = 1.0
+                        if "unit" in system_spec and system_spec["unit"] in ("bohr", "angstrom"):
+                            factor = parse_quantity("1 " + system_spec["unit"], "length")
+                        probe_q = (pos * factor)[None]
+                except Exception:
+                    pass
+            res = validate_diabatic_result(pot.evaluate(probe_q), probe_q.shape)
+            pot.nstates = int(res.matrix.shape[1])
+        pot._identity["natoms"] = int(pot.natoms)
+        pot._identity["nstates"] = int(pot.nstates)
+        pot._identity["coordinates"] = list(pot.coordinates)
+        return pot
+    except BaseException:
+        pot.close()
+        raise
+
+
+def _model(raw, *, base_directory=".", system_spec=None):
+    if isinstance(raw, Mapping) and (
+            raw.get("name") == "diabatic_python" or raw.get("provider") == "diabatic_python"):
+        return _diabatic_python_model(raw, base_directory, system_spec)
     spec = _table(raw, "model", {"name", "params"})
     name = _choice(spec.get("name"), "model.name", _MODELS)
     factory, allowed = _MODELS[name]
@@ -474,75 +607,83 @@ def resolve_nonadiabatic_job(raw, *, base_directory=".", input_path=None):
             if list(value) != system_spec["symbols"]:
                 raise _error("model.params.symbols and system.symbols disagree")
         params["symbols"] = system_spec["symbols"]
-    model = _model(model_spec)
-    if isinstance(model, NewnsAndersonModel) and method not in {"iesh", "rp-iesh"}:
-        raise _error("newns_anderson requires method='iesh' or 'rp-iesh' "
-                     "so its bare nuclear potential is counted once per bead")
-    symbols = tuple(getattr(model,"symbols",("X",)*model.natoms))
-    if "symbols" in system_spec and tuple(system_spec["symbols"]) != symbols:
-        raise _error("system.symbols must match the molecular PES atom order; reduced models use X")
-    if "unit" in system_spec:
-        unit = _choice(system_spec["unit"],"system.unit",{"bohr","angstrom"})
-        if "positions" not in system_spec:
-            raise _error("system.unit requires explicit system.positions")
-        system_spec["positions"] = (_real_array(system_spec["positions"],"system.positions",(model.natoms,3))
-                                    *parse_quantity("1 "+unit,"length")).tolist()
-    masses = _masses(system_spec.get("masses", _MISSING), model)
-    if method in {"iesh", "rp-iesh"}:
-        options, dt, native = _dynamics(root.get("dynamics", {}), method, root)
-        options.setdefault("nelectrons", max(model.nstates // 2, 1))
-        if not 1 <= options["nelectrons"] <= model.nstates:
-            raise _error("dynamics.nelectrons must be in [1, model.nstates]")
-        initial, geometry, warning = _initial(root.get("initial", {}), method, model, system_spec,
-                                             nelectrons=options["nelectrons"])
-    else:
-        initial, geometry, warning = _initial(root.get("initial", {}), method, model, system_spec)
-    metadata = getattr(model, "metadata", {})
-    system = System(symbols=symbols, masses=masses, geometry=geometry,
-                    charge=metadata.get("charge", 0),
-                    multiplicity=metadata.get("multiplicity", 1))
-    ensemble = _table(root.get("ensemble", {}), "ensemble", {"trajectories", "steps", "sample_stride"})
-    if "steps" not in ensemble:
-        raise _error("ensemble.steps is required (a nonnegative integer)")
-    ensemble = {
-        "trajectories": _integer(ensemble.get("trajectories", 32), "ensemble.trajectories"),
-        "steps": _integer(ensemble["steps"], "ensemble.steps", 0),
-        "sample_stride": _integer(ensemble.get("sample_stride", 1), "ensemble.sample_stride"),
-    }
-    if method not in {"iesh", "rp-iesh"}:
-        options, dt, native = _dynamics(root.get("dynamics", {}), method, root)
-    parallel = _parallel(root.get("parallel", {}))
-    output = _table(root.get("output", {}), "output", {"directory"})
-    directory = output.get("directory", "runs/nonadiabatic")
-    if not isinstance(directory, (str, Path)) or not str(directory).strip():
-        raise _error("output.directory must be a nonempty path")
     try:
         base = Path(base_directory).expanduser().resolve()
-        output_path = Path(directory).expanduser()
-        output_path = (base / output_path).resolve() if not output_path.is_absolute() else output_path.resolve()
-        origin = None if input_path is None else str((base / Path(input_path)).resolve())
     except (TypeError, ValueError, OSError, RuntimeError) as exc:
-        raise _error(f"Invalid input/output path: {exc}") from exc
-    _check_reference(model, geometry, method, options)
-    notes = [warning]
-    if beads == 1:
-        notes.append("beads=1 contains no nuclear ring-polymer delocalization")
-    if method == "rp-iesh":
-        notes.append("rp-iesh uses the Gardner 2023 research centroid approximation: "
-                     "hops balance the centroid energy gap and generally change the full ring-polymer "
-                     "Hamiltonian. The saved hop_energy_change diagnostics separate these changes "
-                     "from integration error; quantum accuracy requires independent validation.")
-    resolved = {
-        "schema_version": 1, "task": "nonadiabatic", "method": method,
-        "model": model.to_dict(), "system": system.to_dict(),
-        "beta": beta, "temperature_K": temperature, "beads": beads, "seed": seed,
-        "initial": initial, "ensemble": ensemble, "dt_au": dt,
-        "native": native, "dynamics": options, "parallel": parallel,
-        "output": {"directory": str(output_path)},
-        "_warnings": notes, "_base_directory": str(base), "_input_path": origin,
-    }
-    if "description" in root:
-        if not isinstance(root["description"], str):
-            raise _error("description must be a string")
-        resolved["description"] = root["description"]
-    return resolved, system
+        raise _error(f"Invalid base_directory path: {exc}") from exc
+    model = _model(model_spec, base_directory=base, system_spec=system_spec)
+    try:
+        if isinstance(model, NewnsAndersonModel) and method not in {"iesh", "rp-iesh"}:
+            raise _error("newns_anderson requires method='iesh' or 'rp-iesh' "
+                         "so its bare nuclear potential is counted once per bead")
+        symbols = tuple(getattr(model,"symbols",("X",)*model.natoms))
+        if "symbols" in system_spec and tuple(system_spec["symbols"]) != symbols:
+            raise _error("system.symbols must match the molecular PES atom order; reduced models use X")
+        if "unit" in system_spec:
+            unit = _choice(system_spec["unit"],"system.unit",{"bohr","angstrom"})
+            if "positions" not in system_spec:
+                raise _error("system.unit requires explicit system.positions")
+            system_spec["positions"] = (_real_array(system_spec["positions"],"system.positions",(model.natoms,3))
+                                        *parse_quantity("1 "+unit,"length")).tolist()
+        masses = _masses(system_spec.get("masses", _MISSING), model)
+        if method in {"iesh", "rp-iesh"}:
+            options, dt, native = _dynamics(root.get("dynamics", {}), method, root)
+            options.setdefault("nelectrons", max(model.nstates // 2, 1))
+            if not 1 <= options["nelectrons"] <= model.nstates:
+                raise _error("dynamics.nelectrons must be in [1, model.nstates]")
+            initial, geometry, warning = _initial(root.get("initial", {}), method, model, system_spec,
+                                                 nelectrons=options["nelectrons"])
+        else:
+            initial, geometry, warning = _initial(root.get("initial", {}), method, model, system_spec)
+        metadata = getattr(model, "metadata", {})
+        system = System(symbols=symbols, masses=masses, geometry=geometry,
+                        charge=metadata.get("charge", 0),
+                        multiplicity=metadata.get("multiplicity", 1))
+        ensemble = _table(root.get("ensemble", {}), "ensemble", {"trajectories", "steps", "sample_stride"})
+        if "steps" not in ensemble:
+            raise _error("ensemble.steps is required (a nonnegative integer)")
+        ensemble = {
+            "trajectories": _integer(ensemble.get("trajectories", 32), "ensemble.trajectories"),
+            "steps": _integer(ensemble["steps"], "ensemble.steps", 0),
+            "sample_stride": _integer(ensemble.get("sample_stride", 1), "ensemble.sample_stride"),
+        }
+        if method not in {"iesh", "rp-iesh"}:
+            options, dt, native = _dynamics(root.get("dynamics", {}), method, root)
+        parallel = _parallel(root.get("parallel", {}))
+        output = _table(root.get("output", {}), "output", {"directory"})
+        directory = output.get("directory", "runs/nonadiabatic")
+        if not isinstance(directory, (str, Path)) or not str(directory).strip():
+            raise _error("output.directory must be a nonempty path")
+        try:
+            output_path = Path(directory).expanduser()
+            output_path = (base / output_path).resolve() if not output_path.is_absolute() else output_path.resolve()
+            origin = None if input_path is None else str((base / Path(input_path)).resolve())
+        except (TypeError, ValueError, OSError, RuntimeError) as exc:
+            raise _error(f"Invalid input/output path: {exc}") from exc
+        _check_reference(model, geometry, method, options)
+        notes = [warning]
+        if beads == 1:
+            notes.append("beads=1 contains no nuclear ring-polymer delocalization")
+        if method == "rp-iesh":
+            notes.append("rp-iesh uses the Gardner 2023 research centroid approximation: "
+                         "hops balance the centroid energy gap and generally change the full ring-polymer "
+                         "Hamiltonian. The saved hop_energy_change diagnostics separate these changes "
+                         "from integration error; quantum accuracy requires independent validation.")
+        resolved = {
+            "schema_version": 1, "task": "nonadiabatic", "method": method,
+            "model": model.to_dict(), "system": system.to_dict(),
+            "beta": beta, "temperature_K": temperature, "beads": beads, "seed": seed,
+            "initial": initial, "ensemble": ensemble, "dt_au": dt,
+            "native": native, "dynamics": options, "parallel": parallel,
+            "output": {"directory": str(output_path)},
+            "_warnings": notes, "_base_directory": str(base), "_input_path": origin,
+        }
+        if "description" in root:
+            if not isinstance(root["description"], str):
+                raise _error("description must be a string")
+            resolved["description"] = root["description"]
+        return resolved, system
+    finally:
+        close = getattr(model, "close", None)
+        if callable(close):
+            close()

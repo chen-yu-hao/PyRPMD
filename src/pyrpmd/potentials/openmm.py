@@ -82,7 +82,23 @@ class OpenMMPotential(Potential):
     def __init__(self, model=None, symbols=None, *, factory=None,
                  factory_kwargs=None, cell=None, pbc=None, device="cpu",
                  platform=None, properties=None, batch_mode="serial",
-                 max_workers=1):
+                 max_workers=1, units=None, position_unit=None, energy_unit=None):
+        if units is not None or position_unit is not None or energy_unit is not None:
+            from .python import _resolve_units_kwargs, unit_factors
+
+            resolved_u = _resolve_units_kwargs(
+                units=units,
+                position_unit=position_unit,
+                energy_unit=energy_unit,
+                default_positions="nm",
+                default_energy="kJ/mol",
+            )
+            lf, ef = unit_factors(resolved_u)
+            if not (np.isclose(lf, 1.0 / BOHR_NM, rtol=1e-12, atol=0.0)
+                    and np.isclose(ef, KJ_MOL_TO_AU, rtol=1e-12, atol=0.0)):
+                raise ValueError(
+                    "OpenMMPotential uses fixed OpenMM units (positions='nm', energy='kJ/mol')"
+                )
         self.closed = False
         self.context = self.integrator = None
         self._contexts, self._integrators = [], []

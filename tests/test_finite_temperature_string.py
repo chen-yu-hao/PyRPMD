@@ -220,8 +220,18 @@ def test_invalid_samples_and_singular_metric_fail_explicitly():
 
 
 def test_checkpoint_requires_explicit_potential_identity(tmp_path):
+    class OpaquePotential:
+        def __init__(self, base):
+            self._base = base
+
+        def evaluate(self, q):
+            return self._base.evaluate(q)
+
     images, sampler = _sampler()
-    sampler.dynamics[0].potential_identity = None
+    opaque = OpaquePotential(sampler.dynamics[0].potential)
+    for dyn in sampler.dynamics:
+        dyn.potential = opaque
+        dyn.potential_identity = None
     with pytest.raises(ValueError, match="potential_identity"):
         finite_temperature_string(images, sampler, checkpoint=tmp_path / "bad.npz")
 

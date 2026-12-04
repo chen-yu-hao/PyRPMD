@@ -25,11 +25,11 @@ FIELDS = {"file", "input", "kernel", "charges", "restart"}
 
 
 def resolve_plumed_job(data, *, base_directory=None, input_path=None):
-    from ..input import JobSpec, InputError, _path
+    from ..input import JobSpec, InputError, _copy_job_data, _path
     base = Path(base_directory or ".").resolve()
     if not isinstance(data, Mapping) or data.get("task") != "plumed":
         raise InputError("resolve_plumed_job requires task='plumed'")
-    raw = deepcopy(dict(data))
+    raw = _copy_job_data(data)
     table = raw.pop("plumed", None)
     if not isinstance(table, dict) or set(table) - FIELDS:
         raise InputError("[plumed] must contain file or input, optional kernel, charges and restart")

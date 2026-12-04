@@ -9,9 +9,13 @@ regenerable view, never the authority for resuming a trajectory.
 
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import ProcessPoolExecutor
 import copy
 import csv
 import json
+import multiprocessing as mp
+import pickle
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -26,6 +30,7 @@ from ..dynamics import Dynamics, State
 from ..io import write_report_json
 from ..warm_start import initial_ring
 from ..parallel import make_task_potential, root_call
+from ..parallel.execution import execution_plan
 from ..potentials import validate_periodic_spec
 from ..propagation import loop_options
 from ..units import parse_quantity
@@ -484,6 +489,246 @@ def _read_shared_checkpoint(config, system, output, cv, options):
             "elapsed": elapsed}
 
 
+_MW_WORKER_STATE = {}
+
+
+def _close_mw_worker():
+    blas_cm = _MW_WORKER_STATE.pop("blas_cm", None)
+    provider = _MW_WORKER_STATE.pop("provider", None)
+    _MW_WORKER_STATE.clear()
+    try:
+        if provider is not None and hasattr(provider, "close"):
+            provider.close()
+    finally:
+        if blas_cm is not None:
+            blas_cm.__exit__(None, None, None)
+
+
+def _init_mw_worker(config, system, output):
+    from multiprocessing.util import Finalize
+    from ..parallel.execution import _blas_thread_limit
+
+    _close_mw_worker()
+    blas_cm = _blas_thread_limit()
+    blas_cm.__enter__()
+    provider = None
+    try:
+        cv, _, options = resolve_metadynamics(config, system)
+        provider = make_task_potential(config["potential"], system)
+        thermostat = config["sampling"].get("thermostat", "andersen")
+        sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
+        walls = resolve_walls(config, system)
+        metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
+                  if options["measure"] == "rate_flux" else None)
+    except BaseException:
+        try:
+            if provider is not None and hasattr(provider, "close"):
+                provider.close()
+        finally:
+            blas_cm.__exit__(None, None, None)
+        raise
+    _MW_WORKER_STATE.update(
+        config=config,
+        system=system,
+        output=str(output),
+        blas_cm=blas_cm,
+        cv=cv,
+        options=options,
+        provider=provider,
+        thermostat=thermostat,
+        sampler=sampler,
+        walls=walls,
+        metric=metric,
+        dynamics_by_replica={},
+        chains_by_replica={},
+        global_hills=[],
+    )
+    Finalize(None, _close_mw_worker, exitpriority=10)
+    atexit.register(_close_mw_worker)
+
+
+def _run_mw_walker_block(ws, payload):
+    (replica, state_in, elapsed, rng_state, stats, chain_state, operator_state,
+     delta_hills, grid_state, stop, reset_hills) = payload
+    config, system, output = ws["config"], ws["system"], ws["output"]
+    cv, options = ws["cv"], ws["options"]
+    thermostat, sampler = ws["thermostat"], ws["sampler"]
+    walls, metric = ws["walls"], ws["metric"]
+    if reset_hills:
+        ws["global_hills"] = list(delta_hills)
+    elif delta_hills:
+        ws["global_hills"].extend(delta_hills)
+    global_hills = ws["global_hills"]
+    base_count = len(global_hills)
+
+    dynamics = ws["dynamics_by_replica"].get(replica)
+    if dynamics is None:
+        dynamics = Dynamics(
+            ws["provider"], system.masses, config["beta"], config["beads"],
+            config["sampling"].get("dt_au", config["dt_au"]),
+            seed=np.random.SeedSequence([int(config.get("seed", 0)), 709, replica]),
+            native=config.get("native", config.get("dynamics", {}).get("native", True)),
+            threads=config.get("parallel", {}).get("threads_per_rank", 1),
+            fixed_atoms=system.fixed_atoms, fixed_positions=system.geometry,
+            **loop_options(config),
+        )
+        ws["dynamics_by_replica"][replica] = dynamics
+    chain = ws["chains_by_replica"].get(replica)
+    if chain is None and thermostat == "nose-hoover-chain":
+        chain = NoseHooverChain(dynamics, **nhc_options(config["sampling"]))
+        ws["chains_by_replica"][replica] = chain
+
+    store_operators = sampler is not None and sampler.operator_checkpoint
+    if state_in is None:
+        state = State(initial_ring(config, system), dynamics.sample_momenta())
+    else:
+        q_in, p_in, step_in, time_in = state_in
+        state = State(np.array(q_in, dtype=float, copy=True),
+                      np.array(p_in, dtype=float, copy=True),
+                      int(step_in), float(time_in))
+        dynamics.integrator._check(state.q, state.p)
+        dynamics._check_fixed(state.q, state.p)
+        if chain is not None and chain_state is not None:
+            chain.load_state_dict(chain_state)
+        if operator_state is not None:
+            dynamics.load_operator_state_dict(operator_state)
+            store_operators = True
+        dynamics.rng.bit_generator.state = rng_state
+        dynamics.propagation_stats = stats
+
+    bias = _new_bias(cv, options, config["beta"], global_hills, grid_state)
+    cached_with_walls = (
+        bias if walls is None and metric is None else CompositeBias(bias, walls, metric)
+    )
+    cached_without_walls = (
+        bias if metric is None else CompositeBias(bias, None, metric)
+    )
+    walls_during_eq = config["metadynamics"].get("walls_during_equilibration", True)
+
+    def active_bias_fn(cur_elapsed, current):
+        include = cur_elapsed >= options["neq"] or walls_during_eq
+        if current is bias:
+            return cached_with_walls if include else cached_without_walls
+        active_walls = walls if include else None
+        return (current if active_walls is None and metric is None
+                else CompositeBias(current, active_walls, metric))
+
+    def energy_bias_fn(current):
+        if current is bias:
+            return cached_with_walls
+        return (current if walls is None and metric is None
+                else CompositeBias(current, walls, metric))
+
+    runtime = SamplingRuntime(
+        state, elapsed, [], [], [], [], chain,
+        [] if options["store_configurations"] else None,
+        collision_clock=None,
+        operator_checkpoint=store_operators,
+        native_path_contract=0,
+    )
+    update = _MetadynamicsUpdate(bias, options, replica)
+    checkpoint = _shared_checkpoint_path(output)
+    failure_path = walker_failure_path(output, "metadynamics", "multiple", replica)
+
+    def report_failure(current, error):
+        record = sampling_failure_record(
+            current, dynamics, cv, error,
+            identity={"method": "metadynamics", "walkers_mode": "multiple",
+                      "walker": replica},
+            neq=options["neq"], nprod=options["nprod"], checkpoint=checkpoint,
+            bias_state=lambda: _metadynamics_bias_summary(update.bias))
+        record["state"]["role"] = "local_state_in_uncommitted_shared_block"
+        record["checkpoint"]["committed_elapsed_steps"] = elapsed
+        failure_path.parent.mkdir(parents=True, exist_ok=True)
+        write_report_json(failure_path, record)
+
+    run_biased_sampling(
+        runtime, dynamics, cv, neq=options["neq"], nprod=options["nprod"],
+        interval=options["interval"], sampling=config["sampling"],
+        checkpoint_steps=config.get("output", {}).get("checkpoint_steps", 1000),
+        update=update, sampler=sampler, save=None, stop=stop,
+        failure=report_failure,
+        active_bias=active_bias_fn,
+        energy_bias=energy_bias_fn,
+        fallback_reason="history-dependent metadynamics bias",
+    )
+    new_hills = update.bias.hills[base_count:]
+    result = {
+        "replica": replica,
+        "state": runtime.state,
+        "elapsed": runtime.elapsed,
+        "rng": dynamics.rng.bit_generator.state,
+        "thermostat_state": runtime.chain.state_dict() if runtime.chain else None,
+        "new_samples": np.asarray(runtime.values, dtype=float).reshape(-1, cv.dimension),
+        "new_sample_steps": np.asarray(runtime.clocks, dtype=int),
+        "new_sample_bias": np.asarray(runtime.biases, dtype=float),
+        "new_sample_energies": np.asarray(runtime.energies, dtype=float),
+        "new_hills": new_hills,
+        "propagation": copy.deepcopy(dynamics.propagation_stats),
+    }
+    if store_operators:
+        result["operator_state"] = dynamics.operator_state_dict()
+    if runtime.configurations is not None:
+        result["new_sample_configurations"] = np.asarray(
+            runtime.configurations, dtype=float
+        ).reshape(-1, config["beads"], system.natoms, 3)
+    return result
+
+
+def _run_mw_worker_entry(payload):
+    return _run_mw_walker_block(_MW_WORKER_STATE, payload)
+
+
+def _merge_walker_deltas(prev_streams, deltas, replicas, cv, config, system, options, checkpoint_path, stop):
+    total = options["neq"] + options["nprod"]
+    completed = []
+    for delta in sorted(deltas, key=lambda item: item["replica"]):
+        r = delta["replica"]
+        prev = prev_streams[r]
+        if prev is None:
+            samples = delta["new_samples"]
+            clocks = delta["new_sample_steps"]
+            sbias = delta["new_sample_bias"]
+            seng = delta["new_sample_energies"]
+            configs = delta.get("new_sample_configurations")
+        else:
+            samples = (np.concatenate((prev["samples"], delta["new_samples"]), axis=0)
+                       if len(delta["new_samples"]) else prev["samples"])
+            clocks = (np.concatenate((prev["sample_steps"], delta["new_sample_steps"]))
+                      if len(delta["new_sample_steps"]) else prev["sample_steps"])
+            sbias = (np.concatenate((prev["sample_bias"], delta["new_sample_bias"]))
+                     if len(delta["new_sample_bias"]) else prev["sample_bias"])
+            seng = (np.concatenate((prev["sample_energies"], delta["new_sample_energies"]))
+                    if len(delta["new_sample_energies"]) else prev["sample_energies"])
+            if options["store_configurations"]:
+                prev_cfg = prev["sample_configurations"]
+                new_cfg = delta["new_sample_configurations"]
+                configs = (np.concatenate((prev_cfg, new_cfg), axis=0)
+                           if len(new_cfg) else prev_cfg)
+            else:
+                configs = None
+        stream = {
+            "replica": r,
+            "state": delta["state"],
+            "elapsed": delta["elapsed"],
+            "rng": delta["rng"],
+            "thermostat_state": delta["thermostat_state"],
+            "samples": samples,
+            "sample_steps": clocks,
+            "sample_bias": sbias,
+            "sample_energies": seng,
+            "propagation": delta["propagation"],
+            "checkpoint": str(checkpoint_path),
+            "complete": delta["elapsed"] == total,
+        }
+        if "operator_state" in delta:
+            stream["operator_state"] = delta["operator_state"]
+        if options["store_configurations"]:
+            stream["sample_configurations"] = configs
+        completed.append(stream)
+    return completed
+
+
 def _run_multiple_walkers(config, system, output, executor, return_data):
     """Synchronize local deposits after each complete block, in stable order.
 
@@ -503,33 +748,166 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
         return {"streams": [None] * replicas, "hills": [], "grid_state": None, "elapsed": 0}
 
     ensemble = root_call(prepare)
+    from ..parallel.execution import _can_reuse_potential, _optional_world
+
     total = options["neq"] + options["nprod"]
-    while ensemble["elapsed"] < total:
-        stop = min(total, ensemble["elapsed"] + options["block_steps"])
-        tasks = [{"config": copy.deepcopy(config), "system": system, "output": str(output),
-                  "replica": walker, "shared": True, "stop": stop,
-                  "saved": ensemble["streams"][walker], "hills": ensemble["hills"],
-                  "grid_state": ensemble["grid_state"]} for walker in range(replicas)]
-        streams = dispatch_tasks(_sample_replica, tasks, config, executor)
+    plan = execution_plan(config.get("parallel", {}))
+    world = _optional_world()
+    use_persistent = (
+        executor is None
+        and _sample_replica is _ORIGINAL_SAMPLE_REPLICA
+        and plan.backend in ("serial", "process")
+        and (world is None or world.Get_size() <= 1)
+        and plan.mode == "serial"
+        and plan.bead_workers == 1
+        and bool(config.get("parallel", {}).get("reuse_potentials", True))
+        and ensemble["elapsed"] < total
+    )
+    use_pool = (
+        use_persistent
+        and plan.backend == "process"
+        and plan.trajectory_workers > 1
+        and replicas > 1
+        and not mp.current_process().daemon
+    )
+    if use_pool:
+        try:
+            pickle.dumps((config, system))
+        except Exception:
+            use_pool = False
+            use_persistent = False
 
-        def synchronize():
-            completed = sorted(list(streams), key=lambda stream: stream["replica"])
-            if [stream["replica"] for stream in completed] != list(range(replicas)):
-                raise ValueError("shared metadynamics scheduler returned inconsistent walker identities")
-            if any(stream["elapsed"] != stop for stream in completed):
-                raise ValueError("shared metadynamics walkers did not reach the synchronization boundary")
-            previous_count = len(ensemble["hills"])
-            deposits = [hill for stream in completed for hill in stream["hills"][previous_count:]]
-            deposits.sort(key=lambda hill: (hill["step"], hill["walker"]))
-            bias = _new_bias(cv, options, config["beta"], ensemble["hills"] + deposits)
-            for stream in completed:
-                del stream["hills"]
-            _write_shared_checkpoint(config, system, output, completed, bias)
-            return {"streams": completed, "hills": bias.hills,
-                    "grid_state": bias.grid_state() if isinstance(bias, GridMetadynamicsBias) else None,
-                    "elapsed": stop}
+    if use_persistent:
+        global_bias = _new_bias(cv, options, config["beta"], ensemble["hills"], ensemble["grid_state"])
+        is_grid = isinstance(global_bias, GridMetadynamicsBias)
+        checkpoint_path = _shared_checkpoint_path(output)
+        pool = None
+        local_ws = None
+        try:
+            if use_pool:
+                pool = ProcessPoolExecutor(
+                    max_workers=min(replicas, plan.trajectory_workers),
+                    mp_context=mp.get_context("spawn"),
+                    initializer=_init_mw_worker,
+                    initargs=(config, system, str(output)),
+                )
+            else:
+                provider = make_task_potential(config["potential"], system)
+                if not _can_reuse_potential(provider):
+                    if hasattr(provider, "close"):
+                        provider.close()
+                    use_persistent = False
+                else:
+                    thermostat = config["sampling"].get("thermostat", "andersen")
+                    sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
+                    walls = resolve_walls(config, system)
+                    metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
+                              if options["measure"] == "rate_flux" else None)
+                    local_ws = {
+                        "config": config, "system": system, "output": str(output),
+                        "cv": cv, "options": options, "provider": provider,
+                        "thermostat": thermostat, "sampler": sampler,
+                        "walls": walls, "metric": metric,
+                        "dynamics_by_replica": {}, "chains_by_replica": {},
+                        "global_hills": [],
+                    }
+            sent_hills_count = 0
+            while use_persistent and ensemble["elapsed"] < total:
+                stop = min(total, ensemble["elapsed"] + options["block_steps"])
+                all_hills = ensemble["hills"]
+                # Process pool workers may handle any subset of replicas across blocks,
+                # so send full hills to pool workers on first block and incremental delta
+                # ONLY in serial mode; wait - for pool workers, a worker might skip a
+                # block if workers > replicas (never, max_workers <= replicas), or get
+                # different replicas, so track full hills cleanly: for pool send full
+                # hills list (small JSON-like dicts) when pool is used, delta in serial!
+                if pool is not None:
+                    delta_hills = all_hills
+                    reset_hills = True
+                else:
+                    delta_hills = all_hills[sent_hills_count:]
+                    reset_hills = (sent_hills_count == 0)
+                grid_st = ensemble["grid_state"] if is_grid else None
+                payloads = []
+                for walker in range(replicas):
+                    st_entry = ensemble["streams"][walker]
+                    if st_entry is None:
+                        state_in = None
+                        rng_st = stats_st = chain_st = op_st = None
+                    else:
+                        s = st_entry["state"]
+                        state_in = (s.q, s.p, s.step, s.time)
+                        rng_st = copy.deepcopy(st_entry["rng"])
+                        stats_st = copy.deepcopy(st_entry["propagation"])
+                        chain_st = copy.deepcopy(st_entry["thermostat_state"])
+                        op_st = copy.deepcopy(st_entry.get("operator_state"))
+                    payloads.append((
+                        walker, state_in, ensemble["elapsed"], rng_st, stats_st,
+                        chain_st, op_st, delta_hills, grid_st, stop, reset_hills,
+                    ))
+                if pool is not None:
+                    deltas = list(pool.map(_run_mw_worker_entry, payloads))
+                else:
+                    # Only apply delta_hills once to local_ws across all replicas in this block
+                    deltas = []
+                    for idx_p, p_item in enumerate(payloads):
+                        if idx_p > 0:
+                            p_item = (*p_item[:7], [], p_item[8], p_item[9], False)
+                        deltas.append(_run_mw_walker_block(local_ws, p_item))
+                    sent_hills_count = len(all_hills)
 
-        ensemble = root_call(synchronize)
+                deltas_sorted = sorted(deltas, key=lambda item: item["replica"])
+                if [d["replica"] for d in deltas_sorted] != list(range(replicas)):
+                    raise ValueError("shared metadynamics scheduler returned inconsistent walker identities")
+                if any(d["elapsed"] != stop for d in deltas_sorted):
+                    raise ValueError("shared metadynamics walkers did not reach the synchronization boundary")
+                deposits = [hill for d in deltas_sorted for hill in d["new_hills"]]
+                deposits.sort(key=lambda hill: (hill["step"], hill["walker"]))
+                for hill in deposits:
+                    global_bias._append(hill)
+                completed = _merge_walker_deltas(
+                    ensemble["streams"], deltas_sorted, replicas, cv, config, system,
+                    options, checkpoint_path, stop,
+                )
+                _write_shared_checkpoint(config, system, output, completed, global_bias)
+                ensemble = {
+                    "streams": completed,
+                    "hills": global_bias.hills,
+                    "grid_state": global_bias.grid_state() if is_grid else None,
+                    "elapsed": stop,
+                }
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+            if local_ws is not None and hasattr(local_ws["provider"], "close"):
+                local_ws["provider"].close()
+    if not use_persistent:
+        while ensemble["elapsed"] < total:
+            stop = min(total, ensemble["elapsed"] + options["block_steps"])
+            tasks = [{"config": copy.deepcopy(config), "system": system, "output": str(output),
+                      "replica": walker, "shared": True, "stop": stop,
+                      "saved": ensemble["streams"][walker], "hills": ensemble["hills"],
+                      "grid_state": ensemble["grid_state"]} for walker in range(replicas)]
+            streams = dispatch_tasks(_sample_replica, tasks, config, executor)
+
+            def synchronize():
+                completed = sorted(list(streams), key=lambda stream: stream["replica"])
+                if [stream["replica"] for stream in completed] != list(range(replicas)):
+                    raise ValueError("shared metadynamics scheduler returned inconsistent walker identities")
+                if any(stream["elapsed"] != stop for stream in completed):
+                    raise ValueError("shared metadynamics walkers did not reach the synchronization boundary")
+                previous_count = len(ensemble["hills"])
+                deposits = [hill for stream in completed for hill in stream["hills"][previous_count:]]
+                deposits.sort(key=lambda hill: (hill["step"], hill["walker"]))
+                bias = _new_bias(cv, options, config["beta"], ensemble["hills"] + deposits)
+                for stream in completed:
+                    del stream["hills"]
+                _write_shared_checkpoint(config, system, output, completed, bias)
+                return {"streams": completed, "hills": bias.hills,
+                        "grid_state": bias.grid_state() if isinstance(bias, GridMetadynamicsBias) else None,
+                        "elapsed": stop}
+
+            ensemble = root_call(synchronize)
     for walker in range(replicas):
         root_call(supersede_failure,
                   walker_failure_path(output, "metadynamics", "multiple", walker),
@@ -704,7 +1082,16 @@ def _sample_replica(task):
         metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
                   if options["measure"] == "rate_flux" else None)
 
+        cached_with_walls = (
+            bias if walls is None and metric is None else CompositeBias(bias, walls, metric)
+        )
+        cached_without_walls = (
+            bias if metric is None else CompositeBias(bias, None, metric)
+        )
+
         def total_bias(current, include_walls=True):
+            if current is bias:
+                return cached_with_walls if include_walls else cached_without_walls
             active_walls = walls if include_walls else None
             return (current if active_walls is None and metric is None
                     else CompositeBias(current, active_walls, metric))
@@ -792,6 +1179,9 @@ def _sample_replica(task):
     finally:
         if hasattr(provider, "close"):
             provider.close()
+
+
+_ORIGINAL_SAMPLE_REPLICA = _sample_replica
 
 
 def _analyze(streams, config, system, output, return_data):

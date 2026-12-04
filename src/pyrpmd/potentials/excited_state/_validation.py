@@ -88,7 +88,8 @@ def _validate_backend_result(result: BackendResult, *, nstates: int, natoms: int
                 ExcitedStateStatus.COUPLING_UNAVAILABLE,
                 f"backend derivative couplings must be finite [{nstates},{nstates},{natoms},3]",
             )
-        if not np.allclose(couplings, -couplings.swapaxes(0, 1).conj(), rtol=0.0, atol=1e-9):
+        c_adj = couplings.swapaxes(0, 1) if couplings.dtype.kind in "fiu" else couplings.swapaxes(0, 1).conj()
+        if not (float(np.max(np.abs(couplings + c_adj))) <= 1e-9):
             raise BackendFailure(
                 ExcitedStateStatus.COUPLING_UNAVAILABLE,
                 "backend derivative couplings are not anti-Hermitian",
@@ -127,13 +128,16 @@ def _validate_backend_result(result: BackendResult, *, nstates: int, natoms: int
 
     if not isinstance(result.metadata, Mapping):
         raise BackendFailure(ExcitedStateStatus.ELECTRONIC_STRUCTURE_ERROR, "backend metadata must be a mapping")
-    try:
-        metadata = json.loads(canonical_json(dict(result.metadata)))
-    except ValueError as exc:
-        raise BackendFailure(
-            ExcitedStateStatus.ELECTRONIC_STRUCTURE_ERROR,
-            "backend metadata must contain finite JSON values",
-        ) from exc
+    if not result.metadata:
+        metadata = {}
+    else:
+        try:
+            metadata = json.loads(canonical_json(dict(result.metadata)))
+        except ValueError as exc:
+            raise BackendFailure(
+                ExcitedStateStatus.ELECTRONIC_STRUCTURE_ERROR,
+                "backend metadata must contain finite JSON values",
+            ) from exc
     return BackendResult(
         immutable_array(energies, dtype=np.float64),
         immutable_array(gradients, dtype=np.float64),

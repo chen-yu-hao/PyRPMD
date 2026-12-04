@@ -144,13 +144,21 @@ class DeePMDPotential(_BoundPotential):
                 "periodic": True, "supports_pbc": True}
 
     def __init__(self, symbols, model, *, cell=None, pbc=None, type_map=None,
-                 units=None, model_kwargs=None, eval_kwargs=None):
-        from .python import unit_factors
+                 units=None, position_unit=None, energy_unit=None,
+                 model_kwargs=None, eval_kwargs=None):
+        from .python import _resolve_units_kwargs, unit_factors
         self._bind(symbols, cell, pbc)
         if model is None:
             raise ValueError("DeePMD requires a model checkpoint")
+        resolved_units = _resolve_units_kwargs(
+            units=units,
+            position_unit=position_unit,
+            energy_unit=energy_unit,
+            default_positions="angstrom",
+            default_energy="eV",
+        )
         self.length_factor, self.energy_factor = unit_factors(
-            {"positions": "angstrom", "energy": "eV"} if units is None else units
+            {"positions": "angstrom", "energy": "eV"} if resolved_units is None else resolved_units
         )
         DeepPot = _load("deepmd.infer", "DeepPot", "deepmd")
         self.engine = DeepPot(str(model), **dict(model_kwargs or {}))

@@ -112,7 +112,8 @@ def validate_adiabatic_result(result, shape, nstates=None):
     coupling = None
     if result.couplings is not None:
         coupling = _array(result.couplings, (b, s, s, *shape[1:]), "derivative couplings")
-        if not np.allclose(coupling, -coupling.swapaxes(1, 2).conj(), rtol=0., atol=1e-10):
+        c_adj = coupling.swapaxes(1, 2) if coupling.dtype.kind in "fiu" else coupling.swapaxes(1, 2).conj()
+        if not (float(np.max(np.abs(coupling + c_adj))) <= 1e-10):
             raise PotentialError("derivative couplings must be anti-Hermitian in electronic indices")
     overlap = None if result.overlaps is None else _array(result.overlaps, (b, s, s), "overlaps")
     status = np.array(status, copy=True)
@@ -202,6 +203,29 @@ class AdiabaticPythonPotential:
             close()
 
 
+def _as_adiabatic_potential(potential):
+    """Auto-wrap ExcitedStateProvider or raw previous_q/previous_context callbacks."""
+    if isinstance(potential, AdiabaticPythonPotential):
+        return potential
+    from .potentials.excited_state._provider import ExcitedStateProvider
+    if isinstance(potential, ExcitedStateProvider):
+        return AdiabaticPythonPotential(potential)
+    fn = getattr(potential, "evaluate", None)
+    if callable(fn):
+        import inspect
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return potential
+        if "previous" not in params and ("previous_q" in params or "previous_context" in params):
+            continuous = bool(getattr(potential, "metadata", {}).get("continuous_gauge") is True)
+            return AdiabaticPythonPotential(potential, continuous_gauge=continuous)
+        return potential
+    if callable(potential):
+        return AdiabaticPythonPotential(potential)
+    return potential
+
+
 def _frame(potential, q, nstates, previous=None, *, need_couplings=True):
     result = validate_adiabatic_result(potential.evaluate(q, previous=previous), q.shape, nstates)
     if need_couplings and result.couplings is None:
@@ -270,7 +294,7 @@ class QDNRPMDDynamics:
     """
     def __init__(self, potential, masses, beta, nbeads, dt, nstates, *, native=True,
                  threads=1, integrator="cayley-bcb", overlap_tolerance=1e-6):
-        self.potential = potential
+        self.potential = _as_adiabatic_potential(potential)
         self.nstates = _positive_integer(nstates, "nstates")
         self.integrator = CayleyIntegrator(masses, beta, nbeads, dt, native=native,
                                           threads=threads, scheme=integrator)
@@ -282,7 +306,7 @@ class QDNRPMDDynamics:
                 or not 0 < overlap_tolerance < 1):
             raise ValueError("overlap_tolerance must be between zero and one")
         self.overlap_tolerance = float(overlap_tolerance)
-        self.continuous_gauge = getattr(potential, "metadata", {}).get("continuous_gauge") is True
+        self.continuous_gauge = getattr(self.potential, "metadata", {}).get("continuous_gauge") is True
 
     def initialize(self, nuclear, initial_state=0, *, seed=0):
         self.integrator._check(nuclear.q, nuclear.p)
@@ -389,7 +413,7 @@ class AdiabaticRPSHDynamics:
     def __init__(self, potential, masses, beta, nbeads, dt, nstates, *, native=True,
                  threads=1, integrator="cayley-bcb", seed=0, electronic_substeps=8,
                  frustrated_hops="keep", overlap_tolerance=1e-6):
-        self.potential = potential
+        self.potential = _as_adiabatic_potential(potential)
         self.nstates = _positive_integer(nstates, "nstates")
         self.integrator = CayleyIntegrator(masses, beta, nbeads, dt, native=native,
                                           threads=threads, scheme=integrator)
@@ -405,7 +429,7 @@ class AdiabaticRPSHDynamics:
                 or not 0 < overlap_tolerance < 1):
             raise ValueError("overlap_tolerance must be between zero and one")
         self.overlap_tolerance = float(overlap_tolerance)
-        self.continuous_gauge = getattr(potential, "metadata", {}).get("continuous_gauge") is True
+        self.continuous_gauge = getattr(self.potential, "metadata", {}).get("continuous_gauge") is True
         self.rng = seed if isinstance(seed, np.random.Generator) else np.random.default_rng(seed)
         self.last_hop = None
         self.last_probabilities = tuple(0. for _ in range(self.nstates))

@@ -15,7 +15,7 @@ from scipy.optimize import root
 from ._matrix_path import (ScaledProduct, exponential_path, integrator_signature,
                            real_diabatic)
 from .dynamics import CayleyIntegrator
-from .nonadiabatic import NRPMDState, _positive_integer
+from .nonadiabatic import NRPMDState, _is_stateless_diabatic, _positive_integer
 from .potentials.base import PotentialError
 
 
@@ -74,7 +74,7 @@ class MVRPMDPotential:
         return exponential_path(real_diabatic(self.potential, q, self.nstates),
                                 self.beta / self.nbeads)
 
-    def _from_path(self, path, x, y):
+    def _from_path(self, path, x, y, *, need_nuclear=True):
         x, y = np.asarray(x), np.asarray(y)
         expected = (self.nbeads, self.nstates)
         if (x.shape != expected or y.shape != expected
@@ -94,27 +94,33 @@ class MVRPMDPotential:
         if abs(theta) <= self.node_tolerance:
             raise MappingNodeError("MV-RPMD projected trace is at or too close to a node")
         holes = product.holes()
-        dlog_nuclear = np.einsum("bijac,bji->bac", path.gradients,
-                                 holes @ c, optimize=True).real / theta
         bmatrix = path.matrices @ holes
         left = np.einsum("bi,bij->bj", z.conj(), bmatrix)
         right = np.einsum("bij,bj->bi", bmatrix, z)
-        dlog_x = (left + right).real / theta
-        dlog_y = (1j * (left - right)).real / theta
+        inv_theta = 1.0 / theta
+        dlog_x = (left + right).real * inv_theta
+        dlog_y = (1j * (left - right)).real * inv_theta
         coefficient = self.nbeads / self.beta
+        gx, gy = coefficient * (2 * x - dlog_x), coefficient * (2 * y - dlog_y)
+        sign = 1 if theta > 0 else -1
+        if not need_nuclear:
+            if not (np.isfinite(gx).all() and np.isfinite(gy).all()):
+                raise PotentialError("MV-RPMD Hamiltonian or force overflow")
+            return MVRPMDResult(0.0, np.empty((0,)), gx, gy, sign, 0.0, np.empty((0,)))
+        dlog_nuclear = np.einsum("bijac,bji->bac", path.gradients,
+                                 holes @ c, optimize=True).real * inv_theta
         centered_logtheta = (np.log(abs(theta)) + product.log_scale
                              + float(path.log_scales.sum()))
         logtheta = centered_logtheta - self.beta / self.nbeads * float(path.common.sum())
         energy = float(path.common.sum() + coefficient * (
-            np.sum(x*x + y*y) - centered_logtheta))
+            np.sum(x * x + y * y) - centered_logtheta))
         forces = -path.common_gradients + coefficient * dlog_nuclear
-        gx, gy = coefficient * (2*x - dlog_x), coefficient * (2*y - dlog_y)
-        populations = np.diagonal(factors @ holes, axis1=1, axis2=2).real.mean(axis=0) / theta
+        populations = np.diagonal(factors @ holes, axis1=1, axis2=2).real.mean(axis=0) * inv_theta
         if not (np.isfinite(energy) and np.isfinite(logtheta)
                 and np.isfinite(forces).all() and np.isfinite(gx).all()
                 and np.isfinite(gy).all() and np.isfinite(populations).all()):
             raise PotentialError("MV-RPMD Hamiltonian or force overflow")
-        return MVRPMDResult(energy, forces, gx, gy, 1 if theta > 0 else -1,
+        return MVRPMDResult(energy, forces, gx, gy, sign,
                            float(logtheta), populations)
 
     def evaluate(self, state):
@@ -145,6 +151,8 @@ this reference solver is intended for modest model systems.
             raise ValueError("solve_tolerance must lie between zero and 1e-3")
         self.solve_tolerance = float(solve_tolerance)
         self.max_evaluations = _positive_integer(max_evaluations, "max_evaluations")
+        self._fsal_path = None
+        self._can_fsal = _is_stateless_diabatic(potential)
 
     def _check(self, state):
         if not isinstance(state, MVRPMDState):
@@ -167,56 +175,131 @@ this reference solver is intended for modest model systems.
                 or self.integrator.nbeads != self.potential.nbeads):
             raise ValueError("MV-RPMD dynamics parameters are immutable")
 
-    def _potential_step(self, state, duration):
-        path = self.potential._prepare(state.q)
-        initial = self.potential._from_path(path, state.mapping_q, state.mapping_p)
+    def _potential_step(self, state, duration, *, path=None, expected_sign=None):
+        if path is None:
+            path = self.potential._prepare(state.q)
+        initial = self.potential._from_path(path, state.mapping_q, state.mapping_p, need_nuclear=False)
+        if expected_sign is not None and initial.sign != expected_sign:
+            raise MappingNodeError("MV nuclear substep crossed a projected-trace node; reduce dt")
         shape = state.mapping_q.shape
         size = state.mapping_q.size
         origin = np.concatenate((state.mapping_q.ravel(), state.mapping_p.ravel()))
+        tol = self.solve_tolerance * (1.0 + float(np.max(np.abs(origin))))
+        max_fev = self.max_evaluations
+        evals = 0
 
-        def residual(value):
-            midpoint = 0.5 * (origin + value)
-            result = self.potential._from_path(path, midpoint[:size].reshape(shape),
-                                               midpoint[size:].reshape(shape))
+        def _flow(vec):
+            nonlocal evals
+            evals += 1
+            midpoint = 0.5 * (origin + vec)
+            result = self.potential._from_path(
+                path, midpoint[:size].reshape(shape), midpoint[size:].reshape(shape),
+                need_nuclear=False,
+            )
             if result.sign != initial.sign:
                 raise MappingNodeError("MV implicit trial crossed a projected-trace node; reduce dt")
-            flow = np.concatenate((result.mapping_p_gradient.ravel(),
+            return np.concatenate((result.mapping_p_gradient.ravel(),
                                    -result.mapping_q_gradient.ravel()))
-            return value - origin - duration * flow
 
-        solution = root(residual, origin, method="hybr",
-                        options={"xtol": self.solve_tolerance,
-                                 "maxfev": self.max_evaluations})
-        error = np.max(np.abs(residual(solution.x)))
-        if (not solution.success or not np.isfinite(solution.x).all()
-                or error > self.solve_tolerance * (1 + np.max(np.abs(origin)))):
-            raise PotentialError("MV implicit midpoint failed to converge; reduce dt")
-        endpoint = self.potential._from_path(path, solution.x[:size].reshape(shape),
-                                             solution.x[size:].reshape(shape))
+        # Fast Picard fixed-point iteration before falling back to Powell's hybr.
+        flow0 = np.concatenate((initial.mapping_p_gradient.ravel(),
+                                -initial.mapping_q_gradient.ravel()))
+        x_sol = origin + duration * flow0
+        converged = False
+        prev_diff = np.inf
+        picard_budget = min(14, max(0, max_fev - 2))
+        for it in range(picard_budget):
+            flow = _flow(x_sol)
+            x_next = origin + duration * flow
+            if not np.isfinite(x_next).all():
+                x_sol = origin + duration * flow0
+                break
+            diff = float(np.max(np.abs(x_next - x_sol)))
+            x_sol = x_next
+            if diff <= 0.25 * tol:
+                err = float(np.max(np.abs(x_sol - origin - duration * _flow(x_sol))))
+                if np.isfinite(x_sol).all() and err <= tol:
+                    converged = True
+                break
+            if it >= 2 and diff > 0.85 * prev_diff:
+                break
+            prev_diff = diff
+
+        if not converged:
+            remaining = max(1, max_fev - evals)
+
+            def residual(value):
+                return value - origin - duration * _flow(value)
+
+            solution = root(residual, x_sol, method="hybr",
+                            options={"xtol": self.solve_tolerance,
+                                     "maxfev": remaining})
+            x_sol = solution.x
+            error = float(np.max(np.abs(residual(x_sol))))
+            if not solution.success or not np.isfinite(x_sol).all() or not (error <= tol):
+                raise PotentialError("MV implicit midpoint failed to converge; reduce dt")
+
+        endpoint = self.potential._from_path(
+            path, x_sol[:size].reshape(shape), x_sol[size:].reshape(shape),
+            need_nuclear=False,
+        )
         if endpoint.sign != initial.sign:
             raise MappingNodeError("MV step crossed a projected-trace node; reduce dt")
-        midpoint = 0.5 * (origin + solution.x)
-        middle = self.potential._from_path(path, midpoint[:size].reshape(shape),
-                                          midpoint[size:].reshape(shape))
+        midpoint = 0.5 * (origin + x_sol)
+        middle = self.potential._from_path(
+            path, midpoint[:size].reshape(shape), midpoint[size:].reshape(shape),
+            need_nuclear=True,
+        )
         state.p += duration * middle.nuclear_forces
-        state.mapping_q[:] = solution.x[:size].reshape(shape)
-        state.mapping_p[:] = solution.x[size:].reshape(shape)
+        state.mapping_q[:] = x_sol[:size].reshape(shape)
+        state.mapping_p[:] = x_sol[size:].reshape(shape)
+        return path, initial.sign
 
     def step(self, state):
         self._check(state)
-        original_sign = self.potential.evaluate(state).sign
         trial = state.copy()
-        self._potential_step(trial, self.integrator.dt / 2)
-        self.integrator.free_step(trial.q, trial.p)
-        if self.potential.evaluate(trial).sign != original_sign:
-            raise MappingNodeError("MV nuclear substep crossed a projected-trace node; reduce dt")
-        self._potential_step(trial, self.integrator.dt / 2)
-        trial.step += 1
-        trial.time += self.integrator.dt
-        self._check(trial)
+        unpatched_step = (
+            type(self)._potential_step is MVRPMDDynamics._potential_step
+            and "_potential_step" not in self.__dict__
+        )
+        can_cache = (
+            unpatched_step
+            and self._can_fsal
+            and _is_stateless_diabatic(self.potential.potential)
+            and type(self.potential)._prepare is MVRPMDPotential._prepare
+            and "_prepare" not in self.potential.__dict__
+            and type(self.potential).evaluate is MVRPMDPotential.evaluate
+            and "evaluate" not in self.potential.__dict__
+        )
+        path1 = None
+        try:
+            if unpatched_step:
+                cache = self._fsal_path if can_cache else None
+                if (cache is not None and cache[0] == id(self.potential.potential)
+                        and cache[1].shape == trial.q.shape and np.array_equal(trial.q, cache[1])):
+                    path0 = cache[2]
+                else:
+                    path0 = None
+                _, original_sign = self._potential_step(trial, self.integrator.dt / 2, path=path0)
+                self.integrator.free_step(trial.q, trial.p)
+                path1, _ = self._potential_step(
+                    trial, self.integrator.dt / 2, expected_sign=original_sign
+                )
+            else:
+                self._potential_step(trial, self.integrator.dt / 2)
+                self.integrator.free_step(trial.q, trial.p)
+                self._potential_step(trial, self.integrator.dt / 2)
+            trial.step += 1
+            trial.time += self.integrator.dt
+            self._check(trial)
+        except BaseException:
+            self._fsal_path = None
+            raise
         for key in ("q", "p", "mapping_q", "mapping_p"):
             getattr(state, key)[:] = getattr(trial, key)
         state.step, state.time = trial.step, trial.time
+        if can_cache and path1 is not None:
+            self._fsal_path = (id(self.potential.potential), trial.q.copy(), path1)
         return state
 
     def _spring_energy(self, state):

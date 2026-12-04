@@ -17,15 +17,348 @@ from ..block_propagation import (
     NotNative,
     _fast_python_step_supported,
     _native_plan,
+    _stateless_provider,
 )
 from ..momentum_refresh import plan_refresh
-from ..sampling_block import propagate_sampling_block, _eligibility as _sampling_native_eligibility
-from ..dynamics import State
+from ..potentials.base import evaluate_checked
+from ..propagation import _original_methods
+from ..sampling_block import (
+    _SAMPLING_STEP_METHODS,
+    _ring_energy_from_potential,
+    propagate_sampling_block,
+    _eligibility as _sampling_native_eligibility,
+)
+from ..dynamics import (
+    CayleyIntegrator,
+    Dynamics,
+    State,
+    _BLOCK_DYNAMICS_METHODS,
+    _BLOCK_INTEGRATOR_METHODS,
+    _PILE_DYNAMICS_METHODS,
+    _PILE_INTEGRATOR_METHODS,
+)
 from ..parallel import run_tasks
 from ..thermostats import NoseHooverChain, nhc_options
 from ..trajectory_batch import map_trajectory_tasks
 from ..units import parse_quantity
-from .sampling import AndersenSchedule
+from .sampling import AndersenSchedule, FESSampler
+
+_FES_SAMPLER_METHODS = {"step": FESSampler.step}
+
+
+def _copy_rng_state(rng):
+    """Fast deep copy of a NumPy BitGenerator state dictionary."""
+    state = rng.bit_generator.state
+    if type(state) is dict:
+        inner = state.get("state")
+        if (type(inner) is dict
+                and all(isinstance(v, (int, float, str, bool, type(None))) for v in inner.values())
+                and all(k == "state" or isinstance(v, (int, float, str, bool, type(None)))
+                        for k, v in state.items())):
+            copied = dict(state)
+            copied["state"] = dict(inner)
+            return copied
+    return copy.deepcopy(state)
+
+
+def _copy_propagation_stats(stats):
+    """Fast deep copy of Dynamics.propagation_stats."""
+    copied = dict(stats)
+    reasons = stats.get("fallback_reasons")
+    if type(reasons) is dict:
+        copied["fallback_reasons"] = dict(reasons)
+    return copied
+
+
+def _rollback_token(dynamics):
+    fn = getattr(dynamics, "_operator_rollback_token", None)
+    if callable(fn):
+        return ("token", fn())
+    return ("dict", dynamics.operator_state_dict())
+
+
+def _restore_rollback_token(dynamics, saved):
+    kind, payload = saved
+    if kind == "token":
+        dynamics._restore_operator_rollback_token(payload)
+    else:
+        dynamics.load_operator_state_dict(payload)
+
+
+def _pile_block_eligible(runtime, dynamics, sampler, composed):
+    """Whether fixed-bias PILE-L can safely delegate to propagate_sampling_block."""
+    return (
+        sampler is not None
+        and sampler.thermostat == "pile-l"
+        and getattr(sampler, "thermostat_spec", None) is None
+        and not runtime.operator_checkpoint
+        and runtime.centroid_accumulator is None
+        and not composed
+        and not getattr(dynamics, "bond_constraints", ())
+        and getattr(dynamics.plan, "sampling_integrator", None) is None
+        and type(sampler) is FESSampler
+        and _original_methods(sampler, _FES_SAMPLER_METHODS)
+        and _original_methods(dynamics, _SAMPLING_STEP_METHODS)
+    )
+
+
+class _HistoryFSAL:
+    """Per-run FSAL Python integrator for history-dependent biased sampling.
+
+    Caches physical PES (pot_e, pot_f) and total (bias_e, force) separately at
+    the committed state.q so:
+    - Unchanged-bias steps do 1 PES + 1 bias evaluation (1.0 PES/st, 0 extra on observe).
+    - Bias-mutating steps reuse pot_f/pot_e at unchanged state.q and only re-evaluate
+      the updated bias (still 1.0 PES/st!).
+    Bitwise identical to _history_step for unmodified Dynamics/CayleyIntegrator/FESSampler.
+    """
+
+    def __init__(self, dynamics, state, thermostat, gamma_centroid, andersen_interval):
+        self.dynamics = dynamics
+        self.kernel = dynamics.integrator
+        self.thermostat = thermostat
+        self.dt = float(dynamics.dt)
+        self.h = 0.5 * self.dt
+        self.andersen_interval = int(andersen_interval)
+        self.fixed_indices = dynamics._fixed_indices
+        self.has_fixed = bool(len(self.fixed_indices))
+        self.trial_q = np.empty_like(state.q)
+        self.trial_p = np.empty_like(state.p)
+        self.backup_q = np.empty_like(state.q)
+        self.backup_p = np.empty_like(state.p)
+        self.pot_f = np.empty_like(state.q)
+        self.force = np.empty_like(state.q)
+        self.pot_e = np.nan
+        self.bias_e = None
+        self.pot_valid = False
+        self.bias_valid = False
+        self.last_bias = None
+        self.fused_sampler = False
+        if thermostat == "pile-l":
+            P = dynamics.nbeads
+            self.fused_sampler = (
+                dynamics.loop_backend == "auto"
+                and hasattr(self.kernel._native, "sample_free")
+                and (P <= 8 or P & (P - 1) == 0)
+            )
+            if self.fused_sampler:
+                self.decay, self.amplitude, self.scale, self.fixed_mask = dynamics._pile_coefficients(
+                    self.kernel, gamma_centroid, 1.0
+                )
+            else:
+                if dynamics._cached_normal_modes is None:
+                    j = np.arange(P)
+                    rows = [np.ones(P) / np.sqrt(P)]
+                    freq = [0.0]
+                    for k in range(1, (P + 1) // 2):
+                        rows.extend([
+                            np.sqrt(2 / P) * np.cos(2 * np.pi * k * j / P),
+                            np.sqrt(2 / P) * np.sin(2 * np.pi * k * j / P),
+                        ])
+                        freq.extend([2 * P / dynamics.beta * np.sin(np.pi * k / P)] * 2)
+                    if P % 2 == 0:
+                        rows.append((-1.0) ** j / np.sqrt(P))
+                        freq.append(2 * P / dynamics.beta)
+                    dynamics._cached_normal_modes = (np.asarray(rows), np.asarray(freq))
+                C, freq = dynamics._cached_normal_modes
+                gamma = 2.0 * np.asarray(freq)
+                gamma[0] = gamma_centroid
+                c_decay = np.exp(-gamma * self.dt)
+                self.C = C
+                self.c_col = c_decay[:, None, None]
+                self.noise_amp = np.sqrt(1.0 - c_decay * c_decay)[:, None, None]
+                self.py_scale = np.sqrt(dynamics.masses[None, :, None] * P / dynamics.beta)
+
+    def invalidate(self):
+        self.pot_valid = False
+        self.bias_valid = False
+        self.last_bias = None
+
+    def _eval_potential(self, q):
+        res = evaluate_checked(self.dynamics.potential, q)
+        self.pot_e = float(np.sum(res.energy))
+        np.copyto(self.pot_f, res.forces)
+        self.pot_valid = True
+
+    def _combine_bias(self, q, force_bias):
+        np.copyto(self.force, self.pot_f)
+        if force_bias is not None:
+            be, extra = force_bias.energy_force(q)
+            if np.shape(extra) != q.shape or not np.isfinite(extra).all():
+                raise ValueError("bias returned invalid forces")
+            self.force += extra
+            self.bias_e = float(be)
+        else:
+            self.bias_e = None
+        if self.has_fixed:
+            self.force[:, self.fixed_indices, :] = 0.0
+        self.last_bias = force_bias
+        self.bias_valid = True
+
+    def step(self, runtime, cv, update, *, neq, interval, active_bias, energy_bias, fallback_reason):
+        dynamics = self.dynamics
+        kernel = self.kernel
+        state = runtime.state
+        step0, time0 = state.step, state.time
+        np.copyto(self.backup_q, state.q)
+        np.copyto(self.backup_p, state.p)
+        old_rng = _copy_rng_state(dynamics.rng)
+        production = runtime.elapsed + 1 - neq
+        record = production > 0 and production % interval == 0
+        due = production > 0 and update.due(production)
+        old_bias = update.snapshot() if due else None
+        try:
+            dynamics._check_parameters()
+            next_time = time0 + self.dt
+            if not np.isfinite(next_time):
+                raise FloatingPointError("nonfinite integration clock")
+            np.copyto(self.trial_q, state.q)
+            np.copyto(self.trial_p, state.p)
+            kernel._check(self.trial_q, self.trial_p)
+            dynamics._check_fixed(self.trial_q, self.trial_p)
+            force_bias = active_bias(runtime.elapsed, update.bias) if active_bias else update.bias
+            if self.thermostat == "andersen" and step0 % self.andersen_interval == 0:
+                self.trial_p[:] = dynamics.sample_momenta()
+            if not self.pot_valid:
+                self._eval_potential(self.trial_q)
+                self.bias_valid = False
+            if not self.bias_valid or self.last_bias is not force_bias:
+                self._combine_bias(self.trial_q, force_bias)
+            kernel.kick(self.trial_p, self.force, self.h)
+            if self.thermostat == "andersen":
+                if self.has_fixed:
+                    dynamics._project_fixed(self.trial_q, self.trial_p)
+                kernel.free_step(self.trial_q, self.trial_p)
+                if self.has_fixed:
+                    dynamics._project_fixed(self.trial_q, self.trial_p)
+            elif self.fused_sampler:
+                noise = dynamics.rng.normal(size=self.trial_p.shape) * self.scale
+                if self.has_fixed:
+                    noise[:, self.fixed_indices, :] = 0.0
+                with kernel._lock:
+                    kernel._native.sample_free(
+                        kernel._context, self.trial_q, self.trial_p, noise,
+                        self.decay, self.amplitude, self.fixed_mask,
+                    )
+                if self.has_fixed:
+                    dynamics._project_fixed(self.trial_q, self.trial_p)
+            else:
+                kernel.half_step(self.trial_q, self.trial_p)
+                if self.has_fixed:
+                    dynamics._project_fixed(self.trial_q, self.trial_p)
+                pk = np.einsum("kb,bac->kac", self.C, self.trial_p)
+                noise = dynamics.rng.normal(size=self.trial_p.shape) * self.py_scale
+                if self.has_fixed:
+                    noise[:, self.fixed_indices, :] = 0.0
+                pk = self.c_col * pk + self.noise_amp * noise
+                self.trial_p[:] = np.einsum("kb,kac->bac", self.C, pk)
+                if self.has_fixed:
+                    dynamics._project_fixed(self.trial_q, self.trial_p)
+                kernel.half_step(self.trial_q, self.trial_p)
+                if self.has_fixed:
+                    dynamics._project_fixed(self.trial_q, self.trial_p)
+            self._eval_potential(self.trial_q)
+            self._combine_bias(self.trial_q, force_bias)
+            kernel.kick(self.trial_p, self.force, self.h)
+            if self.has_fixed:
+                dynamics._project_fixed(self.trial_q, self.trial_p)
+            if not np.isfinite(self.trial_q).all() or not np.isfinite(self.trial_p).all():
+                raise FloatingPointError("nonfinite integration state")
+            value = cv.value(self.trial_q) if record or due else None
+            if record:
+                observed = float(update.bias.physical_energy(value))
+                eb = energy_bias(update.bias) if energy_bias else update.bias
+                if eb is force_bias:
+                    eb_e = self.bias_e
+                elif eb is None:
+                    eb_e = None
+                else:
+                    eb_e = float(eb.energy_force(self.trial_q)[0])
+                energy = _ring_energy_from_potential(
+                    dynamics, self.trial_q, self.trial_p, self.pot_e, eb_e
+                )
+                if not np.isfinite(observed) or not np.isfinite(energy):
+                    raise ValueError("biased sampling observables must be finite")
+            else:
+                observed = energy = None
+            np.copyto(state.q, self.trial_q)
+            np.copyto(state.p, self.trial_p)
+            state.step = step0 + 1
+            state.time = next_time
+            if due:
+                tracks = getattr(update, "_version_tracks_mutation", False)
+                ver_before = update.bias_version() if tracks else None
+                update.apply(value, state)
+                if not tracks or update.bias_version() != ver_before:
+                    self.bias_valid = False
+        except BaseException:
+            np.copyto(state.q, self.backup_q)
+            np.copyto(state.p, self.backup_p)
+            state.step = step0
+            state.time = time0
+            dynamics.rng.bit_generator.state = old_rng
+            self.invalidate()
+            if due:
+                update.restore(old_bias)
+            raise
+        runtime.elapsed += 1
+        dynamics._record_python_steps(1)
+        if fallback_reason:
+            reasons = dynamics.propagation_stats.setdefault("fallback_reasons", {})
+            reasons[fallback_reason] = reasons.get(fallback_reason, 0) + 1
+        if record:
+            runtime.values.append(value.copy())
+            runtime.clocks.append(state.step)
+            runtime.biases.append(observed)
+            runtime.energies.append(energy)
+            if runtime.configurations is not None:
+                runtime.configurations.append(state.q.copy())
+
+
+def _make_history_fsal(runtime, dynamics, sampling, sampler, composed, pile_gamma):
+    """Build a _HistoryFSAL helper when unmodified built-in mechanics apply."""
+    if runtime.chain is not None:
+        return None
+    thermostat = (getattr(sampler, "thermostat", None)
+                  if sampler is not None else sampling.get("thermostat", "andersen"))
+    if thermostat not in ("andersen", "pile-l"):
+        return None
+    if sampler is not None:
+        if (type(sampler) is not FESSampler
+                or sampler.thermostat_spec is not None
+                or not _original_methods(sampler, _FES_SAMPLER_METHODS)):
+            return None
+    if (type(dynamics) is not Dynamics
+            or type(dynamics.integrator) is not CayleyIntegrator
+            or composed
+            or getattr(dynamics, "bond_constraints", ())
+            or getattr(dynamics.plan, "sampling_integrator", None) is not None
+            or getattr(dynamics, "force_splitting", None) is not None
+            or getattr(dynamics, "_sampling_compositions", None)):
+        return None
+    if runtime.operator_checkpoint and dynamics.loop_backend == "native":
+        return None
+    if thermostat == "pile-l":
+        if dynamics.loop_backend == "native" or dynamics.dt <= 0:
+            return None
+        expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(dynamics.integrator_name)
+        method = sampler.integrator if sampler is not None else sampling.get("integrator")
+        if expected is None or (method is not None and str(method).lower() != expected):
+            return None
+        if not np.isfinite(pile_gamma) or pile_gamma <= 0:
+            return None
+    if (not _original_methods(dynamics, _BLOCK_DYNAMICS_METHODS)
+            or not _original_methods(dynamics, _PILE_DYNAMICS_METHODS)
+            or not _original_methods(dynamics, _SAMPLING_STEP_METHODS)
+            or not _original_methods(dynamics.integrator, _BLOCK_INTEGRATOR_METHODS)
+            or not _original_methods(dynamics.integrator, _PILE_INTEGRATOR_METHODS)):
+        return None
+    if not _stateless_provider(dynamics):
+        return None
+    return _HistoryFSAL(
+        dynamics, runtime.state, thermostat, pile_gamma,
+        sampling.get("andersen_interval", 10),
+    )
 
 
 @dataclass
@@ -217,7 +550,7 @@ def dispatch_tasks(worker, tasks, config, executor=None, *, batch_trajectories=F
 
 def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
                 checkpoint_steps, sampling, sampler, fused,
-                python_block=False, force_cache=None):
+                python_block=False, force_cache=None, pile_block=False):
     """Advance an unchanged bias, retaining already committed block steps."""
     state = runtime.state
     collision_clock = runtime.collision_clock
@@ -226,7 +559,7 @@ def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
     thermostat_deadline = collision_clock.next_collision_step
     if sampler.thermostat == "andersen" and collision_clock.due(state.step):
         thermostat_p = state.p.copy()
-        thermostat_rng = copy.deepcopy(dynamics.rng.bit_generator.state)
+        thermostat_rng = _copy_rng_state(dynamics.rng)
     try:
         if thermostat_p is not None:
             state.p[:] = dynamics.sample_momenta()
@@ -264,12 +597,32 @@ def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
                     accumulator.add(q, float(np.asarray(value).reshape(-1)[0]))
             if block.error is not None:
                 raise PropagationError(block)
+        elif pile_block:
+            count = min(dynamics.block_steps, 4096, total - runtime.elapsed,
+                        checkpoint_steps - runtime.elapsed % checkpoint_steps)
+            production = runtime.elapsed + np.arange(1, count + 1) - neq
+            observe = (production > 0) & (production % interval == 0)
+            prev_reasons = (dict(dynamics.propagation_stats.get("fallback_reasons", {}))
+                            if not dynamics.native else None)
+            block = propagate_sampling_block(
+                dynamics, state, count, thermostat="pile-l",
+                method=sampler.integrator, gamma_centroid=sampler.gamma_centroid,
+                bias=bias, cv=cv, observe=observe,
+                record_energy=True, check_energy=False, raise_on_error=False,
+            )
+            if prev_reasons is not None:
+                dynamics.propagation_stats["fallback_reasons"] = prev_reasons
+            runtime.elapsed += block.completed
+            runtime.values.extend(block.values.copy())
+            runtime.energies.extend(block.energies.tolist())
+            if block.error is not None:
+                raise PropagationError(block)
         else:
             previous = state.copy()
-            previous_rng = copy.deepcopy(dynamics.rng.bit_generator.state)
-            previous_operators = (dynamics.operator_state_dict()
+            previous_rng = _copy_rng_state(dynamics.rng)
+            previous_operators = (_rollback_token(dynamics)
                                   if runtime.operator_checkpoint else None)
-            previous_stats = copy.deepcopy(dynamics.propagation_stats)
+            previous_stats = _copy_propagation_stats(dynamics.propagation_stats)
             try:
                 sampler.step(dynamics, state, bias)
                 production = runtime.elapsed + 1 - neq
@@ -286,7 +639,7 @@ def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
                 state.p[:] = previous.p
                 state.step, state.time = previous.step, previous.time
                 if previous_operators is not None:
-                    dynamics.load_operator_state_dict(previous_operators)
+                    _restore_rollback_token(dynamics, previous_operators)
                 dynamics.rng.bit_generator.state = previous_rng
                 dynamics.propagation_stats = previous_stats
                 raise
@@ -311,14 +664,14 @@ def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
 
 
 def _history_step(runtime, dynamics, cv, update, *, neq, interval, sampling,
-                  sampler, active_bias, energy_bias, fallback_reason):
+                  sampler, active_bias, energy_bias, fallback_reason, pile_gamma=None):
     """Integrate with frozen history, observe, then commit a bias update."""
     state = runtime.state
     previous = state.copy()
-    old_rng = copy.deepcopy(dynamics.rng.bit_generator.state)
-    old_stats = copy.deepcopy(dynamics.propagation_stats)
+    old_rng = _copy_rng_state(dynamics.rng)
+    old_stats = _copy_propagation_stats(dynamics.propagation_stats)
     old_bath = runtime.chain.state_dict() if runtime.chain else None
-    old_operators = dynamics.operator_state_dict() if runtime.operator_checkpoint else None
+    old_operators = _rollback_token(dynamics) if runtime.operator_checkpoint else None
     production = runtime.elapsed + 1 - neq
     record = production > 0 and production % interval == 0
     due = production > 0 and update.due(production)
@@ -336,7 +689,8 @@ def _history_step(runtime, dynamics, cv, update, *, neq, interval, sampling,
         elif runtime.chain is not None:
             runtime.chain.step(state, force_bias)
         elif thermostat == "pile-l":
-            gamma = parse_quantity(sampling.get("gamma_centroid", "0.01 fs^-1"), "frequency")
+            gamma = (pile_gamma if pile_gamma is not None else
+                     parse_quantity(sampling.get("gamma_centroid", "0.01 fs^-1"), "frequency"))
             dynamics.sample_step(state, force_bias, gamma_centroid=gamma,
                                  method=sampling.get("integrator"))
         else:
@@ -351,7 +705,7 @@ def _history_step(runtime, dynamics, cv, update, *, neq, interval, sampling,
     except BaseException:
         runtime.state = previous
         if old_operators is not None:
-            dynamics.load_operator_state_dict(old_operators)
+            _restore_rollback_token(dynamics, old_operators)
         dynamics.rng.bit_generator.state = old_rng
         dynamics.propagation_stats = old_stats
         if runtime.chain is not None:
@@ -444,8 +798,8 @@ def _history_block(runtime, dynamics, cv, update, *, neq, total, interval,
 
     before_state = state.copy()
     before_elapsed = runtime.elapsed
-    before_rng = copy.deepcopy(dynamics.rng.bit_generator.state)
-    before_stats = copy.deepcopy(dynamics.propagation_stats)
+    before_rng = _copy_rng_state(dynamics.rng)
+    before_stats = _copy_propagation_stats(dynamics.propagation_stats)
     before_deadline = (None if runtime.collision_clock is None else
                        runtime.collision_clock.next_collision_step)
     before_count = update.bias.hill_count
@@ -561,7 +915,24 @@ def run_biased_sampling(runtime, dynamics, cv, bias=None, *, neq, nprod, interva
         and dynamics.loop_backend != "python"
         and _fast_python_step_supported(dynamics, bias, None, (), composed)
     )
+    pile_block = (
+        not fused
+        and not python_block
+        and update is None
+        and _pile_block_eligible(runtime, dynamics, sampler, composed)
+    )
     force_cache = {} if python_block else None
+    pile_gamma = None
+    if update is not None:
+        thermostat = (getattr(sampler, "thermostat", None)
+                      if sampler is not None else sampling.get("thermostat", "andersen"))
+        if thermostat == "pile-l":
+            pile_gamma = (sampler.gamma_centroid if sampler is not None else
+                          parse_quantity(sampling.get("gamma_centroid", "0.01 fs^-1"), "frequency"))
+    history_fsal = (
+        _make_history_fsal(runtime, dynamics, sampling, sampler, composed, pile_gamma)
+        if update is not None else None
+    )
     try:
         for component in getattr(cv, "cvs", (cv,)):
             if getattr(component, "regular_branch_only", False):
@@ -582,7 +953,8 @@ def run_biased_sampling(runtime, dynamics, cv, bias=None, *, neq, nprod, interva
                 _fixed_step(runtime, dynamics, cv, bias, neq=neq, total=block_end,
                             interval=interval, checkpoint_steps=checkpoint_steps,
                             sampling=sampling, sampler=sampler, fused=fused,
-                            python_block=python_block, force_cache=force_cache)
+                            python_block=python_block, force_cache=force_cache,
+                            pile_block=pile_block)
             else:
                 handled = False
                 if runtime.native_path_contract == 1:
@@ -591,14 +963,25 @@ def run_biased_sampling(runtime, dynamics, cv, bias=None, *, neq, nprod, interva
                         interval=interval, checkpoint_steps=checkpoint_steps,
                         sampling=sampling, sampler=sampler,
                         active_bias=active_bias, energy_bias=energy_bias)
+                    if handled and history_fsal is not None:
+                        history_fsal.invalidate()
                 if not handled:
-                    _history_step(runtime, dynamics, cv, update, neq=neq,
-                                  interval=interval, sampling=sampling, sampler=sampler,
-                                  active_bias=active_bias, energy_bias=energy_bias,
-                                  fallback_reason=fallback_reason)
+                    if history_fsal is not None:
+                        history_fsal.step(
+                            runtime, cv, update, neq=neq, interval=interval,
+                            active_bias=active_bias, energy_bias=energy_bias,
+                            fallback_reason=fallback_reason,
+                        )
+                    else:
+                        _history_step(runtime, dynamics, cv, update, neq=neq,
+                                      interval=interval, sampling=sampling, sampler=sampler,
+                                      active_bias=active_bias, energy_bias=energy_bias,
+                                      fallback_reason=fallback_reason, pile_gamma=pile_gamma)
         except BaseException as error:
             if force_cache is not None:
                 force_cache.clear()
+            if history_fsal is not None:
+                history_fsal.invalidate()
             # Fixed-bias propagation historically rolls back ordinary
             # Exceptions, while an asynchronous interrupt may land inside an
             # uncommitted Python/native map. Preserve the last durable prefix

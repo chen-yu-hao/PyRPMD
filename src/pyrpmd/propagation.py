@@ -588,8 +588,8 @@ def native_support_reason(dynamics, *, bias=None, observe=None):
 
 def scientific_config(config):
     """Remove execution/postprocessing controls from trajectory identity."""
-    from copy import deepcopy
-    result = deepcopy(config)
+    from .input import _copy_job_data
+    result = _copy_job_data(config)
     if "dynamics" in result:
         result["dynamics"].pop("loop_backend", None)
         result["dynamics"].pop("block_steps", None)

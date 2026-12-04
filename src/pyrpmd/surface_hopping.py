@@ -13,8 +13,18 @@ import copy
 import numpy as np
 
 from .dynamics import CayleyIntegrator, State
-from .nonadiabatic import _positive_integer, validate_diabatic_result
+from .nonadiabatic import _is_self_validating_diabatic, _is_stateless_diabatic, _positive_integer, validate_diabatic_result
 from .potentials.base import PotentialError
+
+
+def _copy_rng_state(value):
+    if isinstance(value, dict):
+        return {k: _copy_rng_state(v) for k, v in value.items()}
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if isinstance(value, list):
+        return [_copy_rng_state(v) for v in value]
+    return value
 
 
 def _surface(value, nstates):
@@ -124,6 +134,10 @@ class RPSHDynamics:
         self._parameters = (self.dt, self.beta, self.nbeads, self.nstates, self.integrator_name,
                             self.electronic_substeps, self.rescaling, self.frustrated_hops, self.gap_tolerance,
                             self.decoherence, self.decoherence_constant)
+        self._fsal_cache = None
+        self._step_centroid_cache = None
+        self._can_fsal = _is_stateless_diabatic(self.potential)
+        self._batch_ok = getattr(self.potential, "metadata", {}).get("batch_independent") is not False
 
     def _check_parameters(self):
         current = (self.dt, self.beta, self.nbeads, self.nstates, self.integrator_name,
@@ -151,23 +165,38 @@ class RPSHDynamics:
             raise ValueError("electronic and nuclear state arrays must not share memory")
 
     def _adiabatic(self, q, couplings=False):
-        r = validate_diabatic_result(self.potential.evaluate(q), q.shape, self.nstates)
+        if _is_self_validating_diabatic(self.potential, self.nstates):
+            r = self.potential.evaluate(q)
+        else:
+            r = validate_diabatic_result(self.potential.evaluate(q), q.shape, self.nstates)
         if (np.iscomplexobj(r.matrix) and np.any(r.matrix.imag != 0)
                 or np.iscomplexobj(r.gradients) and np.any(r.gradients.imag != 0)):
             raise PotentialError("centroid RPSH requires real symmetric matrices; use NRPMD for complex SOC")
-        energies, vectors = np.linalg.eigh(r.matrix.real)
-        gaps = energies[:, None, :]-energies[:, :, None]
+        v_real = r.matrix.real if np.iscomplexobj(r.matrix) else r.matrix
+        g_real = r.gradients.real if np.iscomplexobj(r.gradients) else r.gradients
+        energies, vectors = np.linalg.eigh(v_real)
+        gaps = energies[:, None, :] - energies[:, :, None]
         if self.nstates > 1 and np.any(np.abs(gaps[:, ~np.eye(self.nstates, dtype=bool)]) <= self.gap_tolerance):
             raise PotentialError("RPSH adiabatic states are degenerate or below gap_tolerance")
-        transformed = np.einsum("bsi,bstac,btj->bijac", vectors, r.gradients.real, vectors, optimize=True)
-        gradients = np.einsum("biiac->biac", transformed).copy()
-        if couplings:
-            index = np.arange(self.nstates)
-            gaps[:, index, index] = 1.
-            transformed /= gaps[..., None, None]
-            transformed[:, index, index] = 0.
-            return energies, vectors, gradients, transformed
-        return energies, vectors, gradients
+        b_size = len(q)
+        s = self.nstates
+        atoms = q.shape[1]
+        d_len = 3 * atoms
+        # u^T @ G: [B, S, S] @ [B, S, S*d] -> [B, S, S, d]
+        ut = vectors.swapaxes(1, 2)
+        ug = np.matmul(ut, g_real.reshape(b_size, s, s * d_len)).reshape(b_size, s, s, d_len)
+        if not couplings:
+            gradients = np.sum(ug * ut[..., None], axis=2).reshape(b_size, s, atoms, 3)
+            return energies, vectors, gradients
+        transformed = np.matmul(
+            ug.transpose(0, 1, 3, 2), vectors[:, None, :, :]
+        ).transpose(0, 1, 3, 2).reshape(b_size, s, s, atoms, 3)
+        index = np.arange(s)
+        gradients = transformed[:, index, index].copy()
+        gaps[:, index, index] = 1.
+        transformed /= gaps[..., None, None]
+        transformed[:, index, index] = 0.
+        return energies, vectors, gradients, transformed
 
     def initialize(self, nuclear, active_surface=0, *, adiabatic_coefficients=None):
         """Construct an RPSH state at the nuclear centroid in the requested basis."""
@@ -197,31 +226,55 @@ class RPSHDynamics:
         spring = .5*(self.nbeads/self.beta)**2*np.sum(self.masses[None, :, None]*dq*dq)
         return float(energies[:, state.active_surface].sum()+kinetic+spring)
 
-    def _electronic_step(self, coefficients, old_q, new_q, active):
+    def _electronic_step(self, coefficients, old_q, new_q, active, *, u0=None, mid_data=None):
         q0, q1 = old_q.mean(axis=0, keepdims=True), new_q.mean(axis=0, keepdims=True)
-        velocity = (q1[0]-q0[0])/self.dt
-        _, u0, _ = self._adiabatic(q0)
-        population = abs((u0[0].T@coefficients)[active])**2
+        velocity = (q1[0] - q0[0]) / self.dt
+        if u0 is None:
+            _, u0_arr, _ = self._adiabatic(q0)
+            u0 = u0_arr[0]
+        population = abs((u0.T @ coefficients)[active]) ** 2
         # A zero-weight active surface cannot define conditional FSSH rates.
         if population <= np.finfo(float).eps:
             raise ValueError("active surface has zero electronic population; FSSH probability is undefined")
         z = coefficients.copy()
         transfer = np.zeros(self.nstates)
-        h = self.dt/self.electronic_substeps
-        for k in range(self.electronic_substeps):
-            q = q0+(q1-q0)*((k+.5)/self.electronic_substeps)
-            e, u, _, d = self._adiabatic(q, couplings=True)
-            c = u[0].T@z
-            phase = np.exp(-.5j*h*e[0])
-            midpoint = c*phase
-            vd = np.einsum("ac,ijac->ij", velocity, d[0])
-            # Outgoing probability current -d|c_active|²/dt into each target.
-            transfer += 2*h*np.real(midpoint[active].conj()*midpoint*vd[active])
-            z = u[0]@(midpoint*phase)
-        probability = np.maximum(transfer/population, 0.)
+        m_sub = self.electronic_substeps
+        h = self.dt / m_sub
+        if mid_data is not None:
+            e_mid, u_mid, d_mid = mid_data
+        elif (self._can_fsal and _is_stateless_diabatic(self.potential)
+              and self._batch_ok and m_sub > 1
+              and type(self)._adiabatic is RPSHDynamics._adiabatic
+              and "_adiabatic" not in self.__dict__):
+            fracs = (np.arange(m_sub, dtype=float) + 0.5) / m_sub
+            q_mids = q0 + (q1 - q0) * fracs[:, None, None]
+            e_mid, u_mid, _, d_mid = self._adiabatic(q_mids, couplings=True)
+        else:
+            e_mid = u_mid = d_mid = None
+        if e_mid is not None:
+            for k in range(m_sub):
+                uk = u_mid[k]
+                c = uk.T @ z
+                phase = np.exp(-0.5j * h * e_mid[k])
+                midpoint = c * phase
+                vd_active = np.einsum("ac,jac->j", velocity, d_mid[k, active])
+                transfer += 2.0 * h * np.real(midpoint[active].conj() * midpoint * vd_active)
+                z = uk @ (midpoint * phase)
+        else:
+            for k in range(m_sub):
+                q = q0 + (q1 - q0) * ((k + 0.5) / m_sub)
+                e, u, _, d = self._adiabatic(q, couplings=True)
+                c = u[0].T @ z
+                phase = np.exp(-0.5j * h * e[0])
+                midpoint = c * phase
+                vd_active = np.einsum("ac,jac->j", velocity, d[0, active])
+                # Outgoing probability current -d|c_active|²/dt into each target.
+                transfer += 2.0 * h * np.real(midpoint[active].conj() * midpoint * vd_active)
+                z = u[0] @ (midpoint * phase)
+        probability = np.maximum(transfer / population, 0.)
         probability[active] = 0.
         total = float(probability.sum())
-        if not np.isfinite(probability).all() or total > 1.+1e-12:
+        if not np.isfinite(probability).all() or total > 1. + 1e-12:
             raise ValueError("FSSH probabilities exceed one; reduce the nuclear timestep")
         if total > 1.:
             probability /= total  # Roundoff only; finite timestep excess fails above.
@@ -232,7 +285,12 @@ class RPSHDynamics:
         target = _surface(target, self.nstates)
         if source == target:
             return HopResult(source, target, False, False, self.rescaling, 0.)
-        e, _, _, nac = self._adiabatic(state.q.mean(axis=0, keepdims=True), couplings=True)
+        q_c = state.q.mean(axis=0, keepdims=True)
+        c_cache = self._step_centroid_cache
+        if c_cache is not None and np.array_equal(q_c, c_cache[0]):
+            e, nac = c_cache[1], c_cache[3]
+        else:
+            e, _, _, nac = self._adiabatic(q_c, couplings=True)
         if bead_energies is None:
             bead_energies, _, _ = self._adiabatic(state.q)
         ring_gap = float(np.sum(bead_energies[:, target]-bead_energies[:, source]))
@@ -294,7 +352,12 @@ class RPSHDynamics:
             raise ValueError("centroid kinetic energy must be finite for EDC")
         if kinetic == 0.:
             return
-        energies, vectors, _ = self._adiabatic(state.q.mean(axis=0, keepdims=True))
+        q_c = state.q.mean(axis=0, keepdims=True)
+        c_cache = self._step_centroid_cache
+        if c_cache is not None and np.array_equal(q_c, c_cache[0]):
+            energies, vectors = c_cache[1], c_cache[2]
+        else:
+            energies, vectors, _ = self._adiabatic(q_c)
         c = vectors[0].T@state.coefficients
         active = state.active_surface
         inactive = np.arange(self.nstates) != active
@@ -325,14 +388,66 @@ class RPSHDynamics:
     def step(self, state):
         self._check(state)
         trial = state.copy()
-        saved_rng = copy.deepcopy(self.rng.bit_generator.state)
+        saved_rng = _copy_rng_state(self.rng.bit_generator.state)
+        can_cache = (
+            self._can_fsal
+            and _is_stateless_diabatic(self.potential)
+            and type(self)._adiabatic is RPSHDynamics._adiabatic
+            and "_adiabatic" not in self.__dict__
+        )
+        can_batch = (
+            can_cache
+            and self._batch_ok
+            and type(self)._electronic_step is RPSHDynamics._electronic_step
+            and "_electronic_step" not in self.__dict__
+        )
         try:
-            _, _, gradient = self._adiabatic(trial.q)
-            trial.p -= .5*self.dt*gradient[:, trial.active_surface]
+            cache = self._fsal_cache if can_cache else None
+            u0 = None
+            if (cache is not None and cache[0] == id(self.potential)
+                    and cache[1].shape == trial.q.shape and np.array_equal(trial.q, cache[1])):
+                gradient0 = cache[2]
+                u0 = cache[3]
+            else:
+                if can_batch:
+                    q0_c = trial.q.mean(axis=0, keepdims=True)
+                    _, u_b0, grad_b0 = self._adiabatic(np.concatenate((trial.q, q0_c), axis=0))
+                    gradient0 = grad_b0[:self.nbeads]
+                    u0 = u_b0[self.nbeads]
+                else:
+                    _, _, gradient0 = self._adiabatic(trial.q)
+            trial.p -= 0.5 * self.dt * gradient0[:, trial.active_surface]
             self.integrator.free_step(trial.q, trial.p)
-            energies, _, gradient = self._adiabatic(trial.q)
-            trial.p -= .5*self.dt*gradient[:, trial.active_surface]
-            z, probabilities = self._electronic_step(state.coefficients, state.q, trial.q, trial.active_surface)
+            q1_c = trial.q.mean(axis=0, keepdims=True)
+            if can_batch:
+                q0_c = state.q.mean(axis=0, keepdims=True)
+                m_sub = self.electronic_substeps
+                fracs = (np.arange(m_sub, dtype=float) + 0.5) / m_sub
+                q_mids = q0_c + (q1_c - q0_c) * fracs[:, None, None]
+                stacked = np.concatenate((trial.q, q1_c, q_mids), axis=0)
+                e_all, u_all, g_all, d_all = self._adiabatic(stacked, couplings=True)
+                p_n = self.nbeads
+                energies = e_all[:p_n]
+                gradient = g_all[:p_n]
+                self._step_centroid_cache = (
+                    q1_c, e_all[p_n:p_n + 1], u_all[p_n:p_n + 1], d_all[p_n:p_n + 1]
+                )
+                u1_c = u_all[p_n]
+                mid_data = (e_all[p_n + 1:], u_all[p_n + 1:], d_all[p_n + 1:])
+            else:
+                energies, _, gradient = self._adiabatic(trial.q)
+                u1_c = None
+                mid_data = None
+            trial.p -= 0.5 * self.dt * gradient[:, trial.active_surface]
+            if mid_data is not None:
+                z, probabilities = self._electronic_step(
+                    state.coefficients, state.q, trial.q, trial.active_surface,
+                    u0=u0, mid_data=mid_data,
+                )
+            else:
+                z, probabilities = self._electronic_step(
+                    state.coefficients, state.q, trial.q, trial.active_surface
+                )
             trial.coefficients[:] = z
             hop = None
             if probabilities.sum() > 0.:
@@ -344,11 +459,16 @@ class RPSHDynamics:
             trial.time += self.dt
             self._check(trial)
         except BaseException:
+            self._fsal_cache = None
             self.rng.bit_generator.state = saved_rng
             raise
+        finally:
+            self._step_centroid_cache = None
         state.q[:], state.p[:], state.coefficients[:] = trial.q, trial.p, trial.coefficients
         state.active_surface = trial.active_surface
         state.step, state.time = trial.step, trial.time
         self.last_hop = hop
         self.last_probabilities = tuple(float(x) for x in probabilities)
+        if can_cache and u1_c is not None:
+            self._fsal_cache = (id(self.potential), trial.q.copy(), gradient, u1_c)
         return state

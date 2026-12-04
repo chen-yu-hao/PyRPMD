@@ -120,6 +120,9 @@ class _MinusInterfaceSampler(TransitionInterfaceSampler):
     def _basin(self, value):
         return int(value > self.basin_a)
 
+    def _stop_mask(self, values):
+        return values > self.basin_a
+
     def _member(self, path, index):
         v = path.values
         return bool(index == 0 and 3 <= len(path) <= self.max_path_steps + 1

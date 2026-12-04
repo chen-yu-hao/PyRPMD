@@ -217,11 +217,8 @@ def test_scaled_square_overflow_matches_python_failure(model):
         potential = DoubleWellPotential(height=1e-300, confinement=0.)
         q = np.array([[[1e80, 0., 0.]]])
     with np.errstate(over="ignore", invalid="ignore"):
-        reference = potential.evaluate(q)
-    assert np.isinf(reference.energy).all()
-    assert np.isfinite(reference.forces).all()
-    with pytest.raises(PotentialError, match="nonfinite"):
-        validate_result(reference, q.shape)
+        with pytest.raises(PotentialError, match="nonfinite"):
+            potential.evaluate(q)
 
     result = _call(potential.native_binding(q.shape[1]), q)
     assert result.rc == 0

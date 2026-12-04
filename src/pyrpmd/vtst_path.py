@@ -201,11 +201,14 @@ def trace_mep(
         records: list[tuple[np.ndarray, float, np.ndarray, np.ndarray]] = []
         converged = False
         previous_energy = saddle_energy
+        cached_eval: tuple[float, np.ndarray] | None = None
         for step_index in range(opts.max_steps_per_side):
             q = cartesian_coordinates(x, mass, scaling_mass=opts.scaling_mass)
             energy, gradient, hessian = evaluate_energy_gradient_hessian(
-                potential, q, finite_difference_step=opts.hessian_step_bohr
+                potential, q, finite_difference_step=opts.hessian_step_bohr,
+                _precomputed=cached_eval,
             )
+            cached_eval = None
             records.append((x.copy(), energy, gradient, hessian))
             max_gradient = float(np.max(np.abs(gradient)))
             if (
@@ -249,7 +252,7 @@ def trace_mep(
                     step_size *= 0.5
                     continue
                 trial = x + step_size * trial_direction / trial_norm
-                trial_energy, _ = _provider_energy_gradient(
+                trial_energy, trial_gradient = _provider_energy_gradient(
                     potential,
                     cartesian_coordinates(trial, mass, scaling_mass=opts.scaling_mass),
                 )
@@ -257,6 +260,7 @@ def trace_mep(
                 if trial_energy <= energy + tolerance:
                     x = trial
                     previous_energy = trial_energy
+                    cached_eval = (trial_energy, trial_gradient)
                     accepted = True
                     break
                 step_size *= 0.5

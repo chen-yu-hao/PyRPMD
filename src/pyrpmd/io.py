@@ -7,6 +7,7 @@ import importlib.util
 import json
 import ntpath
 import os
+import re
 import sys
 import tempfile
 import time
@@ -205,6 +206,216 @@ def fingerprint_payload(
     ).hexdigest()
 
 
+_MEMORY_ADDRESS_RE = re.compile(r" at 0x[0-9a-fA-F]+>")
+_TRANSIENT_LIVE_ATTRS = frozenset({
+    "_native_natoms",
+    "_resolved_batched",
+    "_periodic_kwargs",
+    "_cached_cell",
+    "_cached_pbc",
+    "_cached_cell_bohr",
+    "_cached_cell_tensor",
+    "_auto_calibrated",
+    "_calibrated_cell_volume",
+    "_analytic_fast_path",
+    "_detached_no_virial",
+    "_compiled_by_atoms",
+    "_torch_module",
+    "_coordinates",
+    "_result",
+    "_lock",
+    "_evaluation_lock",
+    "_lifecycle_lock",
+    "_pool",
+    "_drivers",
+    "_eye3",
+    "torch",
+})
+
+
+def _stable_live_value(value, *, seen=None, depth=0):
+    """Deterministically serialize live objects/potentials without memory addresses."""
+    if seen is None:
+        seen = set()
+    if depth > 6:
+        return f"<{type(value).__module__}.{type(value).__qualname__}>"
+    if value is None or isinstance(value, (bool, int, str)):
+        return value
+    if isinstance(value, float):
+        return value if np.isfinite(value) else str(value)
+    if isinstance(value, np.generic):
+        return _stable_live_value(value.item(), seen=seen, depth=depth + 1)
+    if isinstance(value, np.ndarray):
+        arr = np.ascontiguousarray(value)
+        if arr.size <= 64 and arr.dtype.kind in "biuf":
+            return {
+                "ndarray": _stable_live_value(arr.tolist(), seen=seen, depth=depth + 1),
+                "dtype": str(arr.dtype),
+                "shape": list(arr.shape),
+            }
+        return {
+            "ndarray_sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
+            "dtype": str(arr.dtype),
+            "shape": list(arr.shape),
+        }
+    if isinstance(value, Path):
+        return str(value)
+    if isinstance(value, (bytes, bytearray)):
+        return {"bytes_sha256": hashlib.sha256(bytes(value)).hexdigest(), "len": len(value)}
+    if hasattr(value, "to_dict") and callable(value.to_dict):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            return _stable_live_value(value.to_dict(), seen=seen, depth=depth + 1)
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, dict):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            return {
+                str(k): _stable_live_value(v, seen=seen, depth=depth + 1)
+                for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))
+            }
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, (list, tuple)):
+        obj_id = id(value)
+        if obj_id in seen:
+            return "<cycle>"
+        seen.add(obj_id)
+        try:
+            return [_stable_live_value(v, seen=seen, depth=depth + 1) for v in value]
+        finally:
+            seen.discard(obj_id)
+    if isinstance(value, (set, frozenset)):
+        items = [_stable_live_value(v, seen=seen, depth=depth + 1) for v in value]
+        return sorted(items, key=lambda item: json.dumps(item, sort_keys=True, default=str))
+    if isinstance(value, type):
+        return f"type:{value.__module__}:{value.__qualname__}"
+    if callable(value) and not hasattr(value, "evaluate"):
+        info = {
+            "callable": (
+                f"{getattr(value, '__module__', '')}:"
+                f"{getattr(value, '__qualname__', type(value).__qualname__)}"
+            )
+        }
+        closure = getattr(value, "__closure__", None)
+        if closure:
+            freevars = getattr(getattr(value, "__code__", None), "co_freevars", ())
+            cells = {}
+            for name, cell in zip(freevars, closure):
+                try:
+                    cells[name] = _stable_live_value(cell.cell_contents, seen=seen, depth=depth + 1)
+                except ValueError:
+                    pass
+            if cells:
+                info["closure"] = cells
+        return info
+    mod_name = type(value).__module__
+    if mod_name.startswith("torch"):
+        if (hasattr(value, "detach") and hasattr(value, "cpu")
+                and hasattr(value, "numpy") and hasattr(value, "shape")):
+            try:
+                detached = value.detach().cpu().contiguous()
+                try:
+                    arr = np.ascontiguousarray(detached.numpy())
+                except TypeError:
+                    import torch as _torch
+
+                    arr = np.ascontiguousarray(detached.view(_torch.uint8).numpy())
+                return {
+                    "tensor_sha256": hashlib.sha256(arr.tobytes()).hexdigest(),
+                    "dtype": str(getattr(value, "dtype", arr.dtype)),
+                    "shape": list(value.shape),
+                }
+            except Exception:
+                pass
+        if hasattr(value, "state_dict") and callable(value.state_dict):
+            obj_id = id(value)
+            if obj_id in seen:
+                return "<cycle>"
+            seen.add(obj_id)
+            try:
+                sd = value.state_dict()
+                return {
+                    "torch_module": f"{type(value).__module__}:{type(value).__qualname__}",
+                    "repr": _MEMORY_ADDRESS_RE.sub(">", repr(value)),
+                    "state_dict": {
+                        str(k): _stable_live_value(v, seen=seen, depth=depth + 1)
+                        for k, v in sorted(sd.items())
+                    },
+                }
+            except Exception:
+                pass
+            finally:
+                seen.discard(obj_id)
+    if type(value).__repr__ is not object.__repr__:
+        return _MEMORY_ADDRESS_RE.sub(">", repr(value))
+    obj_id = id(value)
+    if obj_id in seen:
+        return "<cycle>"
+    seen.add(obj_id)
+    try:
+        items = {}
+        attrs = getattr(value, "__dict__", None)
+        if isinstance(attrs, dict):
+            items.update(attrs)
+        sentinel = object()
+        for cls in type(value).__mro__:
+            slots = cls.__dict__.get("__slots__", ())
+            if isinstance(slots, str):
+                slots = (slots,)
+            for slot in slots:
+                if slot in ("__dict__", "__weakref__"):
+                    continue
+                cls_stripped = cls.__name__.lstrip("_")
+                attr = (
+                    f"_{cls_stripped}{slot}"
+                    if cls_stripped and slot.startswith("__") and not slot.endswith("__")
+                    else slot
+                )
+                if attr in items:
+                    continue
+                val = getattr(value, attr, sentinel)
+                if val is not sentinel:
+                    items[attr] = val
+        state = {}
+        for k, v in sorted(items.items()):
+            if k in _TRANSIENT_LIVE_ATTRS:
+                continue
+            tmod = type(v).__module__
+            tname = type(v).__name__.lower()
+            if (tmod in ("_thread", "threading", "socket",
+                         "concurrent.futures.thread", "concurrent.futures.process")
+                    or tname in ("lock", "rlock", "module", "thread", "socket")):
+                continue
+            state[str(k)] = _stable_live_value(v, seen=seen, depth=depth + 1)
+        payload = {"object": f"{type(value).__module__}:{type(value).__qualname__}"}
+        if state:
+            payload["state"] = state
+        cls_md = getattr(type(value), "metadata", None)
+        if isinstance(cls_md, dict) and "metadata" not in state:
+            payload["metadata"] = _stable_live_value(cls_md, seen=seen, depth=depth + 1)
+        return payload
+    finally:
+        seen.discard(obj_id)
+
+
+def _stable_repr(value):
+    """Address-free fallback for stream fingerprint serialization."""
+    if type(value).__repr__ is object.__repr__:
+        return _stable_live_value(value)
+    text = repr(value)
+    if " at 0x" in text:
+        return _MEMORY_ADDRESS_RE.sub(">", text)
+    return text
+
+
 def fingerprint(config, system, extras=None):
     """Return the stable identity for a manifest or a sampling stream.
 
@@ -216,6 +427,18 @@ def fingerprint(config, system, extras=None):
     Versioned geometry and potential-energy conventions remain part of both
     identities when their providers require them.
     """
+    from .potentials import _LivePotentialSpec, _is_live_potential
+
+    raw_potential = config.get("potential")
+    if (
+        raw_potential is not None
+        and not isinstance(raw_potential, (dict, _LivePotentialSpec))
+        and _is_live_potential(raw_potential)
+    ):
+        # Stabilize raw live Potential/callable instances before deepcopy()
+        # so unpicklable handles do not crash and default object.__repr__
+        # addresses never diverge across self-verification calls.
+        config = {**config, "potential": _stable_live_value(raw_potential)}
     if extras is not None:
         from .propagation import scientific_config
 
@@ -263,11 +486,33 @@ def fingerprint(config, system, extras=None):
         value,
         compact=True,
         nonfinite="null",
-        default=repr,
+        default=_stable_repr,
         callables=False,
         to_dict="shallow",
         allow_nan=True,
     )
+
+
+_PLUGIN_FILE_SUFFIXES = (".py", ".so", ".pyd")
+
+
+def split_plugin_reference(value):
+    """Split ``module_or_path:attribute`` safely across POSIX and Windows drive paths.
+
+    Returns ``(module, separator, attribute)`` where ``separator`` is ``":"`` when
+    an explicit ``:attribute`` suffix is present after any Windows drive prefix
+    (e.g. ``C:\\dir\\pes.py:build`` -> ``('C:\\dir\\pes.py', ':', 'build')``),
+    or ``(value, '', '')`` when ``value`` is a bare module or file path.
+    """
+    if not isinstance(value, str):
+        return value, "", ""
+    if value.lower().endswith(_PLUGIN_FILE_SUFFIXES):
+        return value, "", ""
+    drive, tail = ntpath.splitdrive(value)
+    if ":" not in tail:
+        return value, "", ""
+    mod_tail, separator, attr = tail.rpartition(":")
+    return drive + mod_tail, separator, attr
 
 
 def plugin_module(value):
@@ -275,12 +520,10 @@ def plugin_module(value):
 
     The attribute follows the last colon, so a Windows drive letter
     (``C:\\path\\pes.py:build``) is not mistaken for the separator. A bare
-    ``.py``/``.so`` path has no attribute part.
+    ``.py``/``.so``/``.pyd`` path has no attribute part.
     """
-    if value.endswith((".py", ".so")):
-        return value
-    head, separator, _ = value.rpartition(":")
-    return head if separator else value
+    module, _, _ = split_plugin_reference(value)
+    return module
 
 
 def _windows_drive_files(config, discovered):
@@ -310,7 +553,7 @@ def _windows_drive_files(config, discovered):
             declared = key in declared_keys
             if key in ("factory", "module", "function", "initializer"):
                 value = plugin_module(value)
-                if not value.endswith((".py", ".so")):
+                if not value.lower().endswith(_PLUGIN_FILE_SUFFIXES):
                     return
                 declared = True
             drive, tail = ntpath.splitdrive(value)
@@ -349,10 +592,10 @@ def referenced_files(config):
                 visit(v)
         elif isinstance(value, str):
             if key in ("factory", "module", "function", "initializer"):
-                module = plugin_module(value)
-                if module.endswith((".py", ".so")):
+                module, sep, _ = split_plugin_reference(value)
+                if module.lower().endswith(_PLUGIN_FILE_SUFFIXES):
                     add(module)
-                elif ":" in value or key == "module":
+                elif sep == ":" or key == "module":
                     try:
                         spec = importlib.util.find_spec(module)
                         if (

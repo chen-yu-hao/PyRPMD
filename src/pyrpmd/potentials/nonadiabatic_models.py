@@ -120,6 +120,15 @@ class _MatrixModel(Potential):
             raise AttributeError("nonadiabatic model parameters are immutable")
         object.__setattr__(self, name, value)
 
+    def __getstate__(self):
+        state = dict(self.__dict__)
+        state.pop("_torch_cache", None)
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        object.__setattr__(self, "_torch_cache", {})
+
     def _coordinates(self, q):
         q = validate_coordinates(q)
         if q.shape[1] != self.natoms:
@@ -153,6 +162,7 @@ class _TullyModel(_MatrixModel):
         for key, value in parameters.items():
             setattr(self, key, value)
         self._parameter_names = tuple(parameters)
+        self._torch_cache = {}
         self._frozen = True
 
     def _parameters_dict(self):
@@ -172,6 +182,26 @@ class _TullyModel(_MatrixModel):
         gradients[:, 1, 1, self.coordinate] = g1
         gradients[:, 0, 1, self.coordinate] = gradients[:, 1, 0, self.coordinate] = gc
         return _result(matrix, gradients.reshape(len(q), 2, 2, self.natoms, 3))
+
+    def evaluate_torch(self, q):
+        """Device-resident PyTorch evaluation returning ``(matrix, gradients)``."""
+        import torch
+        if q.ndim != 3 or q.shape[1:] != (self.natoms, 3):
+            raise PotentialError(f"model requires coordinates [B,{self.natoms},3]")
+        b = q.shape[0]
+        x = q.reshape(b, -1)[:, self.coordinate]
+        v0, v1, coupling, g0, g1, gc = self._fields_torch(x)
+        matrix = torch.empty((b, 2, 2), dtype=torch.float64, device=q.device)
+        matrix[:, 0, 0] = v0
+        matrix[:, 1, 1] = v1
+        matrix[:, 0, 1] = coupling
+        matrix[:, 1, 0] = coupling
+        gradients = torch.zeros((b, 2, 2, self.natoms * 3), dtype=torch.float64, device=q.device)
+        gradients[:, 0, 0, self.coordinate] = g0
+        gradients[:, 1, 1, self.coordinate] = g1
+        gradients[:, 0, 1, self.coordinate] = gc
+        gradients[:, 1, 0, self.coordinate] = gc
+        return matrix, gradients.reshape(b, 2, 2, self.natoms, 3)
 
 
 class TullyModelOne(_TullyModel):
@@ -195,6 +225,16 @@ class TullyModelOne(_TullyModel):
         g = (self.a * decay) * self.b
         coupling = self.c * np.exp(-self.d * x * x)
         gc = (-2 * self.d * coupling) * x
+        return v, -v, coupling, g, -g, gc
+
+    def _fields_torch(self, x):
+        import torch
+        ax = torch.abs(x)
+        decay = torch.exp(-self.b * ax)
+        v = self.a * torch.sign(x) * (-torch.expm1(-self.b * ax))
+        g = (self.a * decay) * self.b
+        coupling = self.c * torch.exp(-self.d * x * x)
+        gc = (-2.0 * self.d * coupling) * x
         return v, -v, coupling, g, -g, gc
 
 
@@ -221,6 +261,17 @@ class TullyModelTwo(_TullyModel):
         gc = (-2 * self.d * coupling) * x
         return np.zeros_like(x), v, coupling, np.zeros_like(x), g, gc
 
+    def _fields_torch(self, x):
+        import torch
+        x2 = x * x
+        gaussian = self.a * torch.exp(-self.b * x2)
+        v = self.e0 - gaussian
+        g = (2.0 * self.b * gaussian) * x
+        coupling = self.c * torch.exp(-self.d * x2)
+        gc = (-2.0 * self.d * coupling) * x
+        zeros = torch.zeros_like(x)
+        return zeros, v, coupling, zeros, g, gc
+
 
 class TullyModelThree(_TullyModel):
     """Extended coupling with reflection, Tully (1990) Eq. (24).
@@ -242,6 +293,14 @@ class TullyModelThree(_TullyModel):
         gc = (self.b * decay) * self.c
         zero = np.zeros_like(x)
         return np.full_like(x, self.a), np.full_like(x, -self.a), coupling, zero, zero, gc
+
+    def _fields_torch(self, x):
+        import torch
+        decay = torch.exp(-self.c * torch.abs(x))
+        coupling = self.b * torch.where(x < 0, decay, 2.0 - decay)
+        gc = (self.b * decay) * self.c
+        zero = torch.zeros_like(x)
+        return torch.full_like(x, self.a), torch.full_like(x, -self.a), coupling, zero, zero, gc
 
 
 class LinearVibronicCoupling(_MatrixModel):
@@ -270,22 +329,62 @@ class LinearVibronicCoupling(_MatrixModel):
         self.reference = _vector(np.zeros(self.ncoordinates) if reference is None else reference,
                                 "reference", self.ncoordinates)
         self.coordinates, self.natoms = _coordinate_layout(coordinates, self.ncoordinates, natoms)
+        self._eye = _immutable(np.eye(self.nstates), float)
+        self._coord_idx = _immutable(np.asarray(self.coordinates, dtype=np.intp), np.intp)
+        self._linear_flat = _immutable(self.linear.reshape(self.ncoordinates, self.nstates * self.nstates))
+        self._torch_cache = {}
         self._frozen = True
 
     def evaluate(self, q):
         q = self._coordinates(q)
-        active = q.reshape(len(q), -1)[:, self.coordinates] - self.reference
-        identity = np.eye(self.nstates)
+        b = len(q)
+        active = q.reshape(b, -1)[:, self._coord_idx] - self.reference
         with np.errstate(over="ignore", invalid="ignore"):
-            common = 0.5 * np.einsum("bd,d,bd->b", active, self.harmonic, active)
-            matrix = (self.h0 + np.einsum("bd,dij->bij", active, self.linear)
-                      + common[:, None, None] * identity)
+            common = 0.5 * np.sum((active * active) * self.harmonic, axis=1)
+            matrix = (self.h0 + (active @ self._linear_flat).reshape(b, self.nstates, self.nstates)
+                      + common[:, None, None] * self._eye)
             active_gradient = (self.linear[None]
-                               + (active * self.harmonic)[..., None, None] * identity)
-        gradients = np.zeros((len(q), self.nstates, self.nstates, self.natoms * 3),
+                               + (active * self.harmonic)[..., None, None] * self._eye)
+        gradients = np.zeros((b, self.nstates, self.nstates, self.natoms * 3),
                              dtype=matrix.dtype)
-        gradients[..., self.coordinates] = active_gradient.transpose(0, 2, 3, 1)
-        return _result(matrix, gradients.reshape(len(q), self.nstates, self.nstates, self.natoms, 3))
+        gradients[..., self._coord_idx] = active_gradient.transpose(0, 2, 3, 1)
+        return _result(matrix, gradients.reshape(b, self.nstates, self.nstates, self.natoms, 3))
+
+    def _torch_tensors(self, device):
+        cached = self._torch_cache.get(device)
+        if cached is not None:
+            return cached
+        import torch
+        is_c = np.iscomplexobj(self.h0) or np.iscomplexobj(self.linear)
+        mdtype = torch.complex128 if is_c else torch.float64
+        h0_t = torch.tensor(self.h0, dtype=mdtype, device=device)
+        lin_t = torch.tensor(self.linear, dtype=mdtype, device=device)
+        lin_flat_t = lin_t.reshape(self.ncoordinates, self.nstates * self.nstates).contiguous()
+        harm_t = torch.tensor(self.harmonic, dtype=torch.float64, device=device)
+        ref_t = torch.tensor(self.reference, dtype=torch.float64, device=device)
+        eye_t = torch.eye(self.nstates, dtype=torch.float64, device=device)
+        idx_t = torch.tensor(self.coordinates, dtype=torch.long, device=device)
+        cached = (h0_t, lin_t, lin_flat_t, harm_t, ref_t, eye_t, idx_t, is_c)
+        self._torch_cache[device] = cached
+        return cached
+
+    def evaluate_torch(self, q):
+        """Device-resident PyTorch evaluation returning ``(matrix, gradients)``."""
+        import torch
+        if q.ndim != 3 or q.shape[1:] != (self.natoms, 3):
+            raise PotentialError(f"model requires coordinates [B,{self.natoms},3]")
+        h0_t, lin_t, lin_flat_t, harm_t, ref_t, eye_t, idx_t, is_c = self._torch_tensors(q.device)
+        b = q.shape[0]
+        active = q.reshape(b, -1)[:, idx_t] - ref_t
+        common = 0.5 * ((active * active) * harm_t).sum(dim=-1)
+        act_mat = active.to(torch.complex128) if is_c else active
+        matrix = (h0_t + torch.matmul(act_mat, lin_flat_t).reshape(b, self.nstates, self.nstates)
+                  + common[:, None, None] * eye_t)
+        active_grad = lin_t.unsqueeze(0) + (active * harm_t)[:, :, None, None] * eye_t
+        gradients = torch.zeros((b, self.nstates, self.nstates, self.natoms * 3),
+                                dtype=matrix.dtype, device=q.device)
+        gradients[..., idx_t] = active_grad.permute(0, 2, 3, 1)
+        return matrix, gradients.reshape(b, self.nstates, self.nstates, self.natoms, 3)
 
     def _parameters_dict(self):
         return {"h0": _complex_payload(self.h0), "linear": _complex_payload(self.linear),
@@ -354,6 +453,10 @@ class DiscreteSpinBoson(_MatrixModel):
 
     def evaluate(self, q):
         return self._lvc.evaluate(q)
+
+    def evaluate_torch(self, q):
+        """Device-resident PyTorch evaluation returning ``(matrix, gradients)``."""
+        return self._lvc.evaluate_torch(q)
 
     def _parameters_dict(self):
         return {"frequencies": self.frequencies.tolist(), "couplings": self.couplings.tolist(),

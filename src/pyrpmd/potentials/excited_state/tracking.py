@@ -67,6 +67,41 @@ def polar_unitary(overlap: object, *, singular_tolerance: float = 0.25) -> tuple
         or not 0.0 < float(singular_tolerance) < 1.0
     ):
         raise ValueError("singular_tolerance must be finite and between zero and one")
+    if matrix.shape == (2, 2) and matrix.dtype == np.float64:
+        a, b = float(matrix[0, 0]), float(matrix[0, 1])
+        c, d = float(matrix[1, 0]), float(matrix[1, 1])
+        det = a * d - b * c
+        # Exact 2x2 polar factor & singular values without LAPACK SVD overhead.
+        if det >= 0.0:
+            p, q = a + d, b - c
+            s_sum = float(np.hypot(p, q))
+            s_diff = float(np.hypot(a - d, b + c))
+            if s_sum > 0.0:
+                s1 = 0.5 * (s_sum + s_diff)
+                s2 = 0.5 * abs(s_sum - s_diff)
+                defect = max(abs(s1 - 1.0), abs(s2 - 1.0))
+                if defect > float(singular_tolerance):
+                    raise StateTrackingError(
+                        "electronic overlap loses retained-subspace norm "
+                        f"(maximum singular-value defect {defect:.3e}); reduce the step or retain more states"
+                    )
+                inv = 1.0 / s_sum
+                return np.array([[p * inv, q * inv], [-q * inv, p * inv]], dtype=np.float64), defect
+        else:
+            p, q = a - d, b + c
+            s_sum = float(np.hypot(p, q))
+            s_diff = float(np.hypot(a + d, b - c))
+            if s_sum > 0.0:
+                s1 = 0.5 * (s_sum + s_diff)
+                s2 = 0.5 * abs(s_sum - s_diff)
+                defect = max(abs(s1 - 1.0), abs(s2 - 1.0))
+                if defect > float(singular_tolerance):
+                    raise StateTrackingError(
+                        "electronic overlap loses retained-subspace norm "
+                        f"(maximum singular-value defect {defect:.3e}); reduce the step or retain more states"
+                    )
+                inv = 1.0 / s_sum
+                return np.array([[p * inv, q * inv], [q * inv, -p * inv]], dtype=np.float64), defect
     left, singular, right = np.linalg.svd(matrix)
     defect = float(np.max(np.abs(singular - 1.0)))
     if defect > float(singular_tolerance):
@@ -154,10 +189,17 @@ def align_states(
         raise ValueError("phase_overlap_tolerance must be positive")
 
     unitary, defect = polar_unitary(matrix, singular_tolerance=subspace_tolerance)
-    rows, columns = linear_sum_assignment(-np.abs(unitary))
-    if not np.array_equal(rows, np.arange(nstates)):
-        raise StateTrackingError("state assignment did not cover every previous state")
-    permutation = np.asarray(columns, dtype=np.int64)
+    if nstates == 2:
+        au = np.abs(unitary)
+        if float(au[0, 0] + au[1, 1]) >= float(au[0, 1] + au[1, 0]):
+            permutation = np.array([0, 1], dtype=np.int64)
+        else:
+            permutation = np.array([1, 0], dtype=np.int64)
+    else:
+        rows, columns = linear_sum_assignment(-np.abs(unitary))
+        if not np.array_equal(rows, np.arange(nstates)):
+            raise StateTrackingError("state assignment did not cover every previous state")
+        permutation = np.asarray(columns, dtype=np.int64)
     assigned = unitary[np.arange(nstates), permutation]
     phases = _phase_factor(assigned, float(phase_overlap_tolerance))
 

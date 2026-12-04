@@ -10,7 +10,7 @@ from pyrpmd.potentials.lifecycle import LabelledDataset
 
 
 @pytest.mark.parametrize("option", [
-    {"device": "cuda"}, {"dtype": "float32"}, {"epochs": True},
+    {"device": "tpu"}, {"dtype": "float16"}, {"epochs": True},
     {"epochs": 0}, {"learning_rate": 0.0}, {"force_weight": float("nan")},
     {"seeds": (1, 1)}, {"seeds": (1,)}, {"seeds": (-1, 3)},
     {"fine_tune": "yes"}, {"atomic_energies": [float("inf")]},

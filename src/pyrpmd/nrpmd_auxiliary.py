@@ -99,10 +99,20 @@ class NRPMDAuxiliaryOperator:
     def __init__(self, dynamics, state):
         self.dynamics, self.state = dynamics, state
         self.nstates = dynamics.nstates
+        self._pending_fsal = None
 
     @property
     def state_arrays(self):
         return {"mapping_q": self.state.mapping_q, "mapping_p": self.state.mapping_p}
+
+    def commit_to(self, state):
+        state.mapping_q[:] = self.state.mapping_q
+        state.mapping_p[:] = self.state.mapping_p
+
+    def on_commit(self):
+        if self._pending_fsal is not None:
+            self.dynamics._commit_fsal(self._pending_fsal)
+            self._pending_fsal = None
 
     def propagate(self, dt, q):
         from .nonadiabatic import _mint
@@ -110,20 +120,27 @@ class NRPMDAuxiliaryOperator:
         duration = float(dt)
         if not math.isfinite(duration):
             raise ValueError("auxiliary propagation duration must be finite")
-        result = self.dynamics._evaluate(q)
+        result, eigs, q_key = self.dynamics._evaluate_with_fsal(q)
         if self.dynamics.electronic_backend == "numpy":
-            _mint(self.state, result, duration)
+            eigs = _mint(self.state, result, duration, eigensystem=eigs)
         else:
-            from .electronic_backends import electronic_mapping_flow
-            z, change = electronic_mapping_flow(
+            from .electronic_backends import _electronic_mapping_flow_prepared
+            cache_eigs = self.dynamics.electronic_backend != "torch"
+            out = _electronic_mapping_flow_prepared(
                 self.state.mapping_q + 1j * self.state.mapping_p,
                 result.matrix, result.gradients, duration,
                 backend=self.dynamics.electronic_backend,
                 device=self.dynamics.electronic_device,
                 threads=self.dynamics.integrator.threads,
+                validate=False,
+                eigensystem=eigs if cache_eigs else None,
+                return_eigensystem=cache_eigs,
             )
+            z, change, eigs = out if cache_eigs else (*out, None)
             self.state.p += change
             self.state.mapping_q[:], self.state.mapping_p[:] = z.real, z.imag
+        if q_key is not None:
+            self._pending_fsal = (q_key, result, eigs)
 
     def nuclear_force(self, q):
         result = self.dynamics._evaluate(q)
@@ -243,6 +260,8 @@ class _NRPMDAdapterMixin:
             constraints=bool(tuple(bond_constraints)), bias=bias is not None,
             label="NRPMD MMST auxiliary operator",
         )
+        from .potentials.diabatic import as_diabatic_potential
+        potential = as_diabatic_potential(potential)
         if not callable(getattr(potential, "evaluate", None)):
             raise TypeError("NRPMD potential must implement evaluate(q)")
         if nuclear_potential is not None and not callable(getattr(nuclear_potential, "evaluate", None)):
@@ -278,6 +297,9 @@ class _NRPMDAdapterMixin:
         self.nuclear_potential_identity = nuclear_potential_identity
         self._electronic_identity, self._nuclear_identity = electronic_identity, scalar_identity
         self._split_kind = split_kind
+        from .nonadiabatic import _is_stateless_diabatic
+        self._fsal_cache = None
+        self._can_fsal = _is_stateless_diabatic(self.potential)
         self._core = AuxiliaryPropagationCore(
             dt=self.dt, nbeads=self.nbeads, operator_factory=self._operator,
             free_step=self.integrator.free_step, validate_state=self._check,
@@ -324,10 +346,38 @@ class _NRPMDAdapterMixin:
         return wrap_positions(q, self.cell, self.pbc)
 
     def _evaluate(self, q):
-        from .nonadiabatic import validate_diabatic_result
+        from .nonadiabatic import _is_self_validating_diabatic, validate_diabatic_result
 
         value = self._coordinates(q)
+        if _is_self_validating_diabatic(self.potential, self.nstates):
+            return self.potential.evaluate(value)
         return validate_diabatic_result(self.potential.evaluate(value), value.shape, self.nstates)
+
+    def _evaluate_with_fsal(self, q):
+        from .nonadiabatic import _is_stateless_diabatic
+        can_cache = (
+            self._can_fsal
+            and _is_stateless_diabatic(self.potential)
+            and type(self)._evaluate is _NRPMDAdapterMixin._evaluate
+            and "_evaluate" not in self.__dict__
+        )
+        if not can_cache:
+            return self._evaluate(q), None, None
+        q_key = self._coordinates(q) if (self.cell is not None and any(self.pbc)) else q
+        cache = self._fsal_cache
+        if (cache is not None
+                and cache[0] == id(self.potential)
+                and cache[1].shape == q_key.shape
+                and np.array_equal(q_key, cache[1])):
+            return cache[2], cache[3], q_key.copy()
+        result = self._evaluate(q)
+        return result, None, q_key.copy()
+
+    def _commit_fsal(self, pending):
+        q_key, result, eigs = pending
+        if self.electronic_backend == "torch":
+            eigs = None
+        self._fsal_cache = (id(self.potential), q_key, result, eigs)
 
     def _nuclear_result(self, q, component=None):
         if self.nuclear_potential is None:
@@ -367,10 +417,15 @@ class _NRPMDAdapterMixin:
         for name in ("q", "p", "mapping_q", "mapping_p"):
             getattr(state, name)[:] = getattr(trial, name)
         state.step, state.time = trial.step, trial.time
+        operator.on_commit()
         return state
 
     def step(self, state):
-        return self._core.step(state) if self.nuclear_potential is None else self._extended_step(state)
+        try:
+            return self._core.step(state) if self.nuclear_potential is None else self._extended_step(state)
+        except BaseException:
+            self._fsal_cache = None
+            raise
 
     def energy(self, state):
         self._check(state)

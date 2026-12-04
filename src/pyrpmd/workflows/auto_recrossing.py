@@ -14,7 +14,7 @@ from ..parallel import root_call, run_tasks
 from ..validation import checked_integer
 from .rate_analysis import _aggregate
 from .rate_options import _recrossing_dynamics, _recrossing_options, _recrossing_spec
-from .rate_recrossing import _child_tasks, _dispatch_children, _parent_task
+from .rate_recrossing import _child_tasks, _dispatch_children, _dispatch_parents, _parent_task
 
 
 def _quality(result, target, kappa_target=.01):
@@ -234,7 +234,7 @@ def run_auto_recrossing(config, system, output, pmf, parent_tasks, *,
             tasks = [dict(parent_tasks[chain % len(parent_tasks)], config=round_config, system=system,
                           options=options, output=str(directory), chain=chain)
                      for chain in range(options["parent_replicas"])]
-            parents = root_call(list, dispatch(_parent_task, tasks))
+            parents = root_call(list, _dispatch_parents(tasks, round_config, dispatch, parent_task=_parent_task))
             children_tasks = root_call(_child_tasks, parents, round_config, system,
                                        str(directory), options, pmf)
             children = root_call(list, _dispatch_children(children_tasks, round_config, dispatch))

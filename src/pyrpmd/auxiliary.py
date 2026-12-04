@@ -238,6 +238,35 @@ class AuxiliaryPropagationCore:
         self.validate_state = validate_state
         self.state_fields = state_fields
         self.split_point = split_point
+        self._validated_operator_types: set[type] = set()
+
+    def _validate_operator_fast(self, operator: AuxiliaryOperator) -> None:
+        op_type = type(operator)
+        if op_type not in self._validated_operator_types:
+            validate_auxiliary_operator(operator, nbeads=self.nbeads, metadata=False)
+            if self.split_point not in operator.split_points:
+                raise ValueError(
+                    f"auxiliary operator does not allow split insertion {self.split_point.value!r}"
+                )
+            self._validated_operator_types.add(op_type)
+            return
+        if self.split_point not in operator.split_points:
+            raise ValueError(
+                f"auxiliary operator does not allow split insertion {self.split_point.value!r}"
+            )
+        if not isinstance(operator.layout, AuxiliaryLayout):
+            raise TypeError("auxiliary layout must be AuxiliaryLayout")
+        arrays = operator.state_arrays
+        expected = 1 if operator.layout is AuxiliaryLayout.PER_RING else self.nbeads
+        for name, value in arrays.items():
+            if (not isinstance(value, np.ndarray) or value.dtype != np.float64
+                    or not value.flags.c_contiguous or not value.flags.writeable
+                    or value.ndim < 1 or value.shape[0] != expected
+                    or not np.isfinite(value).all()):
+                raise ValueError(
+                    f"auxiliary state array {name!r} must be writable C-contiguous "
+                    f"float64 with leading dimension {expected}"
+                )
 
     def operator(self, state) -> AuxiliaryOperator:
         operator = self.operator_factory(state)
@@ -253,7 +282,8 @@ class AuxiliaryPropagationCore:
 
         self.validate_state(state)
         trial = state.copy()
-        operator = self.operator(trial)
+        operator = self.operator_factory(trial)
+        self._validate_operator_fast(operator)
         operator.propagate(0.5 * self.dt, trial.q)
         self.free_step(trial.q, trial.p)
         operator.propagate(0.5 * self.dt, trial.q)
@@ -263,21 +293,30 @@ class AuxiliaryPropagationCore:
         trial.step = int(trial.step) + 1
         trial.time = next_time
         self.validate_state(trial)
-        trial_arrays = operator.state_arrays
-        if set(self.state_fields) & set(trial_arrays):
-            raise ValueError("nuclear and auxiliary commit fields overlap")
-        target_operator = self.operator(state)
-        target_arrays = target_operator.state_arrays
-        if set(target_arrays) != set(trial_arrays):
-            raise ValueError("auxiliary state array names changed during propagation")
-        for name in self.state_fields:
-            getattr(state, name)[:] = getattr(trial, name)
-        for name, source in trial_arrays.items():
-            target = target_arrays[name]
-            if target.shape != source.shape or target.dtype != source.dtype:
-                raise ValueError("auxiliary state array shape or dtype changed during propagation")
-            target[:] = source
+        commit_to = getattr(operator, "commit_to", None)
+        if callable(commit_to):
+            for name in self.state_fields:
+                getattr(state, name)[:] = getattr(trial, name)
+            commit_to(state)
+        else:
+            trial_arrays = operator.state_arrays
+            if set(self.state_fields) & set(trial_arrays):
+                raise ValueError("nuclear and auxiliary commit fields overlap")
+            target_operator = self.operator_factory(state)
+            target_arrays = target_operator.state_arrays
+            if set(target_arrays) != set(trial_arrays):
+                raise ValueError("auxiliary state array names changed during propagation")
+            for name in self.state_fields:
+                getattr(state, name)[:] = getattr(trial, name)
+            for name, source in trial_arrays.items():
+                target = target_arrays[name]
+                if target.shape != source.shape or target.dtype != source.dtype:
+                    raise ValueError("auxiliary state array shape or dtype changed during propagation")
+                target[:] = source
         state.step, state.time = trial.step, trial.time
+        on_commit = getattr(operator, "on_commit", None)
+        if callable(on_commit):
+            on_commit()
         return state
 
     def identity(self, state) -> dict:

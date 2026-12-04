@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 import numpy as np
 from ..bias import CompositeBias
@@ -16,8 +17,29 @@ from .common import _fingerprint
 from .metadynamics import resolve_metadynamics, resolve_walls
 from .shared_metadynamics import ASYNC_KIND, validate_shared
 from ..warm_start import initial_ring
-from .biased_sampling import supersede_failure
+from .biased_sampling import (
+    SamplingRuntime,
+    _copy_rng_state,
+    _make_history_fsal,
+    supersede_failure,
+)
+from .abf import _fsal_integrate
 from ._walker_failures import walker_failure_path, record_async_checkpoint_failure
+
+
+def _peer_logs_changed(exchange):
+    offsets = getattr(exchange, "_offsets", None)
+    if not isinstance(offsets, dict):
+        return True
+    for index in range(exchange.walkers):
+        path = exchange.log_path(index)
+        try:
+            size = os.stat(path).st_size
+        except FileNotFoundError:
+            size = 0
+        if size != offsets.get(str(index), 0):
+            return True
+    return False
 
 from ._distributed_meta_async_io import (
     _async_identity, _async_path, _collect_async, _new_async_bias,
@@ -81,14 +103,16 @@ def _run_async(config, system, output, *, return_data=False):
                     "asynchronous metadynamics log exists without its walker checkpoint")
             bias.merge_records(exchange.poll().records)
 
+            walker_fp = _fingerprint(
+                config, system,
+                {"shared_metadynamics": 2, "walkers_mode": "async-files",
+                 "walker": walker})
+            shape = (config["beads"], system.natoms, 3)
+
             def save():
-                shape = (config["beads"], system.natoms, 3)
                 atomic_savez(
                     checkpoint, kind=ASYNC_KIND,
-                    fingerprint=_fingerprint(
-                        config, system,
-                        {"shared_metadynamics": 2, "walkers_mode": "async-files",
-                         "walker": walker}),
+                    fingerprint=walker_fp,
                     elapsed=elapsed, time=state.time, q=state.q, p=state.p,
                     rng=json.dumps(dynamics.rng.bit_generator.state),
                     records=json.dumps(bias.records, allow_nan=False),
@@ -107,32 +131,63 @@ def _run_async(config, system, output, *, return_data=False):
             else:
                 save()
             sampling = config["sampling"]
-            while elapsed < options["neq"] + options["nprod"]:
-                bias.merge_records(exchange.poll().records)
-                previous = state.copy()
-                rng = copy.deepcopy(dynamics.rng.bit_generator.state)
+            thermostat = sampling.get("thermostat", "andersen")
+            pile_gamma = (
+                parse_quantity(sampling.get("gamma_centroid", "0.01 fs^-1"), "frequency")
+                if thermostat == "pile-l" else 0.0
+            )
+            pile_method = sampling.get("integrator")
+            andersen_interval = sampling.get("andersen_interval", 10)
+            walls_during_eq = config["metadynamics"].get("walls_during_equilibration", True)
+            checkpoint_steps = config.get("output", {}).get("checkpoint_steps", 1000)
+            total_steps = options["neq"] + options["nprod"]
+            neq = options["neq"]
+            interval = options["interval"]
+            pace = options["pace"]
+            poll_stride = max(1, min(pace, 10))
+            fsal = _make_history_fsal(
+                SamplingRuntime(state), dynamics, sampling, None,
+                getattr(dynamics, "plan", None) is not None and dynamics.plan.active,
+                pile_gamma,
+            )
+            while elapsed < total_steps:
+                if elapsed % poll_stride == 0 and _peer_logs_changed(exchange):
+                    if bias.merge_records(exchange.poll().records) and fsal is not None:
+                        fsal.bias_valid = False
+                if fsal is not None:
+                    np.copyto(fsal.backup_q, state.q)
+                    np.copyto(fsal.backup_p, state.p)
+                    step0, time0 = state.step, state.time
+                else:
+                    previous = state.copy()
+                rng = _copy_rng_state(dynamics.rng)
                 try:
-                    active = (total_bias if elapsed >= options["neq"] or
-                              config["metadynamics"].get(
-                                  "walls_during_equilibration", True) else bias)
-                    if sampling.get("thermostat", "andersen") == "pile-l":
+                    active = (total_bias if elapsed >= neq or walls_during_eq else bias)
+                    if fsal is not None:
+                        if thermostat == "andersen" and state.step % andersen_interval == 0:
+                            state.p[:] = dynamics.sample_momenta()
+                        _fsal_integrate(fsal, state, active)
+                    elif thermostat == "pile-l":
                         dynamics.sample_step(
-                            state, active,
-                            gamma_centroid=parse_quantity(
-                                sampling.get("gamma_centroid", "0.01 fs^-1"),
-                                "frequency"), method=sampling.get("integrator"))
+                            state, active, gamma_centroid=pile_gamma, method=pile_method)
                     else:
-                        if state.step % sampling.get("andersen_interval", 10) == 0:
+                        if state.step % andersen_interval == 0:
                             state.p[:] = dynamics.sample_momenta()
                         dynamics.step(state, active)
                 except BaseException:
-                    state = previous
+                    if fsal is not None:
+                        np.copyto(state.q, fsal.backup_q)
+                        np.copyto(state.p, fsal.backup_p)
+                        state.step, state.time = step0, time0
+                        fsal.invalidate()
+                    else:
+                        state = previous
                     dynamics.rng.bit_generator.state = rng
                     save()
                     raise
-                production = elapsed + 1 - options["neq"]
-                record = production > 0 and production % options["interval"] == 0
-                deposit = production > 0 and production % options["pace"] == 0
+                production = elapsed + 1 - neq
+                record = production > 0 and production % interval == 0
+                deposit = production > 0 and production % pace == 0
                 value = np.asarray(cv.value(state.q), dtype=np.float64) if record or deposit else None
                 if record:
                     saved["samples"].append(value.copy())
@@ -144,19 +199,20 @@ def _run_async(config, system, output, *, return_data=False):
                 if deposit:
                     # Two-phase publication: persist the exact prepared record
                     # with the post-step state, then idempotently ensure it is
-                    # in the append-only log.  Every crash window resumes
-                    # without losing or duplicating this deposition.
+                    # in the append-only log.  On crash right after ensure_record,
+                    # restart idempotently replays ensure_record without a second fsync.
                     payload = bias.prepare_local_payload(value)
                     pending_record = make_record(
                         "metadynamics", walker, exchange.next_sequence,
                         step=state.step, time=state.time, payload=payload)
                     save()
                     exchange.ensure_record(pending_record)
-                    bias.merge_records(exchange.poll().records)
+                    if bias.merge_records(exchange.poll().records) and fsal is not None:
+                        fsal.bias_valid = False
                     pending_record = None
-                    save()
-                elif elapsed % config.get("output", {}).get(
-                        "checkpoint_steps", 1000) == 0:
+                    if elapsed % checkpoint_steps == 0:
+                        save()
+                elif elapsed % checkpoint_steps == 0:
                     save()
             bias.merge_records(exchange.poll().records)
             save()

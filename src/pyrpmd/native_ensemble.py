@@ -445,16 +445,36 @@ class NativeEnsemble:
         if potential is None or isinstance(potential, dict):
             spec = {"kind": "free"} if potential is None else dict(potential)
             kind = spec.get("kind", "free")
-            _unknown(spec, {"kind"} | {"free": set(), "harmonic": {"k"}, "periodic_cosine": {"heights"}}.get(kind, set()), "potential")
+            _unknown(spec, {"kind"} | {"free": set(), "harmonic": {"k"}, "periodic_cosine": {"heights", "repeats", "confinement", "perpendicular"}}.get(kind, set()), "potential")
             cfg["potential"] = {"free": 0, "harmonic": 1, "periodic_cosine": 2}.get(kind, -1)
             if cfg["potential"] < 0:
                 raise ValueError("unknown native built-in potential")
             if kind == "harmonic":
                 cfg["parameters"] = _array([_scalar(spec.get("k", 1), "k", nonnegative=True)])
             elif kind == "periodic_cosine":
-                cfg["parameters"] = _array(spec["heights"], (3,))
-                if any(not flag and height != 0 for flag, height in zip(flags, cfg["parameters"])):
+                heights = _array(spec["heights"], (3,))
+                if any(not flag and height != 0 for flag, height in zip(flags, heights)):
                     raise ValueError("cosine height must be zero along a nonperiodic direction")
+                repeats = _array(spec.get("repeats", (1.0, 1.0, 1.0)), (3,))
+                if np.any(repeats < 1) or not np.all(np.floor(repeats) == repeats):
+                    raise ValueError("cosine repeats must be three positive integers")
+                confinement = _scalar(spec.get("confinement", 0.0), "confinement", nonnegative=True)
+                if np.all(repeats == 1.0) and confinement == 0.0:
+                    cfg["parameters"] = heights
+                else:
+                    if "perpendicular" in spec:
+                        perpendicular = _array(spec["perpendicular"], (3, 3))
+                    else:
+                        mask = np.asarray(flags, dtype=bool)
+                        if mask.any():
+                            basis = h[mask]
+                            perpendicular = np.eye(3) - np.linalg.pinv(basis) @ basis
+                        else:
+                            perpendicular = np.eye(3)
+                    cfg["parameters"] = np.ascontiguousarray(
+                        np.concatenate((heights, repeats, [confinement], perpendicular.ravel())),
+                        dtype=np.float64,
+                    )
             self._potential_identity = {"kind": kind, "parameters": cfg["parameters"].tolist()}
         else:
             if isinstance(potential, NativePeriodicPES):
@@ -884,7 +904,8 @@ def _state_digest(state: dict) -> str:
 
 
 def ensemble_from_config(config: dict, *, base_directory: str | Path = ".",
-                         potential_override=None, potential_identity: str | None = None) -> NativeEnsemble:
+                         potential_override=None, potential_identity: str | None = None,
+                         allow_python: bool = False) -> NativeEnsemble:
     """Build the explicit native driver from a unit-aware JSON/TOML mapping.
 
     This schema does not masquerade as a legacy ``task=pimd`` input. Unknown
@@ -964,7 +985,7 @@ def ensemble_from_config(config: dict, *, base_directory: str | Path = ".",
                           integrator=spec.get("integrator", "cayley-bcb"), cell=cell,
                           sampling_integrator=spec.get("sampling_integrator"),
                           pbc=spec.get("pbc"), fixed_atoms=spec.get("fixed_atoms", ()), seed=spec.get("seed", 0),
-                          threads=spec.get("threads", 1))
+                          allow_python=allow_python, threads=spec.get("threads", 1))
 
 
 def copy_mapping(value: dict) -> dict:

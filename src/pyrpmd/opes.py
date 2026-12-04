@@ -16,11 +16,47 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 import json
+import math
 import numpy as np
-from scipy.special import logsumexp
 
 from .path_integral import _integer
 from .walker_exchange import allgather_centers, make_record, validate_record
+
+
+def _logsumexp(a, axis=None):
+    """Fast pure-NumPy logsumexp matching scipy.special.logsumexp edge semantics."""
+    arr = np.asarray(a, dtype=np.float64)
+    if axis is None:
+        if arr.size == 0:
+            return -np.inf
+        m = float(np.max(arr))
+        if not math.isfinite(m):
+            return m
+        with np.errstate(under="ignore"):
+            return m + math.log(float(np.sum(np.exp(arr - m))))
+    if arr.ndim == 1 and axis in (0, -1):
+        if arr.size == 0:
+            return -np.inf
+        m = float(np.max(arr))
+        if not math.isfinite(m):
+            return m
+        with np.errstate(under="ignore"):
+            return m + math.log(float(np.sum(np.exp(arr - m))))
+    if arr.size == 0:
+        axes = (axis,) if isinstance(axis, (int, np.integer)) else tuple(axis)
+        norm_axes = {int(ax) % arr.ndim for ax in axes}
+        out_shape = tuple(dim for idx, dim in enumerate(arr.shape) if idx not in norm_axes)
+        return np.full(out_shape, -np.inf, dtype=np.float64)
+    m = np.max(arr, axis=axis, keepdims=True)
+    finite = np.isfinite(m)
+    safe_m = np.where(finite, m, 0.0)
+    with np.errstate(divide="ignore", under="ignore", over="ignore", invalid="ignore"):
+        s = np.sum(np.exp(arr - safe_m), axis=axis, keepdims=True)
+        out = np.where(finite, safe_m + np.log(s), m)
+    return np.squeeze(out, axis=axis)
+
+
+logsumexp = _logsumexp
 
 
 def normalized_weights(log_weights):
@@ -103,13 +139,22 @@ class OPESBias:
                 raise ValueError("OPES periodic width/period combination is not representable")
         self._centers = np.empty((0, cv.dimension))
         self._log_weights = np.empty(0)
+        self._norm_log_weights = np.empty(0)
         self._log_center_sums = np.empty(0)
         self._steps = np.empty(0, dtype=np.int64)
         self._times = np.empty(0)
         self._sigmas = np.empty((0, cv.dimension))
+        self._inv_sigmas = np.empty((0, cv.dimension))
+        self._inv_sigmas2 = np.empty((0, cv.dimension))
+        self._adaptive_log_norm = np.empty(0)
         self._mean = np.zeros(cv.dimension)
         self._m2 = np.zeros(cv.dimension)
         self._last_unwrapped = np.zeros(cv.dimension)
+        self._all_nonperiodic = all(p is None for p in self.periods)
+        self._inv_sigma = 1.0 / self.sigma
+        self._inv_sigma2 = self._inv_sigma * self._inv_sigma
+        self._log_norm = np.log(np.sqrt(2.0 * np.pi) * self.sigma)
+        self._total_log_norm = float(np.sum(self._log_norm))
         self.log_z = 0.0
         self._state_schema = 2
         self._initial_bias = -self.barrier
@@ -125,6 +170,54 @@ class OPESBias:
                 self._state_schema = 1
                 self._initial_bias = 0.0
             self._load_state(state)
+
+    def _sync_caches(self):
+        if len(self._log_weights):
+            self._norm_log_weights = self._log_weights - _logsumexp(self._log_weights)
+        else:
+            self._norm_log_weights = np.empty(0)
+        if self.adaptive_sigma:
+            if len(self._sigmas):
+                self._inv_sigmas = 1.0 / self._sigmas
+                self._inv_sigmas2 = self._inv_sigmas * self._inv_sigmas
+                self._adaptive_log_norm = -np.sum(
+                    np.log(np.sqrt(2.0 * np.pi) * self._sigmas), axis=1
+                )
+            else:
+                self._inv_sigmas = np.empty((0, self.cv.dimension))
+                self._inv_sigmas2 = np.empty((0, self.cv.dimension))
+                self._adaptive_log_norm = np.empty(0)
+
+    def _fast_snapshot(self):
+        return (
+            self._centers.copy(),
+            self._log_weights.copy(),
+            self._norm_log_weights.copy(),
+            self._log_center_sums.copy(),
+            self._steps.copy(),
+            self._times.copy(),
+            self.log_z,
+            self._sigmas.copy() if self.adaptive_sigma else None,
+            self._inv_sigmas.copy() if self.adaptive_sigma else None,
+            self._inv_sigmas2.copy() if self.adaptive_sigma else None,
+            self._adaptive_log_norm.copy() if self.adaptive_sigma else None,
+            self._mean.copy() if self.adaptive_sigma else None,
+            self._m2.copy() if self.adaptive_sigma else None,
+            self._last_unwrapped.copy() if self.adaptive_sigma else None,
+        )
+
+    def _fast_restore(self, snap):
+        (self._centers, self._log_weights, self._norm_log_weights,
+         self._log_center_sums, self._steps, self._times, self.log_z,
+         sigmas, inv_s, inv_s2, aln, mean, m2, last_u) = snap
+        if self.adaptive_sigma:
+            self._sigmas = sigmas
+            self._inv_sigmas = inv_s
+            self._inv_sigmas2 = inv_s2
+            self._adaptive_log_norm = aln
+            self._mean = mean
+            self._m2 = m2
+            self._last_unwrapped = last_u
 
     def __len__(self):
         return len(self._log_weights)
@@ -295,28 +388,69 @@ class OPESBias:
 
     def _probability(self, values, *, gradient=False):
         values = self._values(values)
-        if not len(self):
+        n_kernels = len(self)
+        if not n_kernels:
             raise ValueError("OPES probability requires at least one update")
+        log_weights = self._norm_log_weights
+        # Fast single-point path (hot path during MD integration: 1 point [D])
+        if values.ndim == 1 and self._all_nonperiodic:
+            with np.errstate(over="ignore", under="ignore"):
+                d = values - self._centers
+                if not self.adaptive_sigma:
+                    z = d * self._inv_sigma
+                    logs = -0.5 * np.sum(z * z, axis=1) - self._total_log_norm
+                else:
+                    z = d * self._inv_sigmas
+                    logs = -0.5 * np.sum(z * z, axis=1) + self._adaptive_log_norm
+                terms = logs + log_weights
+            norm = _logsumexp(terms, axis=0)
+            if not gradient:
+                return np.asarray(norm, dtype=np.float64), None
+            if not math.isfinite(norm):
+                return np.asarray(norm, dtype=np.float64), np.zeros(self.cv.dimension, dtype=np.float64)
+            with np.errstate(over="ignore", under="ignore", invalid="ignore"):
+                weights = np.exp(terms - norm)
+                if not self.adaptive_sigma:
+                    if np.isfinite(d).all():
+                        score = -(weights @ d) * self._inv_sigma2
+                    else:
+                        deriv = -d * self._inv_sigma2
+                        prod = np.zeros_like(deriv)
+                        np.multiply(weights[:, None], deriv, out=prod, where=weights[:, None] > 0)
+                        score = np.sum(prod, axis=0)
+                else:
+                    if np.isfinite(d).all():
+                        score = -np.sum((weights[:, None] * d) * self._inv_sigmas2, axis=0)
+                    else:
+                        deriv = -d * self._inv_sigmas2
+                        prod = np.zeros_like(deriv)
+                        np.multiply(weights[:, None], deriv, out=prod, where=weights[:, None] > 0)
+                        score = np.sum(prod, axis=0)
+            return np.asarray(norm, dtype=np.float64), score
         flat = values.reshape(-1, self.cv.dimension)
         out = np.empty(len(flat))
         score = np.empty_like(flat) if gradient else None
         # Bound the temporary point x history arrays during grid evaluation.
-        chunk = max(1, 65536 // len(self))
-        log_weights = self._log_weights - logsumexp(self._log_weights)
+        chunk = max(1, 65536 // n_kernels)
         for start in range(0, len(flat), chunk):
             logs, derivatives = self._kernel(flat[start:start + chunk], self._centers, gradient=gradient)
             terms = logs + log_weights
-            norm = logsumexp(terms, axis=-1)
+            norm = _logsumexp(terms, axis=-1)
             out[start:start + chunk] = norm
             if gradient:
                 finite = np.isfinite(norm)
                 local = np.zeros((len(norm), self.cv.dimension))
-                weights = np.exp(terms[finite] - norm[finite, None])[..., None]
-                products = np.zeros_like(derivatives[finite])
-                # Far-away kernels can have -inf log density and infinite
-                # score. Their exactly zero responsibility must remain zero.
-                np.multiply(weights, derivatives[finite], out=products, where=weights > 0)
-                local[finite] = np.sum(products, axis=-2)
+                if np.any(finite):
+                    weights = np.exp(terms[finite] - norm[finite, None])[..., None]
+                    d_fin = derivatives[finite]
+                    if np.isfinite(d_fin).all():
+                        local[finite] = np.sum(weights * d_fin, axis=-2)
+                    else:
+                        products = np.zeros_like(d_fin)
+                        # Far-away kernels can have -inf log density and infinite
+                        # score. Their exactly zero responsibility must remain zero.
+                        np.multiply(weights, d_fin, out=products, where=weights > 0)
+                        local[finite] = np.sum(products, axis=-2)
                 score[start:start + chunk] = local
         return out.reshape(values.shape[:-1]), None if score is None else score.reshape(values.shape)
 
@@ -392,6 +526,7 @@ class OPESBias:
         self._steps, self._times = np.append(self._steps, step), np.append(self._times, time)
         if self.adaptive_sigma:
             self._sigmas, self._mean, self._m2, self._last_unwrapped = sigmas, mean, m2, last
+        self._sync_caches()
         return {"step": int(step), "time": float(time), "center": center.tolist(),
                 "log_weight": log_weight, "bias_before": before, "log_z": log_z,
                 "weight_effective_sample_size": self.effective_sample_size}
@@ -492,6 +627,7 @@ class OPESBias:
             self._mean = np.asarray(state["adaptive_mean"], float).copy()
             self._m2 = np.asarray(state["adaptive_m2"], float).copy()
             self._last_unwrapped = np.asarray(state["adaptive_last_unwrapped"], float).copy()
+        self._sync_caches()
 
 
 class OPESExploreBias(OPESBias):
@@ -678,6 +814,7 @@ class SharedOPESBias(OPESBias):
             self._steps = np.empty(0, dtype=np.int64)
             self._times = np.empty(0)
             self.log_z = 0.0
+            self._sync_caches()
             return
         self._centers = np.asarray(
             [record["event"]["payload"]["center"] for record in ordered],
@@ -696,6 +833,7 @@ class SharedOPESBias(OPESBias):
             - logsumexp(self._log_weights) - np.log(len(self._log_weights)))
         if not np.isfinite(self.log_z):
             raise ValueError("shared OPES normalization is not representable")
+        self._sync_caches()
 
 
 __all__ = [

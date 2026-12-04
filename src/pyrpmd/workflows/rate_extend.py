@@ -429,7 +429,7 @@ def extend_rate(directory, *, production_steps):
                 return run_tasks(function, tasks, config.get("parallel", {}))
 
             if parent_tasks:
-                parents = dispatch(rate._parent_task, parent_tasks)
+                parents = rate._dispatch_parents(parent_tasks, config, dispatch, parent_task=rate._parent_task)
                 tasks = root_call(rate._child_tasks, parents, config, system,
                                   str(generation), options, pmf)
                 children = rate._dispatch_children(tasks, config, dispatch)

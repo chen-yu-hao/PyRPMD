@@ -41,7 +41,7 @@ timestep = "0.1 fs"
 [parallel]
 backend = "process"
 trajectory_workers = 4
-threads_per_rank = 2
+threads_per_rank = 1
 
 [rate]
 # Select xi* from the supported PMF maximum rather than fixing xi=1.0.

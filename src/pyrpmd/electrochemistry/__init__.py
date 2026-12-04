@@ -19,6 +19,9 @@ def __getattr__(name):
     if name in ("ConstantPotentialDiabaticPotential", "ConstantPotentialDiabaticResult"):
         from . import nonadiabatic
         return getattr(nonadiabatic, name)
+    if name in ("StateIndependentElectrodeDiabaticPotential", "ElectrodeDiabaticEvaluation"):
+        from . import diabatic
+        return getattr(diabatic, name)
     raise AttributeError(name)
 
 
@@ -28,5 +31,6 @@ __all__ = [
     "build_adiabatic_electrode", "evaluate_electronic",
     "GrandCanonicalState", "GrandCanonicalSampler",
     "ConstantPotentialDiabaticPotential", "ConstantPotentialDiabaticResult",
+    "StateIndependentElectrodeDiabaticPotential", "ElectrodeDiabaticEvaluation",
     "HERRates", "HERFluxes", "her_fluxes", "steady_state_her",
 ]

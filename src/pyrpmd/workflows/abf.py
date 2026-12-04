@@ -11,16 +11,33 @@ from ..warm_start import initial_ring
 
 from ..abf import ABFBias, ExtendedABF, MeanForceEstimator, validate_centroid_cv
 from ..analysis.fes_result import FESResult, write_fes_result
+from ..block_propagation import _stateless_provider
 from ..checkpoint import atomic_savez, load_checkpoint
-from ..dynamics import Dynamics, State
+from ..dynamics import (
+    CayleyIntegrator,
+    Dynamics,
+    State,
+    _BLOCK_DYNAMICS_METHODS,
+    _BLOCK_INTEGRATOR_METHODS,
+    _PILE_DYNAMICS_METHODS,
+    _PILE_INTEGRATOR_METHODS,
+)
 from ..parallel import make_task_potential, root_call
 from ..potentials.base import evaluate_checked
-from ..propagation import loop_options
+from ..propagation import _original_methods, loop_options
+from ..sampling_block import _SAMPLING_STEP_METHODS
 from ..units import DIMS, parse_quantity
 from ..validation import checked_integer, finite_positive
-from .biased_sampling import dispatch_replicas
+from .biased_sampling import (
+    _FES_SAMPLER_METHODS,
+    _HistoryFSAL,
+    _copy_rng_state,
+    _restore_rollback_token,
+    _rollback_token,
+    dispatch_replicas,
+)
 from .common import _dimension, _fingerprint, fes_method, resolve_cvs
-from .sampling import checkpoint_cv_config, fes_sampler
+from .sampling import FESSampler, checkpoint_cv_config, fes_sampler
 
 
 _COMMON = {"cvs", "ranges", "ranges_au", "bins", "full_samples", "pace", "wall_stiffness", "wall_stiffness_au"}
@@ -250,6 +267,107 @@ def _grid_snapshot(grid, value):
             (grid.count[index], grid.mean[index].copy(), grid.m2[index].copy()))
 
 
+def _make_abf_fsal(dynamics, state, sampler, sampling):
+    composed = getattr(dynamics, "plan", None) is not None and dynamics.plan.active
+    if (sampler.thermostat not in ("andersen", "pile-l")
+            or type(sampler) is not FESSampler
+            or sampler.thermostat_spec is not None
+            or not _original_methods(sampler, _FES_SAMPLER_METHODS)):
+        return None
+    if (type(dynamics) is not Dynamics
+            or type(dynamics.integrator) is not CayleyIntegrator
+            or composed
+            or dynamics.loop_backend == "native"
+            or getattr(dynamics, "bond_constraints", ())
+            or getattr(dynamics.plan, "sampling_integrator", None) is not None
+            or getattr(dynamics, "force_splitting", None) is not None
+            or getattr(dynamics, "_sampling_compositions", None)):
+        return None
+    if sampler.thermostat == "pile-l":
+        expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(dynamics.integrator_name)
+        if expected is None or sampler.integrator != expected or dynamics.dt <= 0:
+            return None
+        if not np.isfinite(sampler.gamma_centroid) or sampler.gamma_centroid <= 0:
+            return None
+    if (not _original_methods(dynamics, _BLOCK_DYNAMICS_METHODS)
+            or not _original_methods(dynamics, _PILE_DYNAMICS_METHODS)
+            or not _original_methods(dynamics, _SAMPLING_STEP_METHODS)
+            or not _original_methods(dynamics.integrator, _BLOCK_INTEGRATOR_METHODS)
+            or not _original_methods(dynamics.integrator, _PILE_INTEGRATOR_METHODS)):
+        return None
+    if not _stateless_provider(dynamics):
+        return None
+    return _HistoryFSAL(
+        dynamics, state, sampler.thermostat,
+        sampler.gamma_centroid if sampler.thermostat == "pile-l" else 0.0,
+        sampling.get("andersen_interval", 10),
+    )
+
+
+def _fsal_integrate(fsal, state, bias, *, bias_changed=False):
+    """Advance one Andersen/PILE-L step reusing cached physical (and optional bias) forces."""
+    dynamics = fsal.dynamics
+    kernel = fsal.kernel
+    dynamics._check_parameters()
+    step0, time0 = state.step, state.time
+    next_time = time0 + fsal.dt
+    if not np.isfinite(next_time):
+        raise FloatingPointError("nonfinite integration clock")
+    np.copyto(fsal.trial_q, state.q)
+    np.copyto(fsal.trial_p, state.p)
+    kernel._check(fsal.trial_q, fsal.trial_p)
+    dynamics._check_fixed(fsal.trial_q, fsal.trial_p)
+    if not fsal.pot_valid:
+        fsal._eval_potential(fsal.trial_q)
+        fsal.bias_valid = False
+    if bias_changed or not fsal.bias_valid or fsal.last_bias is not bias:
+        fsal._combine_bias(fsal.trial_q, bias)
+    kernel.kick(fsal.trial_p, fsal.force, fsal.h)
+    if fsal.thermostat == "andersen":
+        if fsal.has_fixed:
+            dynamics._project_fixed(fsal.trial_q, fsal.trial_p)
+        kernel.free_step(fsal.trial_q, fsal.trial_p)
+        if fsal.has_fixed:
+            dynamics._project_fixed(fsal.trial_q, fsal.trial_p)
+    elif fsal.fused_sampler:
+        noise = dynamics.rng.normal(size=fsal.trial_p.shape) * fsal.scale
+        if fsal.has_fixed:
+            noise[:, fsal.fixed_indices, :] = 0.0
+        with kernel._lock:
+            kernel._native.sample_free(
+                kernel._context, fsal.trial_q, fsal.trial_p, noise,
+                fsal.decay, fsal.amplitude, fsal.fixed_mask,
+            )
+        if fsal.has_fixed:
+            dynamics._project_fixed(fsal.trial_q, fsal.trial_p)
+    else:
+        kernel.half_step(fsal.trial_q, fsal.trial_p)
+        if fsal.has_fixed:
+            dynamics._project_fixed(fsal.trial_q, fsal.trial_p)
+        pk = np.einsum("kb,bac->kac", fsal.C, fsal.trial_p)
+        noise = dynamics.rng.normal(size=fsal.trial_p.shape) * fsal.py_scale
+        if fsal.has_fixed:
+            noise[:, fsal.fixed_indices, :] = 0.0
+        pk = fsal.c_col * pk + fsal.noise_amp * noise
+        fsal.trial_p[:] = np.einsum("kb,kac->bac", fsal.C, pk)
+        if fsal.has_fixed:
+            dynamics._project_fixed(fsal.trial_q, fsal.trial_p)
+        kernel.half_step(fsal.trial_q, fsal.trial_p)
+        if fsal.has_fixed:
+            dynamics._project_fixed(fsal.trial_q, fsal.trial_p)
+    fsal._eval_potential(fsal.trial_q)
+    fsal._combine_bias(fsal.trial_q, bias)
+    kernel.kick(fsal.trial_p, fsal.force, fsal.h)
+    if fsal.has_fixed:
+        dynamics._project_fixed(fsal.trial_q, fsal.trial_p)
+    if not np.isfinite(fsal.trial_q).all() or not np.isfinite(fsal.trial_p).all():
+        raise FloatingPointError("nonfinite integration state")
+    np.copyto(state.q, fsal.trial_q)
+    np.copyto(state.p, fsal.trial_p)
+    state.step = step0 + 1
+    state.time = next_time
+
+
 def _sample(task):
     config, system, output, replica = (task[k] for k in ("config", "system", "output", "replica"))
     cv, _, options = resolve_abf(config, system)
@@ -277,48 +395,86 @@ def _sample(task):
         estimator = None if isinstance(bias, ExtendedABF) else MeanForceEstimator(
             cv, system.masses, config["beta"], derivative=options["derivative"], fd_step=options["fd_step"])
         adaptive = bias.bias if isinstance(bias, ExtendedABF) else bias
+        is_eabf = isinstance(bias, ExtendedABF)
+        identity = _identity(config, system, replica)
+        andersen_interval = config["sampling"].get("andersen_interval", 10)
+        fsal = _make_abf_fsal(dynamics, state, sampler, config["sampling"])
 
         def save():
-            atomic_savez(path, kind="abf_stream", fingerprint=_identity(config, system, replica),
+            atomic_savez(path, kind="abf_stream", fingerprint=identity,
                          q=state.q, p=state.p, step=state.step, time=state.time,
                          operators=json.dumps(dynamics.operator_state_dict(), allow_nan=False),
                          bias_state=json.dumps(bias.state_dict(), allow_nan=False),
                          samples=np.asarray(samples).reshape(-1, cv.dimension), sample_steps=np.asarray(clocks, dtype=np.int64))
 
+        def eabf_physical_step(_dyn, st, b):
+            _fsal_integrate(fsal, st, b, bias_changed=True)
+
         save()
-        while state.step < options["neq"] + options["nprod"]:
-            previous, operators = state.copy(), dynamics.operator_state_dict()
-            old_aux = ((bias.position.copy(), bias.momentum.copy()) if isinstance(bias, ExtendedABF) else None)
+        total_steps = options["neq"] + options["nprod"]
+        neq = options["neq"]
+        pace = options["pace"]
+        interval = options["interval"]
+        checkpoint_steps = options["checkpoint_steps"]
+        while state.step < total_steps:
+            if fsal is not None:
+                np.copyto(fsal.backup_q, state.q)
+                np.copyto(fsal.backup_p, state.p)
+                step0, time0 = state.step, state.time
+                old_rng = _copy_rng_state(dynamics.rng)
+                operators = None
+            else:
+                previous, operators = state.copy(), _rollback_token(dynamics)
+            old_aux = ((bias.position.copy(), bias.momentum.copy()) if is_eabf else None)
             old_surface = adaptive.surface
             old_counts = (adaptive.observations, adaptive.refreshes)
             touched = []
             previous_samples = len(samples)
             try:
-                if sampler.thermostat == "andersen" and state.step % config["sampling"].get("andersen_interval", 10) == 0:
+                if sampler.thermostat == "andersen" and state.step % andersen_interval == 0:
                     state.p[:] = dynamics.sample_momenta()
-                if isinstance(bias, ExtendedABF):
+                if fsal is not None:
+                    if is_eabf:
+                        bias.advance(dynamics, state, eabf_physical_step)
+                    else:
+                        _fsal_integrate(fsal, state, bias)
+                elif is_eabf:
                     bias.advance(dynamics, state, sampler.step)
                 else:
                     sampler.step(dynamics, state, bias)
-                production = state.step - options["neq"]
+                production = state.step - neq
                 if production > 0:
-                    if isinstance(bias, ExtendedABF):
-                        value = np.asarray(cv.value(state.q))
+                    if is_eabf:
+                        value = bias._geometry(state.q)[0][0]
                         touched = [_grid_snapshot(bias.bias.grid, bias.position), _grid_snapshot(bias.physical_grid, value)]
                         bias.observe(state.q)
                     else:
-                        physical = evaluate_checked(provider, state.q)
-                        value, gradient = estimator.evaluate(state.q, physical.forces)
+                        if fsal is not None:
+                            phys_forces = fsal.pot_f
+                            geom = bias._geometry(state.q)[0]
+                        else:
+                            phys_forces = evaluate_checked(provider, state.q).forces
+                            geom = None
+                        value, gradient = estimator.evaluate(state.q, phys_forces, _geometry=geom)
                         touched = [_grid_snapshot(bias.grid, value)]
                         bias.observe(value, gradient)
-                    if production % options["pace"] == 0:
+                    if production % pace == 0:
                         adaptive.refresh()
-                    if production % options["interval"] == 0:
+                        if fsal is not None and not is_eabf:
+                            fsal.bias_valid = False
+                    if production % interval == 0:
                         samples.append(value.copy())
                         clocks.append(state.step)
             except BaseException:
-                state = previous
-                dynamics.load_operator_state_dict(operators)
+                if fsal is not None:
+                    np.copyto(state.q, fsal.backup_q)
+                    np.copyto(state.p, fsal.backup_p)
+                    state.step, state.time = step0, time0
+                    dynamics.rng.bit_generator.state = old_rng
+                    fsal.invalidate()
+                else:
+                    state = previous
+                    _restore_rollback_token(dynamics, operators)
                 if old_aux is not None:
                     bias.position, bias.momentum = old_aux
                 adaptive.surface = old_surface
@@ -331,7 +487,7 @@ def _sample(task):
                 del clocks[previous_samples:]
                 save()
                 raise
-            if state.step % options["checkpoint_steps"] == 0:
+            if state.step % checkpoint_steps == 0:
                 save()
         save()
     finally:

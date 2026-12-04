@@ -1,4 +1,6 @@
 """Explicit method and published-potential construction for saved workflows."""
+from collections.abc import Mapping
+import copy
 import numpy as np
 
 from .dynamics import State
@@ -9,11 +11,97 @@ METHODS = frozenset(("nrpmd", "sm-nrpmd", "rp-mash", "rp-mash-ba", "rpsh", "rpsh
 EXTENDED_METHODS = METHODS - {"nrpmd", "rpsh"}
 
 
+def _diabatic_python_from_dict(identity):
+    from pathlib import Path
+    from .io import file_sha256, split_plugin_reference
+    from .potentials.diabatic import DiabaticPythonPotential
+    from .potentials.python import import_object
+
+    if not isinstance(identity, Mapping) or identity.get("schema") != "pyrpmd.diabatic_python_model":
+        raise ValueError("invalid diabatic_python model identity")
+    factory_spec = identity.get("factory")
+    function_spec = identity.get("function")
+    if (factory_spec is None) == (function_spec is None):
+        raise ValueError("diabatic_python identity requires exactly one of factory or function")
+    params = identity.get("params") or {}
+    if not isinstance(params, Mapping):
+        raise ValueError("diabatic_python params must be a mapping")
+    spec_str = factory_spec if factory_spec is not None else function_spec
+    label = "factory" if factory_spec is not None else "function"
+    if not isinstance(spec_str, str):
+        raise ValueError(f"diabatic_python {label} must be module:{label} or file.py:{label}")
+    module_part, sep, attr_part = split_plugin_reference(spec_str)
+    if sep != ":" or not module_part.strip() or not attr_part.strip():
+        raise ValueError(f"diabatic_python {label} must be module:{label} or file.py:{label}")
+    expected_sha = identity.get("factory_sha256")
+    if expected_sha is not None and module_part.lower().endswith(".py"):
+        mod_path = Path(module_part)
+        if mod_path.is_file() and file_sha256(mod_path) != expected_sha:
+            raise ValueError("diabatic_python source file SHA-256 changed since checkpoint/resolution")
+    if factory_spec is not None:
+        built = import_object(factory_spec)(**dict(params))
+    else:
+        if params:
+            raise ValueError("diabatic_python params require factory, not function")
+        built = import_object(function_spec)
+
+    class _IdentifiedDiabaticPythonPotential(DiabaticPythonPotential):
+        def __init__(self, obj, ident, **kwargs):
+            super().__init__(obj, **kwargs)
+            self._identity = copy.deepcopy(dict(ident))
+
+        def to_dict(self):
+            return copy.deepcopy(self._identity)
+
+    try:
+        pot = _IdentifiedDiabaticPythonPotential(
+            built,
+            identity,
+            units=identity.get("units"),
+            derivative=identity.get("derivative", "gradient"),
+            batched=identity.get("batched", "auto"),
+            trajectory_batch_safe=identity.get("trajectory_batch_safe"),
+        )
+        if identity.get("natoms") is not None:
+            id_natoms = int(identity["natoms"])
+            if hasattr(built, "natoms") and int(built.natoms) != id_natoms:
+                raise ValueError("diabatic_python natoms disagrees with model")
+            pot.natoms = id_natoms
+        elif hasattr(built, "natoms"):
+            pot.natoms = int(built.natoms)
+        if identity.get("nstates") is not None:
+            id_nstates = int(identity["nstates"])
+            if hasattr(built, "nstates") and int(built.nstates) != id_nstates:
+                raise ValueError("diabatic_python nstates disagrees with model")
+            pot.nstates = id_nstates
+        elif hasattr(built, "nstates"):
+            pot.nstates = int(built.nstates)
+        if identity.get("coordinates") is not None:
+            pot.coordinates = tuple(int(c) for c in identity["coordinates"])
+        elif hasattr(built, "coordinates"):
+            pot.coordinates = tuple(int(c) for c in built.coordinates)
+        elif hasattr(pot, "natoms"):
+            pot.coordinates = tuple(range(3 * pot.natoms))
+        if hasattr(built, "symbols"):
+            pot.symbols = tuple(built.symbols)
+        if hasattr(built, "nuclear_masses"):
+            pot.nuclear_masses = np.asarray(built.nuclear_masses, dtype=float)
+        return pot
+    except BaseException:
+        close = getattr(built, "close", None)
+        if callable(close):
+            close()
+        raise
+
+
 def potential_from_identity(identity):
-    if identity.get("schema") == "pyrpmd.newns_anderson_model":
+    schema = identity.get("schema")
+    if schema == "pyrpmd.diabatic_python_model":
+        return _diabatic_python_from_dict(identity)
+    if schema == "pyrpmd.newns_anderson_model":
         from .iesh import NewnsAndersonModel
         return NewnsAndersonModel.from_dict(identity)
-    if identity.get("schema") == "pyrpmd.molecular_potential":
+    if schema == "pyrpmd.molecular_potential":
         from .potentials.multistate_external import molecular_potential_from_dict
         return molecular_potential_from_dict(identity)
     from .potentials.nonadiabatic_models import model_from_dict

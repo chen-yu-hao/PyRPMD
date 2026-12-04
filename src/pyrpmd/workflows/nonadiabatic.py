@@ -11,11 +11,23 @@ import copy
 import csv
 import io
 import json
+import os
 from pathlib import Path
+import tempfile
 
 import numpy as np
 
-from ..checkpoint import atomic_savez, load_checkpoint, CheckpointError
+from .. import __version__
+from ..checkpoint import (
+    ENVELOPE,
+    SCHEMA,
+    SCHEMA_VERSION,
+    CheckpointError,
+    _array_description,
+    _replace_checkpoint,
+    atomic_savez,
+    load_checkpoint,
+)
 from ..dynamics import State
 from ..io import atomic_write_text, fingerprint, jsonable, write_json
 from ..nonadiabatic import NRPMDState, NRPMDDynamics
@@ -31,6 +43,51 @@ _KIND = "PyRPMD.nonadiabatic_trajectory.v1"
 _HISTORY = ("density", "energy", "norm", "centroid_q", "centroid_p")
 _OPERATOR_KIND = "pyrpmd.nrpmd_auxiliary_state.v2"
 _OPERATOR_VERSION = 2
+_ORIGINAL_NRPMD_STEP = NRPMDDynamics.step
+
+
+def _sync_directory(directory):
+    if os.name == "posix":
+        fd = os.open(Path(directory), os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _atomic_savez_fast(path, *, kind="arrays", sync_file=True, sync_dir=True, **arrays):
+    """Write a verified v2 uncompressed NPZ with optional coalesced directory fsync."""
+    if ENVELOPE in arrays:
+        raise CheckpointError(f"{ENVELOPE} is reserved for the container schema")
+    if not isinstance(kind, str) or not kind:
+        raise CheckpointError("Checkpoint kind must be a nonempty string")
+    payload = {name: np.array(value, copy=True) for name, value in arrays.items()}
+    envelope = {
+        "schema": SCHEMA,
+        "schema_version": SCHEMA_VERSION,
+        "kind": kind,
+        "writer_version": __version__,
+        "arrays": {name: _array_description(value) for name, value in payload.items()},
+    }
+    payload[ENVELOPE] = np.asarray(json.dumps(envelope, sort_keys=True, allow_nan=False))
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary = tempfile.mkstemp(
+        prefix=path.name + ".", suffix=".tmp", dir=path.parent
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            np.savez(stream, **payload)
+            stream.flush()
+            # Always fsync the temporary file before atomic rename so POSIX
+            # delayed allocation can never expose a truncated checkpoint.
+            os.fsync(stream.fileno())
+        _replace_checkpoint(temporary, path)
+        if sync_dir:
+            _sync_directory(path.parent)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def _operator_path(path):
@@ -89,7 +146,8 @@ def _append(history, dynamics, state):
         history[name].append(np.array(value, copy=True))
 
 
-def _save(path, config, identity, index, state, rng, history):
+def _save(path, config, identity, index, state, rng, history, *,
+          write_sidecar=True, sync_file=True, sync_dir=True):
     metadata = {
         "format": _KIND, "physics_fingerprint": identity,
         "trajectory": int(index), "method": config["method"],
@@ -106,8 +164,8 @@ def _save(path, config, identity, index, state, rng, history):
     else:
         arrays.update(coefficients=state.coefficients,
                       active_surface=np.asarray(state.active_surface))
-    atomic_savez(path, kind=_KIND, **arrays)
-    if isinstance(state, NRPMDState):
+    _atomic_savez_fast(path, kind=_KIND, sync_file=sync_file, sync_dir=sync_dir, **arrays)
+    if write_sidecar and isinstance(state, NRPMDState):
         operator_metadata = {
             "format": _OPERATOR_KIND,
             "version": _OPERATOR_VERSION,
@@ -117,9 +175,11 @@ def _save(path, config, identity, index, state, rng, history):
             "step": int(state.step),
             "rng_in_primary_checkpoint": True,
         }
-        atomic_savez(
+        _atomic_savez_fast(
             _operator_path(path),
             kind=_OPERATOR_KIND,
+            sync_file=sync_file,
+            sync_dir=sync_dir,
             metadata=np.asarray(json.dumps(jsonable(operator_metadata), sort_keys=True,
                                            allow_nan=False)),
             mapping_q=state.mapping_q,
@@ -299,6 +359,9 @@ def _trajectory(task):
     failed = Path(directory)/"logs"/f"nonadiabatic_{index:06d}_failure.json"
     state = None
     try:
+        target = config["ensemble"]["steps"]
+        stride = config["ensemble"]["sample_stride"]
+        block = config["dynamics"]["block_steps"]
         if path.exists():
             if not config.get("resume", False):
                 raise ValueError("existing trajectory requires resume")
@@ -309,16 +372,17 @@ def _trajectory(task):
             if config["method"] == "rpsh":
                 history.update(amplitude=[], active=[])
             _append(history, dynamics, state)
-            _save(path, config, identity, index, state, rng, history)
-        target = config["ensemble"]["steps"]
-        stride = config["ensemble"]["sample_stride"]
-        block = config["dynamics"]["block_steps"]
+            done = state.step == target
+            _save(path, config, identity, index, state, rng, history,
+                  write_sidecar=done, sync_file=done, sync_dir=done)
         while state.step < target:
             dynamics.step(state)
             if state.step % stride == 0 or state.step == target:
                 _append(history, dynamics, state)
             if state.step % block == 0 or state.step == target:
-                _save(path, config, identity, index, state, rng, history)
+                done = state.step == target
+                _save(path, config, identity, index, state, rng, history,
+                      write_sidecar=done, sync_file=done, sync_dir=done)
         if failed.exists():
             failed.unlink()
         return str(path)
@@ -330,6 +394,183 @@ def _trajectory(task):
                            "error_type": type(error).__name__, "error": str(error),
                            "checkpoint": str(path), "resume_from_last_complete_checkpoint": True})
         raise
+    finally:
+        potential.close()
+
+
+def _observe_batch_nrpmd(bdriver, bstate, histories):
+    """Append per-trajectory observations using exact scalar reductions & cached V."""
+    count = len(bstate.q)
+    cache = bdriver._fsal_cache
+    if (cache is not None and cache[1] == id(bdriver.potential)
+            and cache[2].shape == bstate.q.shape and np.array_equal(bstate.q, cache[2])):
+        if cache[0] == "cpu":
+            v_all = cache[3].matrix.reshape(count, bdriver.nbeads, bdriver.nstates, bdriver.nstates)
+        else:
+            v_all = cache[3].cpu().numpy()
+    else:
+        v_all = bdriver._evaluate(bstate.q).matrix.reshape(
+            count, bdriver.nbeads, bdriver.nstates, bdriver.nstates
+        )
+    masses_bc = bdriver.masses[None, :, None]
+    spring_pref = 0.5 * (bdriver.nbeads / bdriver.beta) ** 2
+    eye = np.eye(bdriver.nstates)
+    two_p = 2 * bdriver.nbeads
+    records = []
+    for k in range(count):
+        q_k, p_k = bstate.q[k], bstate.p[k]
+        mq_k, mp_k = bstate.mapping_q[k], bstate.mapping_p[k]
+        z_k = mq_k + 1j * mp_k
+        v_k = v_all[k]
+        rho_k = np.einsum("bi,bj->ij", z_k, z_k.conj()) / two_p - 0.5 * eye
+        electronic = 0.5 * (
+            np.einsum("bi,bij,bj->", z_k.conj(), v_k, z_k)
+            - np.trace(v_k, axis1=1, axis2=2).sum()
+        ).real
+        kinetic = np.sum(p_k**2 / (2 * masses_bc))
+        dq = q_k - np.roll(q_k, -1, axis=0)
+        spring = spring_pref * np.sum(masses_bc * dq**2)
+        rec = {
+            "density": rho_k,
+            "energy": float(electronic + kinetic + spring),
+            "norm": np.sum(mq_k**2 + mp_k**2, axis=1),
+            "centroid_q": q_k.mean(axis=0),
+            "centroid_p": p_k.mean(axis=0),
+        }
+        if not all(np.isfinite(val).all() for val in rec.values()):
+            raise FloatingPointError("nonfinite nonadiabatic observation")
+        records.append(rec)
+    for k, rec in enumerate(records):
+        hist = histories[k]
+        hist["steps"].append(int(bstate.step[k]))
+        for name, val in rec.items():
+            hist[name].append(np.array(val, copy=True))
+
+
+def _trajectory_batch(task):
+    from ..batched_nonadiabatic import BatchedNRPMDDynamics, BatchedNRPMDState
+
+    config, system_data, directory, indices = task
+    directory = Path(directory)
+    ckpt_dir = directory / "checkpoints"
+    system = System.from_dict(system_data)
+    potential = model_from_dict(config["model"])
+    identity = fingerprint(scientific_config(config), system)
+    target = config["ensemble"]["steps"]
+    stride = config["ensemble"]["sample_stride"]
+    block = config["dynamics"]["block_steps"]
+    options = config["dynamics"]
+    native = options.get("native", config.get("native", True))
+    threads = execution_plan(config["parallel"]).threads
+    integrator = options["integrator"]
+    elec_backend = options.get("electronic_backend", "numpy")
+    elec_device = options.get("electronic_device", "cpu")
+
+    records = {}  # index -> (state, rng, history, path, failed)
+    try:
+        proto_rng = _streams(config, indices[0])[2]
+        proto_dyn = _driver(config, system, potential, proto_rng)
+        saved_any_init = False
+        for index in indices:
+            nuclear_rng, electronic_rng, rng = _streams(config, index)
+            path = ckpt_dir / f"nonadiabatic_{index:06d}.npz"
+            failed = directory / "logs" / f"nonadiabatic_{index:06d}_failure.json"
+            state = None
+            try:
+                if path.exists():
+                    if not config.get("resume", False):
+                        raise ValueError("existing trajectory requires resume")
+                    state, history = _load(path, config, identity, index, proto_dyn, rng)
+                else:
+                    state = _initialize_state(config, system, proto_dyn, nuclear_rng, electronic_rng)
+                    history = {key: [] for key in ("steps", *_HISTORY)}
+                    _append(history, proto_dyn, state)
+                    done = state.step == target
+                    _save(path, config, identity, index, state, rng, history,
+                          write_sidecar=done, sync_file=done, sync_dir=False)
+                    saved_any_init = True
+                records[index] = [state, rng, history, path, failed]
+            except BaseException as error:
+                write_json(failed, {
+                    "trajectory": index,
+                    "last_in_memory_step": None if state is None else int(state.step),
+                    "error_type": type(error).__name__, "error": str(error),
+                    "checkpoint": str(path), "resume_from_last_complete_checkpoint": True,
+                })
+                raise
+        if saved_any_init:
+            _sync_directory(ckpt_dir)
+
+        groups = {}
+        for index in indices:
+            st = records[index][0]
+            if st.step < target:
+                groups.setdefault(int(st.step), []).append(index)
+
+        if groups:
+            bdriver = BatchedNRPMDDynamics(
+                potential, system.masses, config["beta"], config["beads"],
+                config["dt_au"], potential.nstates, native=native, threads=threads,
+                integrator=integrator, electronic_backend=elec_backend,
+                electronic_device=elec_device, fsal=True,
+            )
+            for start_step, grp_indices in sorted(groups.items()):
+                grp_states = [records[idx][0] for idx in grp_indices]
+                grp_histories = [records[idx][2] for idx in grp_indices]
+                bstate = BatchedNRPMDState.from_states(grp_states)
+                cur_step = start_step
+                try:
+                    while cur_step < target:
+                        next_ckpt = min(target, ((cur_step // block) + 1) * block)
+                        first_obs = ((cur_step // stride) + 1) * stride
+                        events = list(range(first_obs, next_ckpt + 1, stride))
+                        if not events or events[-1] != next_ckpt:
+                            events.append(next_ckpt)
+                        for next_step in events:
+                            bdriver.propagate(bstate, next_step - cur_step)
+                            cur_step = next_step
+                            if cur_step % stride == 0 or cur_step == target:
+                                _observe_batch_nrpmd(bdriver, bstate, grp_histories)
+                        done = cur_step == target
+                        unpacked = bstate.to_states()
+                        for k, idx in enumerate(grp_indices):
+                            st_k = unpacked[k]
+                            records[idx][0] = st_k
+                            _, rng_k, hist_k, path_k, _ = records[idx]
+                            _save(path_k, config, identity, idx, st_k, rng_k, hist_k,
+                                  write_sidecar=done, sync_file=done, sync_dir=False)
+                        _sync_directory(ckpt_dir)
+                except Exception:
+                    # Isolate any single-trajectory failure by replaying each
+                    # member from its last complete checkpoint via _trajectory.
+                    resume_cfg = {**config, "resume": True}
+                    first_err = None
+                    for idx in grp_indices:
+                        try:
+                            _trajectory((resume_cfg, system_data, str(directory), idx))
+                        except Exception as scalar_err:
+                            if first_err is None:
+                                first_err = scalar_err
+                    if first_err is not None:
+                        raise first_err
+                except BaseException as error:
+                    for k, idx in enumerate(grp_indices):
+                        _, _, _, path_k, failed_k = records[idx]
+                        write_json(failed_k, {
+                            "trajectory": idx,
+                            "last_in_memory_step": int(bstate.step[k]),
+                            "error_type": type(error).__name__, "error": str(error),
+                            "checkpoint": str(path_k), "resume_from_last_complete_checkpoint": True,
+                        })
+                    raise
+
+        paths = []
+        for index in indices:
+            _, _, _, path, failed = records[index]
+            if failed.exists():
+                failed.unlink()
+            paths.append(str(path))
+        return paths
     finally:
         potential.close()
 
@@ -359,6 +600,23 @@ def prepare_nonadiabatic(config, system, *, numerical=False):
         potential.close()
 
 
+def _can_batch_nrpmd(config):
+    if config["method"] != "nrpmd":
+        return False
+    if config["dynamics"].get("loop_backend", "auto") == "python":
+        return False
+    if NRPMDDynamics.step is not _ORIGINAL_NRPMD_STEP:
+        return False
+    ntraj = config["ensemble"]["trajectories"]
+    if ntraj < 2 and config["dynamics"].get("electronic_device", "cpu") == "cpu":
+        return False
+    potential = model_from_dict(config["model"])
+    try:
+        return getattr(potential, "metadata", {}).get("trajectory_batch_safe") is True
+    finally:
+        potential.close()
+
+
 def run_nonadiabatic(config, system, directory):
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "nonadiabatic")
@@ -373,8 +631,27 @@ def run_nonadiabatic(config, system, directory):
         raise ValueError("model nonadiabatic ensembles support serial or trajectory-process execution")
     if config["dynamics"].get("loop_backend", "auto") not in ("auto", "python"):
         raise ValueError("matrix dynamics requires loop_backend='auto' or 'python'")
-    tasks = [(config, system.to_dict(), str(directory), i)
-             for i in range(config["ensemble"]["trajectories"])]
+    ntraj = config["ensemble"]["trajectories"]
+    if _can_batch_nrpmd(config):
+        system_data = system.to_dict()
+        dir_str = str(directory)
+        elec_device = config["dynamics"].get("electronic_device", "cpu")
+        explicit_bs = config["parallel"].get("trajectory_batch_size")
+        if plan.backend == "serial" or elec_device != "cpu":
+            bs = int(explicit_bs) if explicit_bs else ntraj
+            for start in range(0, ntraj, bs):
+                _trajectory_batch((config, system_data, dir_str, list(range(start, min(start + bs, ntraj)))))
+        else:
+            workers = min(plan.trajectory_workers, ntraj)
+            base_chunk = (ntraj + workers - 1) // workers
+            bs = min(base_chunk, int(explicit_bs)) if explicit_bs else base_chunk
+            chunk_tasks = [
+                (config, system_data, dir_str, list(range(start, min(start + bs, ntraj))))
+                for start in range(0, ntraj, bs)
+            ]
+            run_tasks(_trajectory_batch, chunk_tasks, config["parallel"])
+        return analyze_nonadiabatic(config, system, directory)
+    tasks = [(config, system.to_dict(), str(directory), i) for i in range(ntraj)]
     run_tasks(_trajectory, tasks, config["parallel"])
     return analyze_nonadiabatic(config, system, directory)
 
@@ -394,9 +671,11 @@ def analyze_nonadiabatic(config, system, directory):
     histories, states, rng_states = [], [], []
     potential = model_from_dict(config["model"])
     try:
+        shared_nrpmd = (_driver(config, system, potential, _streams(config, 0)[2])
+                        if config["method"] == "nrpmd" else None)
         for index in range(config["ensemble"]["trajectories"]):
             rng = _streams(config, index)[2]
-            dynamics = _driver(config, system, potential, rng)
+            dynamics = shared_nrpmd if shared_nrpmd is not None else _driver(config, system, potential, rng)
             state, history = _load(directory/"checkpoints"/f"nonadiabatic_{index:06d}.npz",
                                    config, identity, index, dynamics, rng)
             if state.step != config["ensemble"]["steps"]:
@@ -417,9 +696,10 @@ def analyze_nonadiabatic(config, system, directory):
         active_surfaces=stack("active").astype(int) if config["method"] == "rpsh" else None,
         metadata={"initialization": config["initial"]["kind"]})
     _write_results(directory, result, config, identity, stack("centroid_q"), stack("centroid_p"))
+    model_label = config["model"].get("model", config["model"].get("provider", "diabatic_python"))
     return {
         "task": "nonadiabatic", "method": result.method,
-        "model": config["model"]["model"], "trajectories": len(states),
+        "model": model_label, "trajectories": len(states),
         "steps": config["ensemble"]["steps"], "frames": len(steps),
         "population_basis": "fixed_diabatic", "estimator": (
             "signed_mmst" if result.method == "nrpmd" else "amplitude_density"),

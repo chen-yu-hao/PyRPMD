@@ -211,7 +211,14 @@ def test_failed_force_rolls_back_rng_protocol_clock_and_work():
 
 
 def test_checkpoint_requires_explicit_potential_identity_before_any_steps(tmp_path):
-    sim = simulation(identity=None)
+    class OpaquePotential:
+        def __init__(self):
+            self._base = HarmonicPotential(0.7)
+
+        def evaluate(self, q):
+            return self._base.evaluate(q)
+
+    sim = simulation(potential=OpaquePotential(), identity=None)
     with pytest.raises(ValueError, match="potential_identity"):
         sim.run(checkpoint=tmp_path / "checkpoint.npz")
     assert sim.elapsed == 0

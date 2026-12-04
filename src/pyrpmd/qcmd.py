@@ -292,6 +292,9 @@ class FQCMDPotential(Potential):
                          "quasicentroid_pmf_beta_au": model.beta,
                          "fqcmd_model_sha256": model.fingerprint,
                          "approximation": "separable-intramolecular-IBI"}
+        from .pimd_methods import _propagate_statefulness
+
+        _propagate_statefulness(self.metadata, base_potential)
         self._group_indices = [np.nonzero(model.groups == i) for i in range(len(model.edges))]
 
     @property
@@ -659,6 +662,9 @@ class HCMDPotential(Potential):
                          "hcmd_model_sha256": model.fingerprint,
                          "hcmd_partitions": model.partitions,
                          "approximation": "molecular-partitioned-separable-intramolecular-IBI"}
+        from .pimd_methods import _propagate_statefulness
+
+        _propagate_statefulness(self.metadata, self._correction)
 
     @property
     def model(self):

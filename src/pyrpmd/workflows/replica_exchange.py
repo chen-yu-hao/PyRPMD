@@ -6,8 +6,12 @@ propagation/exchange event, not an individual window, is the rollback unit.
 """
 from __future__ import annotations
 
+import atexit
+from concurrent.futures import ProcessPoolExecutor
 import copy
 import json
+import multiprocessing as mp
+import pickle
 from collections.abc import Mapping
 from pathlib import Path
 
@@ -18,10 +22,19 @@ from ..bias import UmbrellaBias, displacement
 from ..checkpoint import atomic_savez, load_checkpoint
 from ..dynamics import Dynamics, State
 from ..parallel import make_task_potential, root_call, run_tasks
-from ..propagation import loop_options
+from ..parallel.execution import execution_plan
+from ..propagation import _original_methods, loop_options
+from ..sampling_block import _SAMPLING_STEP_METHODS, propagate_sampling_block
+from .biased_sampling import (
+    _FES_SAMPLER_METHODS,
+    _copy_propagation_stats,
+    _copy_rng_state,
+    _restore_rollback_token,
+    _rollback_token,
+)
 from .fes import _analyze_streams, resolve_umbrellas, steer_to_center
 from .common import _fingerprint, checked_integer, write_json, fingerprint_matches
-from .sampling import checkpoint_cv_config, fes_sampler
+from .sampling import FESSampler, checkpoint_cv_config, fes_sampler
 
 CHECKPOINT_KIND = "PyRPMD.replica_exchange.v1"
 _FIELDS = {"enabled", "interval_steps", "pairs"}
@@ -244,8 +257,23 @@ def _read(config, system, options, output, replica, *, complete=False):
     return data
 
 
+def _pile_window_eligible(dynamics, sampler):
+    return (
+        sampler.thermostat == "pile-l"
+        and getattr(sampler, "thermostat_spec", None) is None
+        and not sampler.operator_checkpoint
+        and not (getattr(dynamics, "plan", None) is not None and dynamics.plan.active)
+        and not getattr(dynamics, "bond_constraints", ())
+        and getattr(dynamics.plan, "sampling_integrator", None) is None
+        and type(sampler) is FESSampler
+        and _original_methods(sampler, _FES_SAMPLER_METHODS)
+        and _original_methods(dynamics, _SAMPLING_STEP_METHODS)
+    )
+
+
 def _advance_window(dynamics, state, bias, cv, stop, options, values, energies, walkers, label):
     sampler = options["sampler"]
+    pile_block = _pile_window_eligible(dynamics, sampler)
     while state.step < stop:
         if sampler.thermostat == "andersen":
             interval = options["andersen_interval"]
@@ -257,6 +285,23 @@ def _advance_window(dynamics, state, bias, cv, stop, options, values, energies, 
             observe = (production > 0) & (production % options["sample_interval"] == 0)
             block = dynamics.propagate_block(state, count, bias=bias, cv=cv,
                                             observe=observe, check_energy=True)
+            values.extend(block.values.copy())
+            energies.extend(block.energies.tolist())
+            walkers.extend([int(label)] * len(block.values))
+        elif pile_block:
+            count = min(stop - state.step, dynamics.block_steps, 4096)
+            production = state.step + np.arange(1, count + 1) - options["neq"]
+            observe = (production > 0) & (production % options["sample_interval"] == 0)
+            prev_reasons = (dict(dynamics.propagation_stats.get("fallback_reasons", {}))
+                            if not dynamics.native else None)
+            block = propagate_sampling_block(
+                dynamics, state, count, thermostat="pile-l",
+                method=sampler.integrator, gamma_centroid=sampler.gamma_centroid,
+                bias=bias, cv=cv, observe=observe,
+                record_energy=True, check_energy=False, raise_on_error=True,
+            )
+            if prev_reasons is not None:
+                dynamics.propagation_stats["fallback_reasons"] = prev_reasons
             values.extend(block.values.copy())
             energies.extend(block.energies.tolist())
             walkers.extend([int(label)] * len(block.values))
@@ -275,6 +320,119 @@ def _advance_window(dynamics, state, bias, cv, stop, options, values, energies, 
                 dynamics.propagation_stats["native_steps"] += 1
             else:
                 dynamics._record_python_steps(1)
+
+
+_ORIGINAL_ADVANCE_WINDOW = _advance_window
+_ORIGINAL_EXCHANGE_SWEEP = _exchange_sweep
+_REUS_WORKER_STATE = {}
+
+
+def _close_reus_worker():
+    blas_cm = _REUS_WORKER_STATE.pop("blas_cm", None)
+    provider = _REUS_WORKER_STATE.pop("provider", None)
+    _REUS_WORKER_STATE.clear()
+    try:
+        if provider is not None and hasattr(provider, "close"):
+            provider.close()
+    finally:
+        if blas_cm is not None:
+            blas_cm.__exit__(None, None, None)
+
+
+def _init_reus_worker(config, system, replica):
+    from multiprocessing.util import Finalize
+    from ..parallel.execution import _blas_thread_limit
+
+    _close_reus_worker()
+    blas_cm = _blas_thread_limit()
+    blas_cm.__enter__()
+    provider = None
+    try:
+        options = exchange_options(config, system)
+        provider = make_task_potential(config["potential"], system)
+    except BaseException:
+        try:
+            if provider is not None and hasattr(provider, "close"):
+                provider.close()
+        finally:
+            blas_cm.__exit__(None, None, None)
+        raise
+    _REUS_WORKER_STATE.update(
+        config=config,
+        system=system,
+        replica=replica,
+        blas_cm=blas_cm,
+        options=options,
+        provider=provider,
+        dynamics={},
+        biases={},
+    )
+    Finalize(None, _close_reus_worker, exitpriority=10)
+    atexit.register(_close_reus_worker)
+
+
+def _run_reus_window_chunk(payload):
+    idx, q, p, step, time_val, rng_state, stats, label, stop = payload
+    ws = _REUS_WORKER_STATE
+    options = ws["options"]
+    config = ws["config"]
+    system = ws["system"]
+    dyn = ws["dynamics"].get(idx)
+    if dyn is None:
+        dyn = Dynamics(
+            ws["provider"], system.masses, config["beta"], config["beads"], options["dt"],
+            seed=np.random.SeedSequence([config.get("seed", 0), 802, ws["replica"], idx]),
+            native=config.get("native", config.get("dynamics", {}).get("native", True)),
+            threads=config.get("parallel", {}).get("threads_per_rank", 1),
+            fixed_atoms=getattr(system, "fixed_atoms", ()), fixed_positions=system.geometry,
+            **loop_options(config),
+        )
+        ws["dynamics"][idx] = dyn
+        ws["biases"][idx] = UmbrellaBias(options["cv"], options["centers"][idx], options["stiffness"])
+    bias = ws["biases"][idx]
+    dyn.rng.bit_generator.state = rng_state
+    dyn.propagation_stats = stats
+    state = State(np.array(q, dtype=float, copy=True), np.array(p, dtype=float, copy=True),
+                  int(step), float(time_val))
+    new_values, new_energies, new_walkers = [], [], []
+    _advance_window(dyn, state, bias, options["cv"], stop, options,
+                    new_values, new_energies, new_walkers, label)
+    return (
+        idx, state.q, state.p, state.step, state.time,
+        dyn.rng.bit_generator.state, dyn.propagation_stats,
+        new_values, new_energies, new_walkers,
+    )
+
+
+def _can_parallelize_windows(config, system, options, dynamics, store_operators):
+    from ..parallel.execution import _can_reuse_potential, _optional_world
+
+    if (options["replicas"] != 1 or len(options["centers"]) < 2
+            or store_operators or mp.current_process().daemon):
+        return 0
+    if not bool(config.get("parallel", {}).get("reuse_potentials", True)):
+        return 0
+    if not _can_reuse_potential(dynamics[0].potential):
+        return 0
+    world = _optional_world()
+    if world is not None and world.Get_size() > 1:
+        return 0
+    if (_advance_window is not _ORIGINAL_ADVANCE_WINDOW
+            or _exchange_sweep is not _ORIGINAL_EXCHANGE_SWEEP):
+        return 0
+    plan = execution_plan(config.get("parallel"))
+    if (plan.backend != "process" or plan.mode != "serial"
+            or plan.bead_workers != 1 or plan.trajectory_workers <= 1):
+        return 0
+    if not _original_methods(dynamics[0], _SAMPLING_STEP_METHODS):
+        return 0
+    if not _original_methods(options["sampler"], _FES_SAMPLER_METHODS):
+        return 0
+    try:
+        pickle.dumps((config, system))
+    except Exception:
+        return 0
+    return min(len(options["centers"]), plan.trajectory_workers)
 
 
 def _sample_ladder(task):
@@ -358,47 +516,80 @@ def _sample_ladder(task):
                 saved_elapsed = elapsed
 
         save()
-        while elapsed < total:
-            stop = min(total, elapsed + options["interval_steps"] - elapsed % options["interval_steps"],
-                       elapsed + options["checkpoint_steps"] - elapsed % options["checkpoint_steps"])
-            before = ([s.copy() for s in states], [copy.deepcopy(d.rng.bit_generator.state) for d in dynamics],
-                      [copy.deepcopy(d.propagation_stats) for d in dynamics], copy.deepcopy(rng.bit_generator.state),
-                      labels.copy(), attempts.copy(), accepts.copy(), len(values[0]), len(history))
-            operator_before = ([d.operator_state_dict() for d in dynamics]
-                               if store_operators else None)
-            try:
-                for i, (dyn, state, bias) in enumerate(zip(dynamics, states, biases)):
-                    _advance_window(dyn, state, bias, cv, stop, options,
-                                    values[i], energies[i], walkers[i], labels[i])
-                if any(s.step != stop or s.time != states[0].time for s in states):
-                    raise RuntimeError("exchange windows did not reach a common clock")
-                if stop % options["interval_steps"] == 0:
-                    decisions.append(_exchange_sweep(states, biases, cv, rng, config["beta"],
-                                                      options["pairs"], labels, attempts, accepts))
-                    history.append(labels.copy())
-            except BaseException:
-                # A half-propagated window or half-sweep is not a valid ensemble.
-                old_states, old_rngs, old_stats, old_exchange, old_labels, old_attempts, old_accepts, nobs, nhist = before
-                for i, (dyn, state, old) in enumerate(zip(dynamics, states, old_states)):
-                    state.q[:], state.p[:] = old.q, old.p
-                    state.step, state.time = old.step, old.time
-                    if store_operators:
-                        dyn.load_operator_state_dict(operator_before[i])
-                    dyn.rng.bit_generator.state = old_rngs[i]
-                    dyn.propagation_stats = old_stats[i]
-                    del values[i][nobs:]
-                    del energies[i][nobs:]
-                    del walkers[i][nobs:]
-                rng.bit_generator.state = old_exchange
-                labels[:], attempts[:], accepts[:] = old_labels, old_attempts, old_accepts
-                del history[nhist:]
-                del decisions[nhist - 1:]
-                save()
-                raise
-            elapsed = stop
-            if elapsed % options["checkpoint_steps"] == 0 or elapsed == total:
-                # Atomic write failure leaves either old or new complete ensemble.
-                save()
+        window_workers = _can_parallelize_windows(config, system, options, dynamics, store_operators)
+        pool = (
+            ProcessPoolExecutor(
+                max_workers=window_workers,
+                mp_context=mp.get_context("spawn"),
+                initializer=_init_reus_worker,
+                initargs=(config, system, replica),
+            )
+            if window_workers > 1 else None
+        )
+        try:
+            while elapsed < total:
+                stop = min(total, elapsed + options["interval_steps"] - elapsed % options["interval_steps"],
+                           elapsed + options["checkpoint_steps"] - elapsed % options["checkpoint_steps"])
+                before = ([s.copy() for s in states], [_copy_rng_state(d.rng) for d in dynamics],
+                          [_copy_propagation_stats(d.propagation_stats) for d in dynamics], _copy_rng_state(rng),
+                          labels.copy(), attempts.copy(), accepts.copy(), len(values[0]), len(history))
+                operator_before = ([_rollback_token(d) for d in dynamics]
+                                   if store_operators else None)
+                try:
+                    if pool is not None:
+                        payloads = [
+                            (i, states[i].q, states[i].p, states[i].step, states[i].time,
+                             dynamics[i].rng.bit_generator.state, dynamics[i].propagation_stats,
+                             int(labels[i]), stop)
+                            for i in range(nwin)
+                        ]
+                        for (i, q_new, p_new, step_new, time_new, rng_new, stats_new,
+                             new_vals, new_engs, new_walks) in pool.map(_run_reus_window_chunk, payloads):
+                            states[i].q[:] = q_new
+                            states[i].p[:] = p_new
+                            states[i].step = step_new
+                            states[i].time = time_new
+                            dynamics[i].rng.bit_generator.state = rng_new
+                            dynamics[i].propagation_stats = stats_new
+                            values[i].extend(new_vals)
+                            energies[i].extend(new_engs)
+                            walkers[i].extend(new_walks)
+                    else:
+                        for i, (dyn, state, bias) in enumerate(zip(dynamics, states, biases)):
+                            _advance_window(dyn, state, bias, cv, stop, options,
+                                            values[i], energies[i], walkers[i], labels[i])
+                    if any(s.step != stop or s.time != states[0].time for s in states):
+                        raise RuntimeError("exchange windows did not reach a common clock")
+                    if stop % options["interval_steps"] == 0:
+                        decisions.append(_exchange_sweep(states, biases, cv, rng, config["beta"],
+                                                          options["pairs"], labels, attempts, accepts))
+                        history.append(labels.copy())
+                except BaseException:
+                    # A half-propagated window or half-sweep is not a valid ensemble.
+                    old_states, old_rngs, old_stats, old_exchange, old_labels, old_attempts, old_accepts, nobs, nhist = before
+                    for i, (dyn, state, old) in enumerate(zip(dynamics, states, old_states)):
+                        state.q[:], state.p[:] = old.q, old.p
+                        state.step, state.time = old.step, old.time
+                        if store_operators:
+                            _restore_rollback_token(dyn, operator_before[i])
+                        dyn.rng.bit_generator.state = old_rngs[i]
+                        dyn.propagation_stats = old_stats[i]
+                        del values[i][nobs:]
+                        del energies[i][nobs:]
+                        del walkers[i][nobs:]
+                    rng.bit_generator.state = old_exchange
+                    labels[:], attempts[:], accepts[:] = old_labels, old_attempts, old_accepts
+                    del history[nhist:]
+                    del decisions[nhist - 1:]
+                    save()
+                    raise
+                elapsed = stop
+                if elapsed % options["checkpoint_steps"] == 0 or elapsed == total:
+                    # Atomic write failure leaves either old or new complete ensemble.
+                    save()
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
         return {"replica": replica, "data": payload(), "checkpoint": str(path)}
     finally:
         if hasattr(provider, "close"):

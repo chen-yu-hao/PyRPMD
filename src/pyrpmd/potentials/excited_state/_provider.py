@@ -10,6 +10,7 @@ import numpy as np
 
 from ._provider_config import _ProviderConfigurationMixin
 from ._provider_persistence import _ProviderPersistenceMixin
+from ._scratch import ScratchManager
 from ._types import (
     BackendFailure, ExcitedStateFrameContext, ExcitedStateStatus,
 )
@@ -27,6 +28,37 @@ class ExcitedStateProvider(_ProviderConfigurationMixin, _ProviderPersistenceMixi
     state is accepted only through ``previous_context``; no hidden global last
     frame is used, so interleaved trajectories do not contaminate one another.
     """
+
+    def _needs_scratch(self) -> bool:
+        if self._scratch.cleanup == "never":
+            return True
+        if ("create_call" in self._scratch.__dict__
+                or "finish_call" in self._scratch.__dict__
+                or type(self._scratch).create_call is not ScratchManager.create_call
+                or type(self._scratch).finish_call is not ScratchManager.finish_call):
+            return True
+        backend = self.backend
+        if getattr(backend, "requires_scratch", True):
+            return True
+        if "calculate" in getattr(backend, "__dict__", {}):
+            return True
+        # A subclass that overrides calculate() without explicitly re-declaring
+        # requires_scratch=False may write files into the per-bead scratch dir.
+        btype = type(backend)
+        if "calculate" in btype.__dict__ and "requires_scratch" not in btype.__dict__:
+            return True
+        return False
+
+    def _can_batch_backend(self) -> bool:
+        backend = self.backend
+        if not callable(getattr(backend, "calculate_batch", None)):
+            return False
+        if "calculate" in getattr(backend, "__dict__", {}):
+            return False
+        btype = type(backend)
+        if "calculate" in btype.__dict__ and "calculate_batch" not in btype.__dict__:
+            return False
+        return True
 
     def evaluate(self, q, *, previous_q=None, previous_context=None):
         # Import lazily so the backend package can be inspected without loading
@@ -61,27 +93,45 @@ class ExcitedStateProvider(_ProviderConfigurationMixin, _ProviderPersistenceMixi
         backend_seconds = 0.0
         wall_start = time.perf_counter()
         call_path: Path | None = None
-        bead_paths: tuple[Path, ...] = ()
+        bead_paths: tuple[Path | None, ...] = ()
+        needs_scratch = self._needs_scratch()
 
         try:
-            try:
-                call_path, bead_paths = self._scratch.create_call(call_id, nbeads)
-            except BackendFailure as exc:
-                statuses.fill(int(exc.status))
-                messages[:] = [str(exc)] * nbeads
+            if needs_scratch:
+                try:
+                    call_path, bead_paths = self._scratch.create_call(call_id, nbeads)
+                except BackendFailure as exc:
+                    statuses.fill(int(exc.status))
+                    messages[:] = [str(exc)] * nbeads
+            else:
+                bead_paths = (None,) * nbeads
+
+            batch_results = None
+            if (not needs_scratch and bead_paths and self._can_batch_backend()):
+                started = time.perf_counter()
+                try:
+                    prev_payloads = [None if previous is None else previous[b].payload for b in range(nbeads)]
+                    batch_results = self.backend.calculate_batch(coordinates_batch, prev_payloads)
+                except Exception:
+                    batch_results = None
+                finally:
+                    backend_seconds += time.perf_counter() - started
 
             for bead, scratch in enumerate(bead_paths):
                 old = None if previous is None else previous[bead]
                 try:
-                    started = time.perf_counter()
-                    try:
-                        result = self.backend.calculate(
-                            coordinates_batch[bead],
-                            scratch,
-                            None if old is None else old.payload,
-                        )
-                    finally:
-                        backend_seconds += time.perf_counter() - started
+                    if batch_results is not None:
+                        result = batch_results[bead]
+                    else:
+                        started = time.perf_counter()
+                        try:
+                            result = self.backend.calculate(
+                                coordinates_batch[bead],
+                                scratch,
+                                None if old is None else old.payload,
+                            )
+                        finally:
+                            backend_seconds += time.perf_counter() - started
                     result = _validate_backend_result(
                         result, nstates=self.nstates, natoms=len(self.symbols)
                     )
@@ -177,13 +227,15 @@ class ExcitedStateProvider(_ProviderConfigurationMixin, _ProviderPersistenceMixi
                             current_coupling.shape != expected
                             or current_coupling.dtype.kind not in "fciu"
                             or not np.isfinite(current_coupling).all()
-                            or not np.allclose(
-                                current_coupling,
-                                -current_coupling.swapaxes(0, 1).conj(),
-                                rtol=0.0,
-                                atol=1e-9,
-                            )
                         ):
+                            raise BackendFailure(
+                                ExcitedStateStatus.COUPLING_UNAVAILABLE,
+                                f"reported derivative couplings must be finite anti-Hermitian {expected}",
+                            )
+                        c_adj = (current_coupling.swapaxes(0, 1)
+                                 if current_coupling.dtype.kind in "fiu"
+                                 else current_coupling.swapaxes(0, 1).conj())
+                        if not (float(np.max(np.abs(current_coupling + c_adj))) <= 1e-9):
                             raise BackendFailure(
                                 ExcitedStateStatus.COUPLING_UNAVAILABLE,
                                 f"reported derivative couplings must be finite anti-Hermitian {expected}",
@@ -217,7 +269,7 @@ class ExcitedStateProvider(_ProviderConfigurationMixin, _ProviderPersistenceMixi
                     coupling_values[bead] = current_coupling
                     overlap_values[bead] = tracked_overlap
                     diagnostic_data: dict[str, Any] = {
-                        "backend": copy.deepcopy(dict(result.metadata)),
+                        "backend": dict(result.metadata),
                         "coupling_source": (
                             "analytic"
                             if result.derivative_couplings is not None
