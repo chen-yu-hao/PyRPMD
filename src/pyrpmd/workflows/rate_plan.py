@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from ..constants import ATOMIC_TIME_S
 from ..input import rate_pmf_options
+from ..input_rate_pmf import implicit_rate_kappa
 
 
 def rate_pmf_plan(config):
@@ -61,4 +62,35 @@ def rate_pmf_plan(config):
         "retained_samples_per_replica": production // interval - discarded // interval,
         "phases": phases,
     }
+    if sampler == "umbrella":
+        umbrella = stage.get("umbrella", {})
+        if isinstance(umbrella, dict):
+            centers = None
+            for key in ("centers", "centers_au"):
+                if key in umbrella:
+                    centers = list(umbrella[key])
+                    break
+            if centers is None and isinstance(umbrella.get("grid"), (list, tuple)):
+                centers = list(umbrella["grid"])
+            if centers is None:
+                start = umbrella.get("start", -0.05)
+                stop = umbrella.get("stop", 1.05)
+                count = umbrella.get("count", 23)
+                if all(isinstance(value, (int, float)) for value in (start, stop, count)):
+                    count = int(count)
+                    if count >= 2:
+                        spacing = (float(stop) - float(start)) / (count - 1)
+                        centers = [float(start) + i * spacing for i in range(count)]
+            effective = {"centers": centers}
+            if "kappa" in umbrella and isinstance(umbrella["kappa"], (int, float)):
+                effective["kappa_au"] = float(umbrella["kappa"])
+            elif not any(key in umbrella for key in
+                         ("stiffness", "stiffness_au", "kappa", "force_constant", "force_matrix")):
+                effective["kappa_au"] = implicit_rate_kappa(
+                    stage.get("beta", config.get("beta")), stage.get("schema_version", 1)
+                )
+            for key in ("stiffness", "stiffness_au", "force_constant", "force_matrix"):
+                if key in umbrella:
+                    effective["input_" + key] = umbrella[key]
+            plan["umbrella"] = effective
     return plan

@@ -59,3 +59,16 @@ def test_numerical_preparation_skips_disabled_adaptive_window_geometry():
         "coverage_bins": [10, 10], "coverage_ranges": [[-0.05, 1.10], [-0.05, 1.10]],
     }
     assert prepare(source, numerical=True)["ready"]
+
+
+def test_legacy_rate_plan_exposes_implicit_windows_and_spring():
+    source = EXAMPLES / "pilot.inp"
+    spec = JobSpec.from_file(source)
+    spec.data.pop("umbrella", None)
+    spec.data["schema_version"] = 1
+    config, _ = spec.resolve()
+    plan = rate_pmf_plan(config)
+    assert plan["umbrella"]["kappa_au"] * config["beta"] == pytest.approx(50.0)
+    assert plan["umbrella"]["centers"] == pytest.approx(
+        [-0.05 + i * 1.10 / 22 for i in range(23)]
+    )
