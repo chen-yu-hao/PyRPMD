@@ -259,3 +259,19 @@ def test_selected_state_extension_uses_recorded_groups_after_worker_change(tmp_p
     run(config, system, tmp_path / "long")
     for i in range(2):
         assert_same_trajectory(tmp_path / "long", tmp_path / "run", i)
+
+
+def test_thermal_default_parent_count_is_saved_before_dispatch(tmp_path):
+    config, system = configuration(tmp_path, selected=False)
+    config["sampling"].pop("parents")
+    config["collision"].update(trajectories=2, max_steps=2)
+    config["parallel"] = {"backend": "serial"}
+    first = run(config, system, tmp_path / "run")
+    saved = json.loads((tmp_path / "run/input/resolved.json").read_text())
+    assert saved["sampling"]["parents"] == 2
+
+    resumed = resume_run(
+        tmp_path / "run",
+        parallel={"backend": "process", "trajectory_workers": 4},
+    )
+    assert resumed["records"] == first["records"]

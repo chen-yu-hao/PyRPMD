@@ -646,6 +646,17 @@ def run_resolved(config, system, *, output=None, resume=False, init_from=None, i
     backend_plan = [] if config.get("task") == "pcet" else propagation_backend_plan(config, system)
     _append_backend_warnings(config, backend_plan)
 
+    # Persist the thermal dRPMD parent allocation before the run fingerprint
+    # and resolved input are written.  This keeps the statistical design
+    # independent of worker count on new runs.  Legacy runs without this field
+    # are resolved inside the dRPMD workflow from their saved parent files so
+    # their original allocation remains resumable.
+    if (config.get("task") == "drpmd" and not config.get("initial_ensemble")
+            and not resume and "parents" not in config.get("sampling", {})):
+        from .workflows.drpmd import resolve_parent_count
+
+        config.setdefault("sampling", {})["parents"] = resolve_parent_count(config)
+
     root_call(_initialize_output, config, system, target, resume, parent_run)
     from .progress import RunProgress
 

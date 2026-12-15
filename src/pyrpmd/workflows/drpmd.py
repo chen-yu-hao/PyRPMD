@@ -86,6 +86,38 @@ __all__ = [
 ]
 
 
+# Thermal parent chains are part of the statistical design of a dRPMD run.
+# Keep their default independent of the number of execution slots.  Explicit
+# ``sampling.parents`` remains authoritative, while a saved legacy run can
+# recover its original allocation from the parent checkpoints.
+DEFAULT_THERMAL_PARENTS = 2
+
+
+def resolve_parent_count(config, trajectories=None, output=None):
+    """Return the stable thermal parent count for a collision run.
+
+    Older runs did not persist an implicit parent count and derived it from
+    worker layout.  When such a run is resumed, its parent checkpoint files
+    provide the only authoritative allocation record, so preserve that count.
+    New runs use the fixed two-chain default unless the input is explicit.
+    """
+    collision = config.get("collision", {})
+    total = _integer(
+        collision.get("trajectories", 1) if trajectories is None else trajectories,
+        "collision.trajectories",
+    )
+    sampling = config.get("sampling", {})
+    configured = sampling.get("parents") if isinstance(sampling, dict) else None
+    if configured is not None:
+        return min(total, _integer(configured, "sampling.parents"))
+    if output is not None:
+        checkpoints = Path(output) / "checkpoints"
+        saved = tuple(checkpoints.glob("parent-*.npz")) if checkpoints.is_dir() else ()
+        if saved:
+            return min(total, len(saved))
+    return min(total, DEFAULT_THERMAL_PARENTS)
+
+
 def _worker_services():
     return drpmd_sampling.WorkerServices(
         dynamics=Dynamics,
@@ -242,16 +274,7 @@ def run_drpmd(config, system, output, executor=None):
     if config["collision"].get("impact_sampling", "uniform_area") != "uniform_area":
         raise ValueError("Only uniform-area impact sampling is implemented")
     plan = execution_plan(config.get("parallel"))
-    default_parents = (
-        plan.trajectory_groups if plan.backend == "mpi" else plan.trajectory_workers
-    )
-    parents = min(
-        n,
-        _integer(
-            config.get("sampling", {}).get("parents", default_parents),
-            "sampling.parents",
-        ),
-    )
+    parents = resolve_parent_count(config, n, output=output)
     physics_hash = root_call(_physics_hash, config, system, parents)
     directory = root_call(_prepare_output, output)
     tasks, start = [], 0

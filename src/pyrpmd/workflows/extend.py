@@ -124,10 +124,8 @@ def _prepare_extension(directory, max_time):
     original = config["collision"]["max_steps"]
     if target <= original:
         raise InputError("The new total max-time must exceed the original trajectory budget")
-    plan = execution_plan(config.get("parallel"))
     n = config["collision"]["trajectories"]
-    default_parents = plan.trajectory_groups if plan.backend == "mpi" else plan.trajectory_workers
-    parent_count = min(n, config.get("sampling", {}).get("parents", default_parents))
+    parent_count = drpmd.resolve_parent_count(config, n, output=path)
     # Hash BEFORE changing max_steps. This also rechecks local model/classifier
     # dependencies which enter dRPMD's more specific trajectory identity.
     physics_hash = drpmd._physics_hash(config, system, parent_count)
