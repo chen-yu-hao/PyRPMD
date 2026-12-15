@@ -260,7 +260,7 @@ preserve its old behavior. Do not edit an existing run's saved input in place.
 
 ### Updated default window width
 
-New implicit rate umbrella plans use `beta*kappa=500`, giving
+New schema-2 implicit rate umbrella plans use `beta*kappa=500`, giving
 `sigma_xi=1/sqrt(500)=0.04472`. UI remains the estimator default. The explicit research examples now use `force_constant=0.1` in both regions, with 0.005 spacing, to match the RPMDrate H + H2 example convention. This is not a convergence-validated universal recommendation. Existing explicit spring settings and resolved checkpoints
 retain their values. Window narrowing reduces the Gaussian-model error; it
 does not replace sampling or estimator comparisons.

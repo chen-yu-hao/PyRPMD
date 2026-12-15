@@ -184,8 +184,8 @@ restart.
 `collision.trajectories` is the total number of collisions across all parent chains; the example
 splits five collisions over two parents as 3+2. `sampling.equilibration` is the first
 thermalization of each parent, and `sampling.interval` is how far a parent advances between two
-launches. Set `sampling.parents` explicitly to keep the task identity when the number of worker
-processes changes.
+launches. New runs use two parents when this field is omitted and persist that choice. Set
+`sampling.parents` explicitly for another statistical design.
 
 | `collision.sampling` | Launch distribution | Result |
 | --- | --- | --- |

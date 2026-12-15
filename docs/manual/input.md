@@ -140,7 +140,7 @@ The gas-phase `rate` workflow supplies these additional starting values when omi
 | --- | --- | --- |
 | `rate.pmf_method` | `ui` | Gaussian umbrella integration; `mbar` is an explicit alternative |
 | Initial umbrella centers | 23 evenly spaced points from -0.05 to 1.05 | Step 0.05 in the dimensionless reaction coordinate |
-| Umbrella stiffness | `50 / beta` | Physical harmonic stiffness, i.e. 50 kBT for the dimensionless coordinate |
+| Umbrella stiffness | `50 / beta` for schema 1, `500 / beta` for schema 2 | Physical harmonic stiffness for the dimensionless coordinate; schema 2 narrows the implicit windows |
 | `rate.pmf_points` | 401 | UI integration grid, not a number of sampled windows |
 | `recrossing.parent_replicas` / `parent_samples` | 2 / 4 | Legacy schema 1 can inherit `sampling.parents`; new stage inputs use independent parent defaults |
 | `recrossing.equilibration` / `parent_interval` / `child_time` | `20 fs` / `5 fs` / `50 fs` | Must be converged for the reaction |

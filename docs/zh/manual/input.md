@@ -128,7 +128,7 @@ FES、metadynamics 和 OPES 可通过 `sampling.thermostat_params` 选择正则�
 | --- | --- | --- |
 | `rate.pmf_method` | `ui` | 高斯 umbrella integration；可显式选择 `mbar` |
 | 初始伞中心 | 从 -0.05 到 1.05 的 23 个等距点 | 无量纲反应坐标步长 0.05 |
-| 伞刚度 | `50 / beta` | 无量纲反应坐标的物理谐和刚度，即 50 kBT |
+| 伞刚度 | schema 1 为 `50 / beta`，schema 2 为 `500 / beta` | 无量纲反应坐标的物理谐和刚度；schema 2 的隐式窗口更窄 |
 | `rate.pmf_points` | 401 | UI 积分网格数，不是实际采样窗口数 |
 | `recrossing.parent_replicas` / `parent_samples` | 2 / 4 | 旧 schema 1 可继承 `sampling.parents`；新版分阶段输入使用独立的母链默认值 |
 | `recrossing.equilibration` / `parent_interval` / `child_time` | `20 fs` / `5 fs` / `50 fs` | 均需针对实际反应做收敛检查 |

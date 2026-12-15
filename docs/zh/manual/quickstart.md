@@ -1,6 +1,6 @@
 # 快速入门：可续跑的自由能计算
 
-几秒内你将走完所有任务共用的 PyRPMD 流程：检查输入、运行伞抽样、读取结果、与精确解对比、续跑，并在不重跑动力学的情况下重新分析。
+你将走完所有任务共用的 PyRPMD 流程：检查输入、运行一段短伞抽样 pilot、读取结果、与精确解对比、续跑，并在不重跑动力学的情况下重新分析。
 本节使用内置谐振子势，无需外部模型；它的质心自由能有解析解，因此你可以直接检验算出的数值。
 
 ## 1. 运行第一个任务
@@ -40,7 +40,7 @@ my-first-run/run/
 ## 2. 输入文件
 
 这个例子计算 300 K 下三维谐势中一个 H 核**沿环聚合物质心 x 分量的自由能**。五个伞窗口各运行两个独立副本：
-先平衡 0.5 ps，再生产 25 ps、每 12.5 fs 保存一个样本，使用 4 个珠子和 0.5 fs 步长。整个计算在单核上约需 4 s。
+先平衡 0.5 ps，再 pilot 生产 5 ps、每 2.5 fs 保存一个样本，使用 4 个珠子和 0.5 fs 步长。native 构建在单核上可于几秒内完成；NumPy fallback 使用相同物理设置和样本数，但运行时间更长。
 
 ```{literalinclude} ../../../src/pyrpmd/templates/quickstart.inp
 :language: toml
@@ -76,8 +76,8 @@ for key in ("task", "dimension", "windows", "streams", "samples",
 ```
 
 摘要给出 `task="fes"`、一维 CV、5 个窗口、10 条采样流和 20000 个保存样本；`effective_samples_per_stream`
-给出统计独立的样本数（本例每条流有几百个）。`overlap_connected=true` 表示所有窗口共享一个全局归一化。`warnings` 列出有效样本不足
-和未采样的网格，本例中为空。单次运行的 `converged` 按设计保持为 `false`：PyRPMD 不会凭一次运行认定珠子数、步长或采样已经收敛，
+给出统计独立的样本数。`overlap_connected=true` 表示所有窗口共享一个全局归一化。这个短 pilot 的 `warnings` 可能列出分块支持有限、有效样本不足
+或未采样的网格。单次运行的 `converged` 按设计保持为 `false`：PyRPMD 不会凭一次运行认定珠子数、步长或采样已经收敛，
 这些要由[科学约定](science.md)中的系列计算确定；下面第 4 步就是其中最简单的一种检验。
 
 `summary["files"]` 给出数据文件路径。FES 表中 `free_energy_hartree` 是相对自由能，`raw_count` 是每格样本数，
@@ -107,7 +107,7 @@ for row in zip(x, difference * beta, table["uncertainty_hartree"] * beta):
 print("largest deviation: %.2f kBT" % (np.abs(difference).max() * beta))
 ```
 
-最大偏差约为 0.1 $k_BT$（300 K 下 0.06 kcal/mol），与给出的分块 bootstrap 标准误一致；越靠近边缘、样本越少的格子误差越大。
+最大偏差通常约为 0.1 $k_BT$（300 K 下 0.06 kcal/mol）。这只检验工作流是否运行；定量使用前仍应检查警告并完成采样、珠子数和步长收敛研究。
 参考格（自由能零点）的不确定度按定义为 0。
 
 下面三个小实验说明精度由什么决定；每次使用新的 `--output` 目录：
