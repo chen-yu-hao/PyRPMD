@@ -182,8 +182,8 @@ ID 派生。检查点原子保存 parent q/p、RNG、热化进度、待运行 ch
 也不会多推进一个时间步。
 
 显式固定 `sampling.parents`，就可以在保持 parent 归属与物理设置的前提下
-改变 CPU worker 数或 MPI G/B 布局。新运行省略 parents 时默认两条母链并保存该分配；
-旧运行从检查点恢复母链数。模型、PES 库、
+改变 CPU worker 数或 MPI G/B 布局。新建热初态任务默认使用两条母链，最多为碰撞总数。
+旧运行按 `input/resolved.json` 中的原始并行设置恢复母链数。模型、PES 库、
 manifest、声明的 Python factory 源码等本地文件会参与 SHA256 校验。
 任意 Python 传递依赖、系统动态库和远程 i-PI 引擎的内部状态没有被完整指纹化，
 应通过固定运行环境保证一致。改变设备或并行归约方式可能改变浮点舍入，

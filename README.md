@@ -33,10 +33,11 @@ pyrpmd run first-run/quickstart.inp --output first-run/run
 pyrpmd analyze first-run/run
 ```
 
-The native build runs the starter centroid free-energy pilot in a few seconds. The
-NumPy fallback uses the same physics with a longer runtime. Its exact answer is $F(x)=\tfrac12 kx^2$, and the
-[Quickstart](docs/manual/quickstart.md) shows how to compare: the result agrees to
-about 0.1 $k_BT$. The tutorials below do the same for the other tasks. Resume a
+The starter computes the centroid free energy of a harmonic oscillator.
+The native build typically takes a few seconds. The NumPy build takes longer.
+The [Quickstart](docs/manual/quickstart.md) shows how to compare the sampled
+curve with $F(x)=\tfrac12 kx^2$ and check the uncertainty of this short run.
+Resume a
 saved run with `pyrpmd resume first-run/run`. In another terminal, use
 `pyrpmd status first-run/run --watch` to inspect committed progress and stage ETA.
 [Monitoring and structured logs](docs/manual/progress.md) explains coverage,

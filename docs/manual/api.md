@@ -41,7 +41,7 @@ These overrides leave the saved input and scientific fingerprint unchanged; the 
 checks checkpoint compatibility. PCET does not accept parallel or propagation overrides.
 Thermal dRPMD uses two parent chains by default and persists that choice in the resolved input.
 Set `sampling.parents` explicitly for another statistical design. Legacy runs recover their parent
-allocation from saved checkpoints when worker counts change.
+allocation from the original parallel settings in `input/resolved.json`.
 
 To extend fixed-window gas-phase rate production:
 

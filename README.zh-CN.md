@@ -31,9 +31,8 @@ pyrpmd run first-run/quickstart.inp --output first-run/run
 pyrpmd analyze first-run/run
 ```
 
-native 构建可在几秒内完成谐振子质心自由能 pilot。NumPy fallback 使用相同物理设置，但运行时间更长；其精确解为 $F(x)=\tfrac12 kx^2$；
-[快速入门](docs/zh/manual/quickstart.md)给出了对比方法，结果与精确解相差约 0.1 $k_BT$。
-下面的教程对其他任务做同样的对照。
+入门示例计算谐振子的质心自由能。使用原生扩展通常只需几秒，纯 NumPy 版本用时较长。
+[快速入门](docs/zh/manual/quickstart.md)介绍如何将采样曲线与解析解 $F(x)=\tfrac12 kx^2$ 对比，并检查短时采样的不确定度。
 使用 `pyrpmd resume first-run/run` 可恢复已有计算。在另一终端运行
 `pyrpmd status first-run/run --watch` 可查看已提交进度与阶段 ETA；
 覆盖范围、未知预算与 MPI/多进程行为见[进度监控与结构化日志](docs/zh/manual/progress.md)。

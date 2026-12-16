@@ -184,8 +184,8 @@ restart.
 `collision.trajectories` is the total number of collisions across all parent chains; the example
 splits five collisions over two parents as 3+2. `sampling.equilibration` is the first
 thermalization of each parent, and `sampling.interval` is how far a parent advances between two
-launches. New runs use two parents when this field is omitted and persist that choice. Set
-`sampling.parents` explicitly for another statistical design.
+launches. If you omit `sampling.parents`, a new thermal run uses two chains or one for a
+single collision. Set the number of chains explicitly for a different sampling design.
 
 | `collision.sampling` | Launch distribution | Result |
 | --- | --- | --- |

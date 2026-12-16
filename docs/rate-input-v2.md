@@ -89,7 +89,7 @@ resolved; the dynamics does not divide the force constant by temperature.
 | `force_constant = "0.16 hartree"` | Fixed 0.16 hartree, independent of T |
 | Legacy `stiffness = 0.16` or `kappa = 0.16` | Fixed 0.16 atomic stiffness units, unchanged |
 
-The previous teaching coefficient `0.00016` at 1000 K produced a soft 0.16-hartree spring. The rate tutorial inputs in this repository now use the RPMDrate H + H2 **example** coefficient `force_constant = 0.1`, which resolves to 100 hartree at 1000 K. This is a reproducibility baseline, **not a universal optimum**. The omitted rate default still uses its separate legacy `50 k_B T` strength; specify `force_constant = 0.1` explicitly when comparing tutorials.
+The previous teaching coefficient `0.00016` at 1000 K produced a soft 0.16-hartree spring. The rate tutorial inputs in this repository now use the RPMDrate H + H2 **example** coefficient `force_constant = 0.1`, which resolves to 100 hartree at 1000 K. This is a reproducibility baseline, **not a universal optimum**. Specify `force_constant = 0.1` explicitly to match the tutorial.
 
 For a dimensional CV, supply the corresponding stiffness/K unit, such as
 `hartree/bohr^2/K`; the `1/T` shorthand is limited to dimensionless CVs. Bare
@@ -260,7 +260,8 @@ preserve its old behavior. Do not edit an existing run's saved input in place.
 
 ### Updated default window width
 
-New schema-2 implicit rate umbrella plans use `beta*kappa=500`, giving
+For ordinary rate umbrellas, schema 1 (also the default schema) uses `beta*kappa=50`
+when the spring is omitted. Schema 2 uses `beta*kappa=500`, giving
 `sigma_xi=1/sqrt(500)=0.04472`. UI remains the estimator default. The explicit research examples now use `force_constant=0.1` in both regions, with 0.005 spacing, to match the RPMDrate H + H2 example convention. This is not a convergence-validated universal recommendation. Existing explicit spring settings and resolved checkpoints
 retain their values. Window narrowing reduces the Gaussian-model error; it
 does not replace sampling or estimator comparisons.

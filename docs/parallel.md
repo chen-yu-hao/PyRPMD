@@ -220,8 +220,8 @@ uncertainty intervals, not the full trajectory list. Complete metadata is in
 
 With explicit `sampling.parents`, CPU workers or MPI G/B layouts can change while
 preserving parent ownership and physical settings. New runs default to two parents when
-the field is omitted and persist that allocation. Legacy runs recover the parent count from
-their checkpoints. Model files, PES libraries, manifests
+the field is omitted, capped by the number of collisions. Legacy runs recover the parent
+count from the original parallel settings in `input/resolved.json`. Model files, PES libraries, manifests
 and declared Python factory source files enter SHA256 validation. Arbitrary transitive
 Python dependencies, system shared libraries and remote i-PI engine state are not
 fully fingerprinted; preserve them by pinning the runtime environment. Different

@@ -177,8 +177,9 @@ with an error. Worker layout, backend and block size can change between restarts
 potential objects across tasks by default (`parallel.reuse_potentials=true`); see
 [expensive potentials](../performance-dynamics.md). In dRPMD, new runs persist the default of two
 thermal parent chains when `sampling.parents` is omitted. Legacy runs recover their parent count
-from saved parent checkpoints, so changing worker count changes scheduling without changing the
-statistical design.
+from the parallel settings in the original `input/resolved.json`, even after a partial run.
+With static scheduling and one trajectory per batch, each parent runs its own collisions in
+sequence. Use dynamic scheduling to distribute collisions over more workers.
 
 Temperature, bead number, isotopes, potential, time step, integrator, CVs and sampling settings form
 the run identity; changing any of them needs a new output directory. Hashes of the model and plugin

@@ -97,7 +97,8 @@ pyrpmd analyze installation-check/run
 pyrpmd resume installation-check/run
 ```
 
-保存的摘要应显示 `task="fes"`、5 个窗口、10 条采样流与 20000 个样本。native 构建在单核上可于几秒内完成；NumPy fallback 使用相同物理设置和样本数，但运行时间更长。已完成任务在 `resume` 后仍为完成状态。
+保存的摘要应显示 `task="fes"`、5 个窗口、10 条采样流与 20000 个样本。使用原生扩展通常只需几秒，
+纯 NumPy 版本用时较长。已完成任务在 `resume` 后仍为完成状态。
 [快速入门](quickstart.md)解释诊断字段，并把结果与谐振子自由能的精确解对比。重复检查时请选择另一个入门目录。
 
 开发者可安装 `.[test]`，再从仓库根目录运行 `python -m pytest -q`。

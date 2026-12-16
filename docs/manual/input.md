@@ -120,13 +120,15 @@ requirements.
 | `analysis.bootstrap` | 20 | A short analysis budget, not a precision target; 0 for metadynamics and OPES; 1 is rejected |
 | `analysis.bootstrap_workers` | follows `parallel.trajectory_workers` | Overrides the MBAR bootstrap worker count; `1` forces serial execution, MPI keeps implicit bootstrap serial until rank semantics are defined, and the effective count is capped by an estimated memory budget |
 | `analysis.min_count` | 1 | Bins with fewer samples are masked |
+| `sampling.parents` | 2 for thermal `drpmd` | Capped by the number of collisions, independent of worker count |
 | `collision.trajectories` / `max_time` | 4 / `100 fs` | `drpmd` only |
 | `collision.sampling` / `bmax` | `thermal_flux` / `auto` = R0/4 | With `auto`, no thermal rate is reported |
 | `outcomes.exit_distance` / `persistence` | R0 / `1 fs` | `drpmd` only |
 
 `pyrpmd validate INPUT --write-resolved resolved.json` writes the resolved front-end input.
-Some workflow settings, including automatically prepared rate windows and adaptive plans, are
-resolved at runtime and recorded in their sampling outputs.
+For gas-phase rate umbrellas, `pmf_plan.umbrella` shows the initial `centers` and either a
+shared `kappa_au` or `kappa_au_by_window` in the same order. Adaptive sampling can refine
+these settings during the run.
 
 FES, metadynamics and OPES accept canonical thermostat parameters through
 `sampling.thermostat_params`; see the [common propagation stack](../propagation-stack.md).

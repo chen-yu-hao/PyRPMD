@@ -134,9 +134,8 @@ by construction.
 
 Three experiments show what controls the accuracy; give each a new `--output` directory:
 
-- **Less sampling.** Set `production_steps = 500`. The curve becomes noisy and `warnings` reports
-  streams with fewer than 20 independent samples: the error bars, not the curve, are what you
-  can trust.
+- **Less sampling.** Set `production_steps = 500`. Inspect the warnings and effective sample
+  counts. Too few independent blocks can make the error bars unreliable.
 - **More beads.** Run with `--beads 16`. The centroid free energy is unchanged within the errors,
   as the theory above requires. This is special to the harmonic centroid: an anharmonic potential
   or an energy estimator needs a bead-convergence series.
