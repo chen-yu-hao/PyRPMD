@@ -1,9 +1,9 @@
 # Quickstart: a restartable free-energy calculation
 
-In a few seconds you will go through the full PyRPMD cycle that every task shares: validate an
-input, run umbrella sampling, read the results, compare them with an exact answer, restart and
-reanalyze without rerunning dynamics. The built-in harmonic potential means no external model is
-needed, and its centroid free energy is known analytically, so you can check the number you get.
+You will go through the full PyRPMD cycle that every task shares: validate an input, run a short
+umbrella pilot, read the results, compare them with an exact answer, restart and reanalyze without
+rerunning dynamics. The built-in harmonic potential means no external model is needed, and its
+centroid free energy is known analytically, so you can check the number you get.
 
 ## 1. Run your first task
 
@@ -50,8 +50,9 @@ directory, so pick a new `--output` each time you start over.
 
 The example computes the **free energy along the x component of the ring-polymer centroid** of one
 H nucleus in a 3D harmonic potential at 300 K. Five umbrella windows each run two independent
-replicas: 0.5 ps of equilibration, then 25 ps of production with a sample every 12.5 fs, using
-four beads and a 0.5 fs step. The whole calculation takes about 4 s on one core.
+replicas: 0.5 ps of equilibration, then 5 ps of pilot production with a sample every 2.5 fs, using
+four beads and a 0.5 fs step. The native build completes this pilot in a few seconds on one core.
+The NumPy fallback uses the same physics and sample count, with a longer runtime.
 
 ```{literalinclude} ../../src/pyrpmd/templates/quickstart.inp
 :language: toml
@@ -88,10 +89,10 @@ for key in ("task", "dimension", "windows", "streams", "samples",
 ```
 
 The summary reports `task="fes"`, a one-dimensional CV, 5 windows, 10 sampling streams and 20000
-saved samples; `effective_samples_per_stream` gives the number of statistically independent ones
-(several hundred per stream here). `overlap_connected=true` means all windows share one global
-normalization. `warnings` flags windows with too few effective samples and unsampled grid cells;
-it is empty for this run. `converged` stays `false` for a single run by design: PyRPMD never
+saved samples; `effective_samples_per_stream` gives the number of statistically independent ones.
+`overlap_connected=true` means all windows share one global normalization. `warnings` can flag
+limited block support, too few effective samples or unsampled grid cells in this short pilot.
+`converged` stays `false` for a single run by design: PyRPMD never
 certifies bead, time-step or sampling convergence from one run. Those are established across the
 series of runs described in [Scientific conventions](science.md), and in step 4 below you make
 the simplest such check yourself.
@@ -126,15 +127,15 @@ for row in zip(x, difference * beta, table["uncertainty_hartree"] * beta):
 print("largest deviation: %.2f kBT" % (np.abs(difference).max() * beta))
 ```
 
-The largest deviation is about 0.1 $k_BT$ (0.06 kcal/mol at 300 K), consistent with the reported
-block-bootstrap standard errors, which grow towards the edge bins where fewer samples fall. The
-uncertainty of the reference bin (the free-energy zero) is 0 by construction.
+The largest deviation is typically of order 0.1 $k_BT$ (0.06 kcal/mol at 300 K). Treat this as a
+workflow check only. Inspect warnings and repeat the sampling, bead and timestep studies before
+using the result quantitatively. The uncertainty of the reference bin (the free-energy zero) is 0
+by construction.
 
 Three experiments show what controls the accuracy; give each a new `--output` directory:
 
-- **Less sampling.** Set `production_steps = 500`. The curve becomes noisy and `warnings` reports
-  streams with fewer than 20 independent samples: the error bars, not the curve, are what you
-  can trust.
+- **Less sampling.** Set `production_steps = 500`. Inspect the warnings and effective sample
+  counts. Too few independent blocks can make the error bars unreliable.
 - **More beads.** Run with `--beads 16`. The centroid free energy is unchanged within the errors,
   as the theory above requires. This is special to the harmonic centroid: an anharmonic potential
   or an energy estimator needs a bead-convergence series.

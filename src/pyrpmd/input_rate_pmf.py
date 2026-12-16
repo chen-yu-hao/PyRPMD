@@ -23,6 +23,11 @@ _FIELDS = {"method", "estimator", "directory", "allow_non_umbrella", *_COMMON, *
 _BOOTSTRAP = ("bootstrap", "bootstrap_replicates", "bootstrap_samples")
 
 
+def implicit_rate_kappa(beta, schema_version):
+    """Physical stiffness for a new non-automatic rate umbrella on dimensionless xi."""
+    return (500.0 if schema_version == 2 else 50.0) / beta
+
+
 def normalize_rate_pmf_stages(config):
     """Resolve operation-named umbrella controls on the PMF's own clock.
 
@@ -310,7 +315,9 @@ def resolve_rate_pmf_stage(raw, resolved, system):
         umbrella = stage.setdefault("umbrella", {})
         if not any(key in umbrella for key in
                    ("stiffness", "stiffness_au", "kappa", "force_constant", "force_matrix")):
-            umbrella["kappa"] = 500.0 / stage["beta"]
+            umbrella["kappa"] = implicit_rate_kappa(
+                stage["beta"], stage.get("schema_version", 1)
+            )
     resolved["rate"]["pmf_stage"] = {"schema_version": 1, "sampler": method, "config": stage}
 
 

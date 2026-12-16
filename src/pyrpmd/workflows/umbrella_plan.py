@@ -190,6 +190,23 @@ def resolve_plan(config, system):
             raise ValueError("umbrella.coordinate conflicts with umbrella.cvs")
         umbrella["cvs"] = [name]
     cv, selected, scales = resolve_cvs({**config, "umbrella": umbrella}, system, "umbrella")
+    return cv, selected, _resolve_windows(config, umbrella, cv, scales)
+
+
+def resolve_rate_windows(config):
+    """Preview the dimensionless xi windows before the reaction geometry is ready."""
+    from ..cv import RPMDrateCoordinate
+
+    umbrella = dict(config.get("umbrella", {}))
+    if not any(key in umbrella for key in (*_SELECTORS, "start", "stop", "count")):
+        umbrella.update(start=-0.05, stop=1.05, count=23)
+    if not any(key in umbrella for key in _FORCES):
+        # Only historical resolved inputs lack the persisted spring.
+        umbrella["kappa"] = 50.0 / config["beta"]
+    return _resolve_windows(config, umbrella, RPMDrateCoordinate, [1.0])
+
+
+def _resolve_windows(config, umbrella, cv, scales):
     dims = [_dimension(unit) for unit in cv.units]
     strict = _new_interface(config, umbrella)
 
@@ -292,7 +309,7 @@ def resolve_plan(config, system):
         options = config.get(backend, {})
         if options and options.get("enabled", True) and (overrides or (heterogeneous and backend == "replica_exchange")):
             raise ValueError(f"{backend} does not yet support heterogeneous window force constants or per-window sampling")
-    return cv, selected, windows
+    return windows
 
 
 def window_sampling(config, window):

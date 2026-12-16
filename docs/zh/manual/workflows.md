@@ -149,8 +149,7 @@ pyrpmd resume runs/manual-scattering
 所有碰撞都是非反应的；它检验发射、传播、完成条件与续跑。
 
 `collision.trajectories` 是所有母链共享的碰撞总数；例子把 5 次碰撞按 3+2 分给两条母链。`sampling.equilibration`
-是每条母链的首次热化，`sampling.interval` 是同一母链两次发射之间推进的时间。显式设置 `sampling.parents`，
-可在改变工作进程数时保持任务身份。
+是每条母链的首次热化，`sampling.interval` 是同一母链两次发射之间推进的时间。新建热初态任务省略 `sampling.parents` 时默认使用两条母链，只有一次碰撞时使用一条。
 
 | `collision.sampling` | 发射分布 | 结果 |
 | --- | --- | --- |

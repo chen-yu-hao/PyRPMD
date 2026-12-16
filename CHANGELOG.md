@@ -5,6 +5,20 @@ not been published as a new wheel release; no release date or DOI is assigned.
 
 ## Unreleased
 
+- Fixed-window gas-phase rate inputs now use `beta*kappa=50` for schema 1
+  (including omitted schema versions) and `500` for schema 2 when no spring
+  is supplied. For schema 1 runs created with the previous implicit `500`,
+  use `pyrpmd resume RUN` to retain the saved value. Explicit springs and
+  automatic AUS defaults are unchanged. `validate` previews the initial
+  umbrella centers and physical stiffnesses in `pmf_plan.umbrella`.
+- New thermal dRPMD runs default to two parent chains, capped by the number
+  of collisions. Set `sampling.parents` to reproduce a particular allocation.
+  Resume and extension keep the original layout for legacy implicit runs.
+  dRPMD now shares the package's atomic rate and Boltzmann constants.
+- The harmonic starter samples 5 ps per stream at 2.5 fs intervals and
+  retains 20,000 frames. Shorter histories can limit bootstrap support.
+  The single-H PIMD starter specifies doublet multiplicity.
+
 - Automatic AUS rate workflow (`rate.auto`) reliability, scientific gates,
   MBAR bootstrap acceleration, reporting, recovery and bilingual documentation:
   - Fixed schema-4 per-window `(n_windows, D, D)` stiffness crashes in

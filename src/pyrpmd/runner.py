@@ -646,6 +646,16 @@ def run_resolved(config, system, *, output=None, resume=False, init_from=None, i
     backend_plan = [] if config.get("task") == "pcet" else propagation_backend_plan(config, system)
     _append_backend_warnings(config, backend_plan)
 
+    if (config["task"] == "drpmd" and not config.get("initial_ensemble")
+            and "parents" not in config.get("sampling", {})):
+        from .workflows.drpmd import resolve_parent_count
+
+        # Re-resolving the same input for run --resume must match the saved
+        # fingerprint. Legacy runs omitted the field from both fingerprints.
+        saved = Path(target) / "input/resolved.json"
+        if not resume or (saved.is_file() and "parents" in json.loads(saved.read_text()).get("sampling", {})):
+            config.setdefault("sampling", {})["parents"] = resolve_parent_count(config)
+
     root_call(_initialize_output, config, system, target, resume, parent_run)
     from .progress import RunProgress
 
