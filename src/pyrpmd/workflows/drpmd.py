@@ -15,6 +15,7 @@ William H. Green and Yury V. Suleimanov; see THIRD_PARTY_NOTICES.md and LICENSE.
 from __future__ import annotations
 
 import copy
+import json
 from functools import partial
 from pathlib import Path
 
@@ -86,36 +87,17 @@ __all__ = [
 ]
 
 
-# Thermal parent chains are part of the statistical design of a dRPMD run.
-# Keep their default independent of the number of execution slots.  Explicit
-# ``sampling.parents`` remains authoritative, while a saved legacy run can
-# recover its original allocation from the parent checkpoints.
-DEFAULT_THERMAL_PARENTS = 2
-
-
-def resolve_parent_count(config, trajectories=None, output=None):
-    """Return the stable thermal parent count for a collision run.
-
-    Older runs did not persist an implicit parent count and derived it from
-    worker layout.  When such a run is resumed, its parent checkpoint files
-    provide the only authoritative allocation record, so preserve that count.
-    New runs use the fixed two-chain default unless the input is explicit.
-    """
-    collision = config.get("collision", {})
-    total = _integer(
-        collision.get("trajectories", 1) if trajectories is None else trajectories,
-        "collision.trajectories",
-    )
+def resolve_parent_count(config, *, legacy=False):
+    """Only independent draws and legacy thermal jobs use execution slots."""
+    n = _integer(config["collision"]["trajectories"], "collision.trajectories")
     sampling = config.get("sampling", {})
-    configured = sampling.get("parents") if isinstance(sampling, dict) else None
-    if configured is not None:
-        return min(total, _integer(configured, "sampling.parents"))
-    if output is not None:
-        checkpoints = Path(output) / "checkpoints"
-        saved = tuple(checkpoints.glob("parent-*.npz")) if checkpoints.is_dir() else ()
-        if saved:
-            return min(total, len(saved))
-    return min(total, DEFAULT_THERMAL_PARENTS)
+    if "parents" in sampling:
+        return min(n, _integer(sampling["parents"], "sampling.parents"))
+    if legacy or config.get("initial_ensemble"):
+        plan = execution_plan(config.get("parallel"))
+        slots = plan.trajectory_groups if plan.backend == "mpi" else plan.trajectory_workers
+        return min(n, slots)
+    return min(n, 2)
 
 
 def _worker_services():
@@ -274,7 +256,13 @@ def run_drpmd(config, system, output, executor=None):
     if config["collision"].get("impact_sampling", "uniform_area") != "uniform_area":
         raise ValueError("Only uniform-area impact sampling is implemented")
     plan = execution_plan(config.get("parallel"))
-    parents = resolve_parent_count(config, n, output=output)
+    saved = Path(output) / "input/resolved.json"
+    if (not state_selected and "parents" not in config.get("sampling", {})
+            and config.get("resume", config.get("_resume", False)) and saved.is_file()):
+        # An interrupted legacy run may have checkpointed only some chains.
+        parents = resolve_parent_count(json.loads(saved.read_text()), legacy=True)
+    else:
+        parents = resolve_parent_count(config)
     physics_hash = root_call(_physics_hash, config, system, parents)
     directory = root_call(_prepare_output, output)
     tasks, start = [], 0

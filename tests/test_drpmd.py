@@ -59,6 +59,12 @@ class CollisionTests(unittest.TestCase):
             with self.subTest(workers=workers):
                 c["parallel"] = {"backend": "process", "trajectory_workers": workers}
                 self.assertEqual(drpmd.resolve_parent_count(c), 2)
+        c["parallel"] = {"backend": "mpi", "trajectory_groups": 4}
+        self.assertEqual(drpmd.resolve_parent_count(c), 2)
+        c["collision"]["trajectories"] = 1
+        self.assertEqual(drpmd.resolve_parent_count(c), 1)
+
+    def test_constants_match_other_rate_workflows(self):
         self.assertEqual(drpmd.KB, KB_AU)
         self.assertEqual(drpmd.RATE_AU_TO_CM3_S, AU_RATE_TO_CM3_S)
 

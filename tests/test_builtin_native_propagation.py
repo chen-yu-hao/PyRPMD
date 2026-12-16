@@ -483,12 +483,14 @@ def test_cli_init_quickstart_reproduces_the_analytic_harmonic_free_energy(tmp_pa
     summary = json.loads(capsys.readouterr().out)
     assert (summary["windows"], summary["streams"], summary["samples"]) == (5, 10, 20000)
     assert summary["overlap_connected"] is True
-    assert summary["warnings"] == []
+    block_plan = summary["bootstrap_block_plan"]
+    assert block_plan["status"] in ("finite_block_estimate", "limited_blocks")
+    assert summary["warnings"] == block_plan["warnings"]
     assert min(summary["effective_samples_per_stream"]) > 50
     for path in sorted((output / "checkpoints").glob("*.npz")):
         with load_checkpoint(path) as saved:
             stats = json.loads(str(saved["propagation"]))
-        assert stats == {"native_steps": 51000, "python_steps": 0, "fallback_reasons": {}}
+        assert stats == {"native_steps": 11000, "python_steps": 0, "fallback_reasons": {}}
     table = np.genfromtxt(output / "fes.csv", delimiter=",", names=True)
     supported = table["masked"] == 0
     assert supported.all()

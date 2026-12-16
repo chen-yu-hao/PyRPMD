@@ -125,7 +125,8 @@ def _prepare_extension(directory, max_time):
     if target <= original:
         raise InputError("The new total max-time must exceed the original trajectory budget")
     n = config["collision"]["trajectories"]
-    parent_count = drpmd.resolve_parent_count(config, n, output=path)
+    # Only legacy thermal runs omit parents from the saved input.
+    parent_count = drpmd.resolve_parent_count(config, legacy=True)
     # Hash BEFORE changing max_steps. This also rechecks local model/classifier
     # dependencies which enter dRPMD's more specific trajectory identity.
     physics_hash = drpmd._physics_hash(config, system, parent_count)

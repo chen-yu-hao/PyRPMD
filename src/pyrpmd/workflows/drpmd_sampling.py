@@ -22,7 +22,7 @@ import time
 
 import numpy as np
 from pyrpmd.trajectory_batch import make_trajectory_potential
-from pyrpmd.constants import KB_AU
+from pyrpmd.constants import KB_AU as KB
 
 from pyrpmd.dynamics import State
 from pyrpmd.parallel import execution_plan
@@ -34,9 +34,6 @@ from .drpmd_records import (
     load_parent_checkpoint, matches_parent_allocation,
 )
 
-# Keep the established public name while sharing the package-wide CODATA
-# Boltzmann constant used by input parsing and other workflows.
-KB = KB_AU
 _positive = partial(finite_positive, allow_bool=True)
 
 

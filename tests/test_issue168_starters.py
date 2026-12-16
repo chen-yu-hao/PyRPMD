@@ -23,6 +23,9 @@ def test_starter_is_self_contained_resolves_and_runs(tmp_path, monkeypatch, task
     monkeypatch.chdir(tmp_path)
     resolved, _ = JobSpec.from_file(starter["input"]).resolve()
     assert resolved["task"] == task
+    if task == "pimd":
+        assert resolved["system"]["multiplicity"] == 2
+        assert not any("electron/spin parity" in note for note in resolved["_warnings"])
     assert resolved["output"]["directory"] == str(destination / "run")
     prepared = prepare(starter["input"], numerical=True)
     assert prepared["ready"]

@@ -24,14 +24,8 @@ _BOOTSTRAP = ("bootstrap", "bootstrap_replicates", "bootstrap_samples")
 
 
 def implicit_rate_kappa(beta, schema_version):
-    """Return the versioned legacy/new implicit dimensionless spring.
-
-    Schema 1 inputs retain the historical ``beta*kappa=50`` default.  Schema
-    2 introduced the narrower ``beta*kappa=500`` default.  Keeping the choice
-    in one resolver prevents a fresh input and an independently prepared PMF
-    stage from silently acquiring different physics.
-    """
-    return (500.0 if int(schema_version) >= 2 else 50.0) / float(beta)
+    """Physical stiffness for a new non-automatic rate umbrella on dimensionless xi."""
+    return (500.0 if schema_version == 2 else 50.0) / beta
 
 
 def normalize_rate_pmf_stages(config):
