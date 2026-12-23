@@ -15,10 +15,14 @@ from pathlib import Path
 
 import numpy as np
 
-from .base import Potential, PESResult, PotentialError, coordinates, validate_result
-from .contraction import SplitPotential, _component
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..path_integral import _integer, _positive
+from functools import partial
+
+from .base import Potential, PESResult, PotentialError, close_all, coordinates, validate_result
+from .contraction import SplitPotential, _component, _set_component_cells
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..core.validation import checked_integer as _integer, finite_positive
+
+_positive = partial(finite_positive, message="{name} must be a positive finite number")
 
 
 @dataclass(frozen=True)
@@ -46,22 +50,7 @@ def _mean_std(values):
     return scaled.mean(axis=0) * scale, scaled.std(axis=0) * scale
 
 
-def _close_all(providers):
-    """Attempt every owned close once, then propagate the first close error."""
-    seen, first = set(), None
-    for provider in providers:
-        if id(provider) in seen:
-            continue
-        seen.add(id(provider))
-        close = getattr(provider, "close", None)
-        if callable(close):
-            try:
-                close()
-            except BaseException as error:
-                if first is None:
-                    first = error
-    if first is not None:
-        raise first
+_close_all = close_all
 
 
 class CommitteePotential(Potential):
@@ -116,10 +105,21 @@ class CommitteePotential(Potential):
             return _copy_committee(self._last_result)
         return self.evaluate_uncertainty(q)
 
+    def set_cell(self, cell):
+        """Forward cell updates to all committee members with rollback."""
+        _set_component_cells(self, self.members, cell)
+
+    def bind_system(self, system):
+        """Forward system binding to committee members implementing bind_system."""
+        for member in self.members:
+            bind = getattr(member, "bind_system", None)
+            if callable(bind):
+                bind(system)
+
     def close(self):
         if self.owns_members:
             self.owns_members = False
-            _close_all(self.members)
+            close_all(self.members)
 
 
 class DeltaLearningPotential(Potential):
@@ -144,19 +144,36 @@ class DeltaLearningPotential(Potential):
         virial = None if virial is None or delta.virial is None else virial + delta.virial
         return validate_result(PESResult(energy, force, virial=virial), q.shape)
 
-    def split(self, nbeads, contracted_beads=None):
+    def set_cell(self, cell):
+        """Forward cell updates to reference and correction providers with rollback."""
+        _set_component_cells(self, (self.reference, self.correction), cell)
+
+    def bind_system(self, system):
+        """Forward system binding to reference and correction providers."""
+        for provider in (self.reference, self.correction):
+            bind = getattr(provider, "bind_system", None)
+            if callable(bind):
+                bind(system)
+
+    def split(self, nbeads, contracted_beads=None, *, owns_members=False):
         """Reference on P beads; learned additive correction on Pc beads.
 
         The correction model must already learn target-reference.  A full target
         model would double-count the reference and is not converted implicitly.
-        Returned SplitPotential borrows both providers and works with MTSDynamics.
+        Returned SplitPotential borrows both providers unless ``owns_members=True``.
         """
-        return SplitPotential(self.reference, self.correction, nbeads, contracted_beads)
+        return SplitPotential(
+            self.reference,
+            self.correction,
+            nbeads,
+            contracted_beads,
+            owns_members=owns_members,
+        )
 
     def close(self):
         if self.owns_members:
             self.owns_members = False
-            _close_all((self.reference, self.correction))
+            close_all((self.reference, self.correction))
 
 
 class ActiveLearningMonitor:
@@ -447,9 +464,9 @@ class LabelledDataset:
         """Copy the successful subset; never expose failures as training labels."""
         mask = self.successful_mask
         return type(self)(self.positions[mask], self.energy[mask], self.forces[mask], self.status[mask],
-                          tuple(message for message, keep in zip(self.messages, mask) if keep),
+                          tuple(message for message, keep in zip(self.messages, mask, strict=False) if keep),
                           reference_identity=self.reference_identity,
-                          provenance=[row for row, keep in zip(self.provenance, mask) if keep])
+                          provenance=[row for row, keep in zip(self.provenance, mask, strict=False) if keep])
 
     def append(self, other):
         """Return a new ordered dataset for the same reference and atom count."""
@@ -595,7 +612,7 @@ def active_learning_options(config):
     """Validate input controls without constructing models or writing records."""
     if "active_learning" not in config:
         return None
-    from ..units import parse_quantity
+    from ..core.units import parse_quantity
     table = config["active_learning"]
     allowed = {"interval_steps", "force_threshold", "energy_threshold", "directory", "max_frames"}
     if not isinstance(table, dict) or set(table) - allowed:

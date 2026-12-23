@@ -6,17 +6,17 @@ import json
 from pathlib import Path
 
 import numpy as np
-from ..warm_start import initial_ring
+from ..workflows.warm_start import initial_ring
 
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..dynamics import Dynamics, State
-from ..pimd_methods import (SuzukiChinPotential, BosonicExchangePotential,
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..engine.dynamics import Dynamics, State
+from ..engine.pimd_methods import (SuzukiChinPotential, BosonicExchangePotential,
     GaussianTrialWavefunction, PIGSPotential)
 from ..potentials import make_potential
 from ..potentials.base import evaluate_checked
-from ..propagation import loop_options
-from ..units import parse_quantity
-from ..validation import checked_integer, finite_real
+from ..engine.propagation import loop_options
+from ..core.units import parse_quantity
+from ..core.validation import checked_integer, finite_real
 from .fes import _fingerprint
 from .materials import resolve_materials
 
@@ -70,7 +70,7 @@ def _exchange_history(value, count, method, pbc, *, volumes=None, pressure_au=No
                                          row["internal_energy_numerator_hartree"]
                                          + pressure_au * row["volume_numerator_bohr3"],
                                          rtol=1e-12, atol=1e-14)
-                       for row, volume in zip(value, volumes))):
+                       for row, volume in zip(value, volumes, strict=False))):
             raise ValueError("invalid exchange NPT estimator/cell checkpoint history")
     return value
 
@@ -80,9 +80,9 @@ def _make_barostat(action, system, nbeads, settings):
     if settings is None:
         return None
     if isinstance(action, BosonicExchangePotential):
-        from ..exchange_barostat import ExchangeBZPBarostat
+        from ..engine.exchange_barostat import ExchangeBZPBarostat
         return ExchangeBZPBarostat(action, system, action.beta, nbeads, **settings)
-    from ..barostat import BZPBarostat
+    from ..engine.barostat import BZPBarostat
     return BZPBarostat(action, system, action.beta, nbeads, **settings)
 
 
@@ -194,11 +194,7 @@ def _action(config, system, provider):
     return action
 
 
-def run_path_integral(config, system, output):
-    method, options = resolve_path_integral(config, system)
-    output = Path(output)
-    summaries = []
-    for replica in range(options["replicas"]):
+def _run_path_integral_replica(replica, config, system, output, method, options):
         identity = _fingerprint(config, system, {"path_integral_replica": replica})
         checkpoint = output / "checkpoints" / f"path_integral_{replica:04d}.npz"
         physical = make_potential(config["potential"], system)
@@ -243,7 +239,7 @@ def run_path_integral(config, system, output):
                         saved_cells = np.asarray(saved["cells"])
                         if saved_cells.shape != (len(expected), 3, 3):
                             raise ValueError("path-integral NPT checkpoint cell history disagrees with samples")
-                        from ..barostat import validate_bzp_snapshot
+                        from ..engine.barostat import validate_bzp_snapshot
                         for cell in saved_cells:
                             validate_bzp_snapshot({"method": "bzp", "cell": cell, "momentum": 0.0}, system.cell)
                         cells = list(saved_cells)
@@ -327,7 +323,7 @@ def run_path_integral(config, system, output):
                     positions=np.asarray(positions).reshape(-1, config["beads"], system.natoms, 3),
                     potential=np.asarray(values), sample_steps=np.asarray(steps, dtype=np.int64), **extra)
 
-            from ..barostat import _copy_rng_state, _copy_stats
+            from ..engine.barostat import copy_rng_state as _copy_rng_state, copy_barostat_stats as _copy_stats
             save()
             while elapsed < total:
                 before, rng = state.copy(), _copy_rng_state(dynamics.rng)
@@ -396,7 +392,7 @@ def run_path_integral(config, system, output):
                 summary["estimators"] = {key: float(np.mean([row[key] for row in estimator_values]))
                                          for key in estimator_values[0]}
                 if len(estimator_values) >= 2:
-                    from ..suzuki_chin import suzuki_chin_thermodynamics
+                    from ..engine.suzuki_chin import suzuki_chin_thermodynamics
                     series = {key: np.array([row[key] for row in estimator_values])
                               for key in estimator_values[0]}
                     kwargs = {} if piston is None else {
@@ -406,7 +402,7 @@ def run_path_integral(config, system, output):
                     summary["barostat"] = piston.snapshot()
                     summary["mean_volume_bohr3"] = float(np.mean(np.abs(np.linalg.det(cells))))
             elif method in EXCHANGE_METHODS:
-                from ..quantum_statistics import exchange_thermodynamics
+                from ..engine.quantum_statistics import exchange_thermodynamics
                 summary["thermodynamics"] = exchange_thermodynamics(
                     estimator_values, **_exchange_statistics_options(config["path_integral"]))
                 if method == "fermionic":
@@ -423,10 +419,20 @@ def run_path_integral(config, system, output):
                         "cell_bohr": action.cell.tolist(),
                         "kernels": copy.deepcopy(action.metadata["winding_kernels"]),
                     }
-            summaries.append(summary)
         finally:
             if callable(getattr(physical, "close", None)):
                 physical.close()
+        return summary, action
+
+
+def run_path_integral(config, system, output):
+    method, options = resolve_path_integral(config, system)
+    output = Path(output)
+    summaries = []
+    action = None
+    for replica in range(options["replicas"]):
+        summary, action = _run_path_integral_replica(replica, config, system, output, method, options)
+        summaries.append(summary)
     return {"task": "pimd", "method": method, "equilibrium_only": True,
         "trajectory_storage": "memory", "status": "complete",
         "replicas": summaries, "samples": sum(x["samples"] for x in summaries),
@@ -463,3 +469,7 @@ def run_path_integral(config, system, output):
             ["potential energy only; not a total-energy or heat-capacity estimator",
              "sampling, time-step and bead/projection convergence must be established separately",
              "no real-time, pressure or permutation-resolved particle estimator"])}
+
+
+make_path_integral_action = _action
+make_path_integral_barostat = _make_barostat

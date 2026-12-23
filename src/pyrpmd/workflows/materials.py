@@ -15,23 +15,23 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
-from ..warm_start import initial_ring
+from ..workflows.warm_start import initial_ring
 
-from ..block_propagation import NotNative, PropagationError
-from ..momentum_refresh import plan_refresh
-from ..sampling_block import propagate_sampling_block, _eligibility as _sampling_eligibility
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..constants import FS_TO_AU
-from ..dynamics import Dynamics, State
+from ..engine.block_propagation import NotNative, PropagationError
+from ..engine.momentum_refresh import plan_refresh
+from ..engine.sampling_block import propagate_sampling_block, sampling_eligibility as _sampling_eligibility
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..core.constants import FS_TO_AU
+from ..engine.dynamics import Dynamics, State
 from ..parallel import make_task_potential, root_call
 from ..potentials.base import evaluate_checked
 from ..potentials.cache import StepEvaluationCache
-from ..propagation import NativeUnavailableError, loop_options
-from ..trajectory import TrajectoryStream, _descriptor, _walk_reverse, materialize_stream
-from ..trajectory_batch import (
+from ..engine.propagation import NativeUnavailableError, loop_options
+from ..core.trajectory import TrajectoryStream, descriptor as trajectory_descriptor, materialize_stream, walk_reverse
+from ..engine.trajectory_batch import (
     make_trajectory_potential, map_trajectory_tasks, trajectory_batch_size,
 )
-from ..units import parse_quantity
+from ..core.units import parse_quantity
 from .common import _fingerprint, checked_integer, write_json
 from .pimd import OBSERVABLE_NAMES, select_engine
 from .sampling import AndersenSchedule
@@ -77,8 +77,11 @@ def _resolve_legacy_materials(config, system, *, handoff_frame=True):
     native diffusion route records only steps after the handoff, so its
     planned frame count is one smaller and lag/fit checks must use that.
     """
-    from ..electronic_friction import validate_electronic_friction
-    friction_spec = validate_electronic_friction(config, system)
+    if "electronic_friction" in config:
+        from ..engine.electronic_friction import validate_electronic_friction
+        friction_spec = validate_electronic_friction(config, system)
+    else:
+        friction_spec = None
     if not np.any(system.mobile_mask):
         raise ValueError("pimd/diffusion require at least one mobile atom")
     task = config.get("task")
@@ -351,7 +354,7 @@ def _trajectory_schema(system, options):
 
 def _check_fixed_state(state, system):
     if system.bond_constraints:
-        from ..bond_constraints import BondConstraints
+        from ..engine.bond_constraints import BondConstraints
         BondConstraints(system.masses, system.bond_constraints,
                         cell=system.cell, pbc=system.pbc).check(state.q, state.p)
     if system.fixed_atoms:
@@ -440,16 +443,16 @@ def _read_stream(config, system, output, replica, options=None, *, materialize=T
         if (result["barostat"] is None) != (options["barostat"] is None):
             raise ValueError("materials checkpoint is missing or has unexpected barostat state")
         if result["barostat"] is not None:
-            from ..barostat import validate_bzp_snapshot
+            from ..engine.barostat import validate_bzp_snapshot
             result["barostat"] = validate_bzp_snapshot(result["barostat"], system.cell)
         if kind == STREAM_CHECKPOINT_KIND:
             descriptor = json.loads(str(saved["trajectory"]))
             if not isinstance(descriptor, dict) or descriptor.get("schema") != schema:
                 raise ValueError("materials trajectory schema disagrees with system")
-            descriptor = _descriptor(descriptor)
+            descriptor = trajectory_descriptor(descriptor)
             result.update(trajectory=descriptor, trajectory_directory=str(_stream_directory(output, replica)))
             chunks = ((metadata["start"], metadata["stop"], arrays)
-                      for _, metadata, arrays in _walk_reverse(result["trajectory_directory"], descriptor))
+                      for _, metadata, arrays in walk_reverse(result["trajectory_directory"], descriptor))
             count = descriptor["frames"]
         else:
             arrays = {name: saved[name] for name in schema}
@@ -522,55 +525,49 @@ def _active_learning_directory(config, output, replica):
     return directory / f"replica_{replica:04d}"
 
 
-def _sample_replica(task):
-    config, system, output, replica = task["config"], task["system"], task["output"], task["replica"]
-    options = resolve_materials(config, system)
-    materialize = task.get("materialize", True)
-    checkpoint = _checkpoint_path(output, replica)
-    schema = _trajectory_schema(system, options)
-    saved = _read_stream(config, system, output, replica, options, materialize=False) if checkpoint.exists() else None
-    if saved is not None and saved["complete"]:
-        if saved["storage"] == options["storage"]:
-            return _read_stream(config, system, output, replica, options, materialize=materialize) if materialize else saved
-        # The same offline migration serves completed and interrupted runs.
-        from ..pimd_checkpoint import migrate_legacy_checkpoint
+def _setup_replica_runtime(task, options, schema, checkpoint, saved):
+    from ..engine.barostat import BZPBarostat
 
-        migrate_legacy_checkpoint(config, system, output, replica, storage=options["storage"])
-        return _read_stream(config, system, output, replica, options, materialize=materialize)
+    config, system, output, replica = task["config"], task["system"], task["output"], task["replica"]
     provider = StepEvaluationCache(make_trajectory_potential(task, factory=make_task_potential))
     friction_provider = None
     try:
         monitor = None
         if "active_learning" in config:
+            from ..core.io import fingerprint, referenced_files
             from ..potentials.lifecycle import ActiveLearningMonitor, active_learning_options
-            from ..io import referenced_files, fingerprint
+
             model_identity = fingerprint({"potential": config["potential"], "files": referenced_files(config)}, system)
-            monitor = ActiveLearningMonitor(provider, _active_learning_directory(config, output, replica),
-                model_identity=model_identity, **active_learning_options(config))
+            monitor = ActiveLearningMonitor(
+                provider, _active_learning_directory(config, output, replica),
+                model_identity=model_identity, **active_learning_options(config),
+            )
             if saved is not None and monitor.identity != saved["active_learning"]["identity"]:
                 raise ValueError("active-learning model files changed since the checkpoint")
         rng = np.random.default_rng(np.random.SeedSequence([int(config.get("seed", 0)), 1301, replica]))
-        kwargs = dict(seed=rng, native=config.get("native", config.get("dynamics", {}).get("native", True)),
-                      threads=config.get("parallel", {}).get("threads_per_rank", 1), **loop_options(config))
+        kwargs = dict(
+            seed=rng,
+            native=config.get("native", config.get("dynamics", {}).get("native", True)),
+            threads=config.get("parallel", {}).get("threads_per_rank", 1),
+            **loop_options(config),
+        )
         if system.fixed_atoms:
             kwargs.update(fixed_atoms=system.fixed_atoms, fixed_positions=system.geometry)
         if system.bond_constraints:
-            kwargs.update(bond_constraints=system.bond_constraints,
-                          constraint_cell=system.cell, constraint_pbc=system.pbc)
+            kwargs.update(bond_constraints=system.bond_constraints, constraint_cell=system.cell, constraint_pbc=system.pbc)
         sampling = Dynamics(provider, system.masses, config["beta"], config["beads"], options["sample_dt"], **kwargs)
         if options["electronic_friction"] is not None:
-            from ..electronic_friction import (
-                ElectronicFrictionDynamics,
-                make_electronic_friction,
-            )
+            from ..engine.electronic_friction import ElectronicFrictionDynamics, make_electronic_friction
+
             friction_provider = make_electronic_friction(config, system)
             production = ElectronicFrictionDynamics(
                 provider, system.masses, config["beta"], config["beads"], options["production_dt"],
-                friction_provider, **kwargs)
+                friction_provider, **kwargs,
+            )
         else:
             production = sampling if config["task"] == "pimd" else Dynamics(
-                provider, system.masses, config["beta"], config["beads"], options["production_dt"], **kwargs)
-        from ..barostat import BZPBarostat, _copy_rng_state, _copy_stats
+                provider, system.masses, config["beta"], config["beads"], options["production_dt"], **kwargs,
+            )
         piston = None
         if options["barostat"] is not None:
             piston = BZPBarostat(
@@ -581,10 +578,12 @@ def _sample_replica(task):
         records = {name: [] for name in schema}
         writer = None
         if options["storage"] == "stream":
-            writer = TrajectoryStream(_stream_directory(output, replica), schema=schema,
+            writer = TrajectoryStream(
+                _stream_directory(output, replica), schema=schema,
                 chunk_frames=options["chunk_frames"],
                 descriptor=saved["trajectory"] if saved is not None and saved["storage"] == "stream" else None,
-                validate=False)
+                validate=False,
+            )
         last_saved = None
         if saved is not None:
             state, elapsed = saved["state"], saved["elapsed"]
@@ -605,7 +604,6 @@ def _sample_replica(task):
                 del arrays
             if saved["storage"] == options["storage"]:
                 last_saved = (elapsed, saved["frames"])
-            del saved
         else:
             q = initial_ring(config, system)
             if system.bond_constraints:
@@ -614,379 +612,450 @@ def _sample_replica(task):
                 state.p[:] = sampling.sample_momenta(state.q)
             else:
                 state = State(q, sampling.sample_momenta())
-
-        def frame_count():
-            return writer.frames if writer is not None else len(records["sample_steps"])
-
-        def save():
-            nonlocal last_saved
-            version = (elapsed, frame_count())
-            if version == last_saved:
-                return
-            arrays = dict(fingerprint=_identity(config, system, replica), elapsed=elapsed,
-                          q=state.q, p=state.p, step=state.step, time=state.time,
-                          rng=json.dumps(rng.bit_generator.state),
-                          propagation=json.dumps({"sampling": sampling.propagation_stats,
-                              "production": production.propagation_stats if production is not sampling else None}))
-            if piston is not None:
-                arrays["barostat"] = json.dumps(piston.snapshot())
-            if monitor is not None:
-                arrays["active_learning"] = json.dumps({"identity": monitor.identity,
-                                                        "model_identity": monitor.model_identity})
-            if writer is not None:
-                # Chunks are durable before the atomic state+prefix commit.
-                # A crash here leaves harmless orphan chunks, never extra frames.
-                arrays["trajectory"] = json.dumps(writer.prepare_commit())
-                kind = STREAM_CHECKPOINT_KIND
-            else:
-                arrays.update({name: np.asarray(records[name], dtype=spec["dtype"]).reshape(-1, *spec["shape"])
-                               for name, spec in schema.items()})
-                kind = CHECKPOINT_KIND
-            atomic_savez(checkpoint, kind=kind, **arrays)
-            last_saved = version
-
-        def observe():
-            args = (state, provider, system.masses, config["beta"])
-            if system.bond_constraints:
-                values, radius = constrained_observables(*args)
-            else:
-                values, radius = (quantum_observables(*args, mobile_mask=system.mobile_mask)
-                                  if system.fixed_atoms else quantum_observables(*args))
-            record = dict(sample_steps=state.step, positions=state.q.mean(axis=0),
-                          velocities=state.p.mean(axis=0) / system.masses[:, None],
-                          observables=values, radii_gyration_squared=radius)
-            if system.fixed_atoms:
-                record["positions"][list(system.fixed_atoms)] = system.geometry[list(system.fixed_atoms)]
-            if piston is not None:
-                record.update(cells=piston.cell, pressures=piston.pressure(state), volumes=piston.volume)
-            return record
-
-        def append_record(record):
-            if writer is not None:
-                writer.append(record)
-            else:
-                for name, value in record.items():
-                    records[name].append(np.array(value, copy=True))
-
-        if elapsed == options["neq"] == 0 and frame_count() == 0:
-            try:
-                append_record(observe())
-            except BaseException:
-                save()
-                raise
-        save()
-        total = options["neq"] + options["nprod"]
-        fused_production = None
-
-        def production_block():
-            """Advance NVE or native centroid-friction production to its next event.
-
-            A block never crosses a saved sample, a checkpoint or the end of
-            the run, and never exceeds dynamics.block_steps (nor the 4096-step
-            propagate_block limit). Energy is checked at the block's initial
-            state and after every step, as the single-step path did. A failed
-            step leaves the valid prefix committed, which is the state the
-            single-step loop would have saved. A failed observation discards
-            only the final step, again matching the single-step loop.
-            """
-            nonlocal state, elapsed
-            neq, interval, every = options["neq"], options["interval"], options["checkpoint_steps"]
-            count = min(production.block_steps, 4096, total - elapsed,
-                        interval - (elapsed - neq) % interval, every - elapsed % every)
-            start, start_elapsed = state.copy(), elapsed
-            old_stats = copy.deepcopy(production.propagation_stats)
-            old_rng = copy.deepcopy(rng.bit_generator.state) if friction_provider is not None else None
-            try:
-                block = production.propagate_block(
-                    state, count, observe=np.zeros(count, dtype=bool), record_energy=False,
-                    check_energy=True, record_previous=True, raise_on_error=False)
-                if block.error is not None:
-                    # No observation lies inside a block: commit the prefix.
-                    elapsed += block.completed
-                    raise PropagationError(block)
-                prospective = elapsed + count
-                record = (prospective - neq) % interval == 0
-                try:
-                    with provider.step():
-                        observation = observe() if record else None
-                    if record:
-                        append_record(observation)
-                except BaseException:
-                    state.q[:], state.p[:] = block.previous_q, block.previous_p
-                    state.step, state.time = block.previous_step, block.previous_time
-                    if friction_provider is not None:
-                        rng.bit_generator.state = block.previous_rng_state
-                    production.propagation_stats = copy.deepcopy(old_stats)
-                    stats = production.propagation_stats
-                    stats[block.backend + "_steps"] += count - 1
-                    if block.fallback_reason:
-                        reasons = stats["fallback_reasons"]
-                        reasons[block.fallback_reason] = reasons.get(block.fallback_reason, 0) + count - 1
-                    elapsed += count - 1
-                    raise
-                elapsed = prospective
-            except BaseException:
-                # Nothing committed (including an asynchronous interrupt that
-                # lands between the native return and the commit above):
-                # restore one consistent block start.
-                if elapsed == start_elapsed:
-                    state = start
-                    production.propagation_stats = old_stats
-                    if old_rng is not None:
-                        rng.bit_generator.state = old_rng
-                raise
-
-        fused_sampling = None
-        fused_pile = None
-        andersen_schedule = AndersenSchedule(options["andersen_interval"], "fixed")
-
-        def _block_count():
-            neq, sample_interval = options["neq"], options["interval"]
-            checkpoint_steps = options["checkpoint_steps"]
-            total = options["neq"] + options["nprod"]
-            limits = [sampling.block_steps, 4096, total - elapsed,
-                      checkpoint_steps - (elapsed % checkpoint_steps)]
-            if options["thermostat"] == "andersen":
-                limits.append(andersen_schedule.steps_until_collision(elapsed))
-            if elapsed < neq:
-                distance = neq - elapsed
-                # The handoff endpoint is also the first saved production
-                # frame.  Keep the endpoint in this transaction, and observe
-                # it after the native block commits.  There are no earlier
-                # observation events inside an equilibration block.
-                limits.append(distance)
-            else:
-                distance = sample_interval - ((elapsed - neq) % sample_interval)
-                limits.append(distance)
-            return min(int(value) for value in limits if value > 0)
-
-        def _restore_refresh_prefix(plan, count):
-            rng.bit_generator.state = copy.deepcopy(plan.rng_state)
-            if plan.schedule_state is not None:
-                andersen_schedule.next_collision_step = int(plan.schedule_state)
-            for index in range(int(count)):
-                sampling.sample_momenta()
-                andersen_schedule.refreshed(plan.start_step + int(plan.offsets[index]), rng)
-
-        def sampling_block():
-            """Advance an Andersen block across all due refreshes."""
-            nonlocal state, elapsed
-            count = _block_count()
-            start, start_elapsed = state.copy(), elapsed
-            old_rng = _copy_rng_state(rng)
-            old_stats = _copy_stats(sampling.propagation_stats)
-            plan = plan_refresh(sampling, andersen_schedule, state.step, count)
-            try:
-                with provider.step():
-                    block = sampling.propagate_block(
-                        state, count, observe=np.zeros(count, dtype=bool),
-                        record_energy=False, check_energy=True,
-                        raise_on_error=False, refresh=plan,
-                    )
-                    if block.error is not None:
-                        elapsed += block.completed
-                        if not block.completed:
-                            state = start
-                            rng.bit_generator.state = old_rng
-                            sampling.propagation_stats = old_stats
-                        raise PropagationError(block)
-                    prospective = elapsed + block.completed
-                    record = (prospective >= options["neq"]
-                              and (prospective - options["neq"]) % options["interval"] == 0)
-                    try:
-                        observation = observe() if record else None
-                        if record:
-                            append_record(observation)
-                    except BaseException:
-                        if block.completed != 1:
-                            raise
-                        state = start
-                        elapsed = start_elapsed
-                        sampling.propagation_stats = _copy_stats(old_stats)
-                        _restore_refresh_prefix(plan, 0)
-                        raise
-                    elapsed = prospective
-            except BaseException:
-                # A failed refresh or first propagation step has no committed
-                # prefix and must restore the complete transaction, including
-                # the RNG state consumed by the refresh.
-                if elapsed == start_elapsed:
-                    state = start
-                    rng.bit_generator.state = old_rng
-                    sampling.propagation_stats = old_stats
-                raise
-
-        def pile_sampling_block():
-            """Advance a native or FSAL-Python PILE-L block to a record/checkpoint boundary."""
-            nonlocal state, elapsed
-            count = _block_count()
-            start, start_elapsed = state.copy(), elapsed
-            old_rng = _copy_rng_state(rng)
-            old_stats = _copy_stats(sampling.propagation_stats)
-            try:
-                with provider.step():
-                    block = propagate_sampling_block(
-                        sampling, state, count, thermostat="pile-l",
-                        method=options["sampling_method"],
-                        gamma_centroid=options["gamma_centroid"],
-                        observe=np.zeros(count, dtype=bool), record_energy=False,
-                        check_energy=True, raise_on_error=False,
-                    )
-                    if block.error is not None:
-                        elapsed += block.completed
-                        if not block.completed:
-                            state = start
-                            rng.bit_generator.state = old_rng
-                            sampling.propagation_stats = old_stats
-                        raise PropagationError(block)
-                    prospective = elapsed + block.completed
-                    record = (prospective >= options["neq"]
-                              and (prospective - options["neq"]) % options["interval"] == 0)
-                    if record:
-                        try:
-                            append_record(observe())
-                        except BaseException:
-                            state = start
-                            elapsed = start_elapsed
-                            rng.bit_generator.state = old_rng
-                            sampling.propagation_stats = old_stats
-                            raise
-                    elapsed = prospective
-            except BaseException:
-                if elapsed == start_elapsed:
-                    state = start
-                    rng.bit_generator.state = old_rng
-                    sampling.propagation_stats = old_stats
-                raise
-
-        while elapsed < total:
-            is_sampling = config["task"] == "pimd" or elapsed < options["neq"]
-            dynamics = sampling if is_sampling else production
-            if is_sampling and options["thermostat"] == "andersen" and fused_sampling is None:
-                # NP1 supplies the historical NumPy refreshes as a pre-drawn
-                # plan for the deterministic native block (including periodic fixed cells).
-                try:
-                    fused_sampling = (
-                        piston is None and monitor is None
-                        and type(sampling) is Dynamics and not sampling.plan.active
-                        and getattr(sampling.integrator._native, "BLOCK_ENERGY_CHECK_API", 0) >= 1
-                        and getattr(sampling.integrator._native, "MOMENTUM_REFRESH_API", 0) >= 1
-                        and sampling.can_fuse())
-                except NativeUnavailableError:
-                    fused_sampling = False
-            if is_sampling and options["thermostat"] == "pile-l" and fused_pile is None:
-                expected_method = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
-                matching_method = (
-                    expected_method is not None
-                    and options["sampling_method"] in (None, expected_method)
-                )
-                native_pile = False
-                if (piston is None and monitor is None and matching_method
-                        and type(sampling) is Dynamics and not sampling.plan.active):
-                    try:
-                        native_pile = _sampling_eligibility(sampling, None, None) is not None
-                    except (NativeUnavailableError, NotNative, ValueError, TypeError):
-                        native_pile = False
-                fsal_python_pile = (
-                    not native_pile
-                    and piston is None and monitor is None and matching_method
-                    and sampling.loop_backend == "auto"
-                    and not system.bond_constraints
-                    and type(sampling) is Dynamics and not sampling.plan.active
-                    and Dynamics.sample_step is _ORIG_SAMPLE_STEP
-                    and "sample_step" not in sampling.__dict__
-                )
-                fused_pile = native_pile or fsal_python_pile
-            if is_sampling and ((options["thermostat"] == "andersen" and fused_sampling)
-                                or (options["thermostat"] == "pile-l" and fused_pile)):
-                try:
-                    (sampling_block if options["thermostat"] == "andersen" else pile_sampling_block)()
-                except BaseException:
-                    save()
-                    raise
-                if (config["task"] == "diffusion" and elapsed == options["neq"]
-                        and options["thermostat"] == "pile-l"):
-                    expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
-                    if options["sampling_method"] != expected:
-                        state.p[:] = sampling.sample_momenta()
-                if elapsed % options["checkpoint_steps"] == 0:
-                    save()
-                continue
-            if not is_sampling and fused_production is None:
-                # Native NVE or constant diagonal centroid-friction blocks.
-                # Strict native mode raises here instead of falling back.
-                try:
-                    fused_production = (
-                        piston is None and monitor is None
-                        and (type(production) is Dynamics or friction_provider is not None)
-                        and not production.plan.active and production.can_fuse())
-                except BaseException:
-                    save()
-                    raise
-            if not is_sampling and fused_production:
-                try:
-                    production_block()
-                except BaseException:
-                    save()
-                    raise
-                if elapsed % options["checkpoint_steps"] == 0:
-                    save()
-                continue
-            old_state = state.copy()
-            old_rng = _copy_rng_state(rng)
-            old_stats = _copy_stats(dynamics.propagation_stats)
-            old_piston = piston.snapshot() if piston is not None else None
-            try:
-                with provider.step():
-                    if piston is not None:
-                        piston.step(state, dynamics, thermostat=options["thermostat"],
-                                    gamma_centroid=options["gamma_centroid"],
-                                    andersen_interval=options["andersen_interval"],
-                                    method=options["sampling_method"] if options["thermostat"] == "pile-l" else None)
-                    elif is_sampling and options["thermostat"] == "pile-l":
-                        dynamics.sample_step(state, gamma_centroid=options["gamma_centroid"],
-                                             method=options["sampling_method"])
-                        dynamics._record_python_steps(1)
-                        reasons = dynamics.propagation_stats["fallback_reasons"]
-                        reason = "PILE-L sampling uses Python/NumPy"
-                        reasons[reason] = reasons.get(reason, 0) + 1
-                    else:
-                        if is_sampling and state.step % options["andersen_interval"] == 0:
-                            state.p[:] = (dynamics.sample_momenta(state.q) if system.bond_constraints
-                                          else dynamics.sample_momenta())
-                        dynamics.propagate(state, 1, record_centroids=False)
-                    prospective = elapsed + 1
-                    expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
-                    if (config["task"] == "diffusion" and prospective == options["neq"]
-                            and options["thermostat"] == "pile-l" and options["sampling_method"] != expected):
-                        state.p[:] = sampling.sample_momenta()
-                    record = prospective >= options["neq"] and (prospective - options["neq"]) % options["interval"] == 0
-                    observation = observe() if record else None
-                    if monitor is not None:
-                        monitor.observe(state.q, step=state.step, time=state.time)
-                if record:
-                    append_record(observation)
-            except BaseException:
-                state = old_state
-                rng.bit_generator.state = old_rng
-                dynamics.propagation_stats = old_stats
-                if piston is not None:
-                    piston.restore(old_piston)
-                save()
-                raise
-            elapsed = prospective
-            if elapsed % options["checkpoint_steps"] == 0:
-                save()
-        save()
-        return _read_stream(config, system, output, replica, options, materialize=materialize)
-    finally:
+        return {
+            "config": config, "system": system, "output": output, "replica": replica,
+            "options": options, "schema": schema, "checkpoint": checkpoint,
+            "provider": provider, "friction_provider": friction_provider,
+            "monitor": monitor, "rng": rng, "sampling": sampling, "production": production,
+            "piston": piston, "elapsed": elapsed, "records": records, "writer": writer,
+            "last_saved": last_saved, "state": state,
+            "andersen_schedule": AndersenSchedule(options["andersen_interval"], "fixed"),
+        }
+    except BaseException:
         try:
             if callable(getattr(friction_provider, "close", None)):
                 friction_provider.close()
         finally:
             if callable(getattr(provider, "close", None)):
                 provider.close()
+        raise
 
+
+def _replica_frame_count(ctx):
+    return ctx["writer"].frames if ctx["writer"] is not None else len(ctx["records"]["sample_steps"])
+
+
+def _save_replica_checkpoint(ctx):
+    version = (ctx["elapsed"], _replica_frame_count(ctx))
+    if version == ctx["last_saved"]:
+        return
+    st = ctx["state"]
+    sampling, production = ctx["sampling"], ctx["production"]
+    arrays = dict(
+        fingerprint=_identity(ctx["config"], ctx["system"], ctx["replica"]),
+        elapsed=ctx["elapsed"],
+        q=st.q, p=st.p, step=st.step, time=st.time,
+        rng=json.dumps(ctx["rng"].bit_generator.state),
+        propagation=json.dumps({
+            "sampling": sampling.propagation_stats,
+            "production": production.propagation_stats if production is not sampling else None,
+        }),
+    )
+    if ctx["piston"] is not None:
+        arrays["barostat"] = json.dumps(ctx["piston"].snapshot())
+    if ctx["monitor"] is not None:
+        arrays["active_learning"] = json.dumps({
+            "identity": ctx["monitor"].identity,
+            "model_identity": ctx["monitor"].model_identity,
+        })
+    writer = ctx["writer"]
+    if writer is not None:
+        arrays["trajectory"] = json.dumps(writer.prepare_commit())
+        kind = STREAM_CHECKPOINT_KIND
+    else:
+        arrays.update({
+            name: np.asarray(ctx["records"][name], dtype=spec["dtype"]).reshape(-1, *spec["shape"])
+            for name, spec in ctx["schema"].items()
+        })
+        kind = CHECKPOINT_KIND
+    atomic_savez(ctx["checkpoint"], kind=kind, **arrays)
+    ctx["last_saved"] = version
+
+
+def _observe_replica(ctx):
+    st, system, provider = ctx["state"], ctx["system"], ctx["provider"]
+    args = (st, provider, system.masses, ctx["config"]["beta"])
+    if system.bond_constraints:
+        values, radius = constrained_observables(*args)
+    else:
+        values, radius = (
+            quantum_observables(*args, mobile_mask=system.mobile_mask)
+            if system.fixed_atoms
+            else quantum_observables(*args)
+        )
+    record = dict(
+        sample_steps=st.step, positions=st.q.mean(axis=0),
+        velocities=st.p.mean(axis=0) / system.masses[:, None],
+        observables=values, radii_gyration_squared=radius,
+    )
+    if system.fixed_atoms:
+        record["positions"][list(system.fixed_atoms)] = system.geometry[list(system.fixed_atoms)]
+    if ctx["piston"] is not None:
+        record.update(cells=ctx["piston"].cell, pressures=ctx["piston"].pressure(st), volumes=ctx["piston"].volume)
+    return record
+
+
+def _append_replica_record(ctx, record):
+    if ctx["writer"] is not None:
+        ctx["writer"].append(record)
+    else:
+        for name, value in record.items():
+            ctx["records"][name].append(np.array(value, copy=True))
+
+
+def _replica_block_count(ctx):
+    options = ctx["options"]
+    neq, sample_interval, checkpoint_steps = options["neq"], options["interval"], options["checkpoint_steps"]
+    total = neq + options["nprod"]
+    elapsed = ctx["elapsed"]
+    limits = [
+        ctx["sampling"].block_steps, 4096, total - elapsed,
+        checkpoint_steps - (elapsed % checkpoint_steps),
+    ]
+    if options["thermostat"] == "andersen":
+        limits.append(ctx["andersen_schedule"].steps_until_collision(elapsed))
+    if elapsed < neq:
+        limits.append(neq - elapsed)
+    else:
+        limits.append(sample_interval - ((elapsed - neq) % sample_interval))
+    return min(int(value) for value in limits if value > 0)
+
+
+def _restore_replica_refresh_prefix(ctx, plan, count):
+    ctx["rng"].bit_generator.state = copy.deepcopy(plan.rng_state)
+    schedule = ctx["andersen_schedule"]
+    if plan.schedule_state is not None:
+        schedule.next_collision_step = int(plan.schedule_state)
+    for index in range(int(count)):
+        ctx["sampling"].sample_momenta()
+        schedule.refreshed(plan.start_step + int(plan.offsets[index]), ctx["rng"])
+
+
+def _run_replica_production_block(ctx):
+    options = ctx["options"]
+    neq, interval, every = options["neq"], options["interval"], options["checkpoint_steps"]
+    total = neq + options["nprod"]
+    production, state, elapsed, rng = ctx["production"], ctx["state"], ctx["elapsed"], ctx["rng"]
+    count = min(
+        production.block_steps, 4096, total - elapsed,
+        interval - (elapsed - neq) % interval, every - elapsed % every,
+    )
+    start, start_elapsed = state.copy(), elapsed
+    old_stats = copy.deepcopy(production.propagation_stats)
+    old_rng = copy.deepcopy(rng.bit_generator.state) if ctx["friction_provider"] is not None else None
+    try:
+        block = production.propagate_block(
+            state, count, observe=np.zeros(count, dtype=bool), record_energy=False,
+            check_energy=True, record_previous=True, raise_on_error=False,
+        )
+        if block.error is not None:
+            ctx["elapsed"] += block.completed
+            raise PropagationError(block)
+        prospective = ctx["elapsed"] + count
+        record = (prospective - neq) % interval == 0
+        try:
+            with ctx["provider"].step():
+                observation = _observe_replica(ctx) if record else None
+            if record:
+                _append_replica_record(ctx, observation)
+        except BaseException:
+            state.q[:], state.p[:] = block.previous_q, block.previous_p
+            state.step, state.time = block.previous_step, block.previous_time
+            if ctx["friction_provider"] is not None:
+                rng.bit_generator.state = block.previous_rng_state
+            production.propagation_stats = copy.deepcopy(old_stats)
+            stats = production.propagation_stats
+            stats[block.backend + "_steps"] += count - 1
+            if block.fallback_reason:
+                reasons = stats["fallback_reasons"]
+                reasons[block.fallback_reason] = reasons.get(block.fallback_reason, 0) + count - 1
+            ctx["elapsed"] += count - 1
+            raise
+        ctx["elapsed"] = prospective
+    except BaseException:
+        if ctx["elapsed"] == start_elapsed:
+            ctx["state"] = start
+            production.propagation_stats = old_stats
+            if old_rng is not None:
+                rng.bit_generator.state = old_rng
+        raise
+
+
+def _run_replica_andersen_block(ctx, copy_rng_state, copy_stats):
+    options, sampling, state, rng = ctx["options"], ctx["sampling"], ctx["state"], ctx["rng"]
+    count = _replica_block_count(ctx)
+    start, start_elapsed = state.copy(), ctx["elapsed"]
+    old_rng = copy_rng_state(rng)
+    old_stats = copy_stats(sampling.propagation_stats)
+    plan = plan_refresh(sampling, ctx["andersen_schedule"], state.step, count)
+    try:
+        with ctx["provider"].step():
+            block = sampling.propagate_block(
+                state, count, observe=np.zeros(count, dtype=bool),
+                record_energy=False, check_energy=True, raise_on_error=False, refresh=plan,
+            )
+            if block.error is not None:
+                ctx["elapsed"] += block.completed
+                if not block.completed:
+                    ctx["state"] = start
+                    rng.bit_generator.state = old_rng
+                    sampling.propagation_stats = old_stats
+                raise PropagationError(block)
+            prospective = ctx["elapsed"] + block.completed
+            record = (
+                prospective >= options["neq"]
+                and (prospective - options["neq"]) % options["interval"] == 0
+            )
+            try:
+                observation = _observe_replica(ctx) if record else None
+                if record:
+                    _append_replica_record(ctx, observation)
+            except BaseException:
+                if block.completed != 1:
+                    raise
+                ctx["state"] = start
+                ctx["elapsed"] = start_elapsed
+                sampling.propagation_stats = copy_stats(old_stats)
+                _restore_replica_refresh_prefix(ctx, plan, 0)
+                raise
+            ctx["elapsed"] = prospective
+    except BaseException:
+        if ctx["elapsed"] == start_elapsed:
+            ctx["state"] = start
+            rng.bit_generator.state = old_rng
+            sampling.propagation_stats = old_stats
+        raise
+
+
+def _run_replica_pile_block(ctx, copy_rng_state, copy_stats):
+    options, sampling, state, rng = ctx["options"], ctx["sampling"], ctx["state"], ctx["rng"]
+    count = _replica_block_count(ctx)
+    start, start_elapsed = state.copy(), ctx["elapsed"]
+    old_rng = copy_rng_state(rng)
+    old_stats = copy_stats(sampling.propagation_stats)
+    try:
+        with ctx["provider"].step():
+            block = propagate_sampling_block(
+                sampling, state, count, thermostat="pile-l",
+                method=options["sampling_method"], gamma_centroid=options["gamma_centroid"],
+                observe=np.zeros(count, dtype=bool), record_energy=False,
+                check_energy=True, raise_on_error=False,
+            )
+            if block.error is not None:
+                ctx["elapsed"] += block.completed
+                if not block.completed:
+                    ctx["state"] = start
+                    rng.bit_generator.state = old_rng
+                    sampling.propagation_stats = old_stats
+                raise PropagationError(block)
+            prospective = ctx["elapsed"] + block.completed
+            record = (
+                prospective >= options["neq"]
+                and (prospective - options["neq"]) % options["interval"] == 0
+            )
+            if record:
+                try:
+                    _append_replica_record(ctx, _observe_replica(ctx))
+                except BaseException:
+                    ctx["state"] = start
+                    ctx["elapsed"] = start_elapsed
+                    rng.bit_generator.state = old_rng
+                    sampling.propagation_stats = old_stats
+                    raise
+            ctx["elapsed"] = prospective
+    except BaseException:
+        if ctx["elapsed"] == start_elapsed:
+            ctx["state"] = start
+            rng.bit_generator.state = old_rng
+            sampling.propagation_stats = old_stats
+        raise
+
+
+def _replica_pile_eligible(ctx):
+    options, sampling, piston, monitor, system = (
+        ctx["options"], ctx["sampling"], ctx["piston"], ctx["monitor"], ctx["system"],
+    )
+    expected_method = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
+    matching_method = expected_method is not None and options["sampling_method"] in (None, expected_method)
+    native_pile = False
+    if (
+        piston is None and monitor is None and matching_method
+        and type(sampling) is Dynamics and not sampling.plan.active
+    ):
+        try:
+            native_pile = _sampling_eligibility(sampling, None, None) is not None
+        except (NativeUnavailableError, NotNative, ValueError, TypeError):
+            native_pile = False
+    fsal_python_pile = (
+        not native_pile
+        and piston is None and monitor is None and matching_method
+        and sampling.loop_backend == "auto" and not system.bond_constraints
+        and type(sampling) is Dynamics and not sampling.plan.active
+        and Dynamics.sample_step is _ORIG_SAMPLE_STEP
+        and "sample_step" not in sampling.__dict__
+    )
+    return native_pile or fsal_python_pile
+
+
+def _sample_replica(task):
+    config, system, output, replica = task["config"], task["system"], task["output"], task["replica"]
+    options = resolve_materials(config, system)
+    materialize = task.get("materialize", True)
+    checkpoint = _checkpoint_path(output, replica)
+    schema = _trajectory_schema(system, options)
+    saved = _read_stream(config, system, output, replica, options, materialize=False) if checkpoint.exists() else None
+    if saved is not None and saved["complete"]:
+        if saved["storage"] == options["storage"]:
+            return _read_stream(config, system, output, replica, options, materialize=materialize) if materialize else saved
+
+        migrate_legacy_checkpoint(config, system, output, replica, storage=options["storage"])
+        return _read_stream(config, system, output, replica, options, materialize=materialize)
+
+    from ..engine.barostat import copy_rng_state as _copy_rng_state, copy_barostat_stats as _copy_stats
+
+    ctx = _setup_replica_runtime(task, options, schema, checkpoint, saved)
+    del saved
+    try:
+        if ctx["elapsed"] == options["neq"] == 0 and _replica_frame_count(ctx) == 0:
+            try:
+                _append_replica_record(ctx, _observe_replica(ctx))
+            except BaseException:
+                _save_replica_checkpoint(ctx)
+                raise
+        _save_replica_checkpoint(ctx)
+        total = options["neq"] + options["nprod"]
+        fused_production = fused_sampling = fused_pile = None
+        sampling, production = ctx["sampling"], ctx["production"]
+        piston, monitor, rng = ctx["piston"], ctx["monitor"], ctx["rng"]
+
+        while ctx["elapsed"] < total:
+            is_sampling = config["task"] == "pimd" or ctx["elapsed"] < options["neq"]
+            dynamics = sampling if is_sampling else production
+            if is_sampling and options["thermostat"] == "andersen" and fused_sampling is None:
+                try:
+                    fused_sampling = (
+                        piston is None and monitor is None
+                        and type(sampling) is Dynamics and not sampling.plan.active
+                        and getattr(sampling.integrator._native, "BLOCK_ENERGY_CHECK_API", 0) >= 1
+                        and getattr(sampling.integrator._native, "MOMENTUM_REFRESH_API", 0) >= 1
+                        and sampling.can_fuse()
+                    )
+                except NativeUnavailableError:
+                    fused_sampling = False
+            if is_sampling and options["thermostat"] == "pile-l" and fused_pile is None:
+                fused_pile = _replica_pile_eligible(ctx)
+            if is_sampling and (
+                (options["thermostat"] == "andersen" and fused_sampling)
+                or (options["thermostat"] == "pile-l" and fused_pile)
+            ):
+                try:
+                    if options["thermostat"] == "andersen":
+                        _run_replica_andersen_block(ctx, _copy_rng_state, _copy_stats)
+                    else:
+                        _run_replica_pile_block(ctx, _copy_rng_state, _copy_stats)
+                except BaseException:
+                    _save_replica_checkpoint(ctx)
+                    raise
+                if (
+                    config["task"] == "diffusion"
+                    and ctx["elapsed"] == options["neq"]
+                    and options["thermostat"] == "pile-l"
+                ):
+                    expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
+                    if options["sampling_method"] != expected:
+                        ctx["state"].p[:] = sampling.sample_momenta()
+                if ctx["elapsed"] % options["checkpoint_steps"] == 0:
+                    _save_replica_checkpoint(ctx)
+                continue
+            if not is_sampling and fused_production is None:
+                try:
+                    fused_production = (
+                        piston is None and monitor is None
+                        and (type(production) is Dynamics or ctx["friction_provider"] is not None)
+                        and not production.plan.active and production.can_fuse()
+                    )
+                except BaseException:
+                    _save_replica_checkpoint(ctx)
+                    raise
+            if not is_sampling and fused_production:
+                try:
+                    _run_replica_production_block(ctx)
+                except BaseException:
+                    _save_replica_checkpoint(ctx)
+                    raise
+                if ctx["elapsed"] % options["checkpoint_steps"] == 0:
+                    _save_replica_checkpoint(ctx)
+                continue
+
+            state = ctx["state"]
+            old_state = state.copy()
+            old_rng = _copy_rng_state(rng)
+            old_stats = _copy_stats(dynamics.propagation_stats)
+            old_piston = piston.snapshot() if piston is not None else None
+            try:
+                with ctx["provider"].step():
+                    if piston is not None:
+                        piston.step(
+                            state, dynamics, thermostat=options["thermostat"],
+                            gamma_centroid=options["gamma_centroid"],
+                            andersen_interval=options["andersen_interval"],
+                            method=options["sampling_method"] if options["thermostat"] == "pile-l" else None,
+                        )
+                    elif is_sampling and options["thermostat"] == "pile-l":
+                        dynamics.sample_step(
+                            state, gamma_centroid=options["gamma_centroid"],
+                            method=options["sampling_method"],
+                        )
+                        dynamics._record_python_steps(1)
+                        reasons = dynamics.propagation_stats["fallback_reasons"]
+                        reason = "PILE-L sampling uses Python/NumPy"
+                        reasons[reason] = reasons.get(reason, 0) + 1
+                    else:
+                        if is_sampling and state.step % options["andersen_interval"] == 0:
+                            state.p[:] = (
+                                dynamics.sample_momenta(state.q)
+                                if system.bond_constraints
+                                else dynamics.sample_momenta()
+                            )
+                        dynamics.propagate(state, 1, record_centroids=False)
+                    prospective = ctx["elapsed"] + 1
+                    expected = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(sampling.integrator_name)
+                    if (
+                        config["task"] == "diffusion"
+                        and prospective == options["neq"]
+                        and options["thermostat"] == "pile-l"
+                        and options["sampling_method"] != expected
+                    ):
+                        state.p[:] = sampling.sample_momenta()
+                    record = (
+                        prospective >= options["neq"]
+                        and (prospective - options["neq"]) % options["interval"] == 0
+                    )
+                    observation = _observe_replica(ctx) if record else None
+                    if monitor is not None:
+                        monitor.observe(state.q, step=state.step, time=state.time)
+                if record:
+                    _append_replica_record(ctx, observation)
+            except BaseException:
+                ctx["state"] = old_state
+                rng.bit_generator.state = old_rng
+                dynamics.propagation_stats = old_stats
+                if piston is not None:
+                    piston.restore(old_piston)
+                _save_replica_checkpoint(ctx)
+                raise
+            ctx["elapsed"] = prospective
+            if ctx["elapsed"] % options["checkpoint_steps"] == 0:
+                _save_replica_checkpoint(ctx)
+        _save_replica_checkpoint(ctx)
+        return _read_stream(config, system, output, replica, options, materialize=materialize)
+    finally:
+        try:
+            if callable(getattr(ctx["friction_provider"], "close", None)):
+                ctx["friction_provider"].close()
+        finally:
+            if callable(getattr(ctx["provider"], "close", None)):
+                ctx["provider"].close()
 
 def _write_trajectory(stream, config, system, output):
     options = resolve_materials(config, system)
@@ -1030,9 +1099,9 @@ def _analysis_stream(stream, config, system, options, *, return_data):
         if "positions" not in stream:
             stream.update(materialize_stream(stream["trajectory_directory"], stream["trajectory"]))
     elif stream["storage"] == "stream":
-        descriptor = _descriptor(stream["trajectory"])
+        descriptor = trajectory_descriptor(stream["trajectory"])
         chunks = ((metadata["start"], metadata["stop"], arrays)
-                  for _, metadata, arrays in _walk_reverse(stream["trajectory_directory"], descriptor))
+                  for _, metadata, arrays in walk_reverse(stream["trajectory_directory"], descriptor))
         stream.update(_collect_frames(chunks, descriptor["schema"], descriptor["frames"],
                                       config, system, options, full=False))
     elif config["task"] == "diffusion":
@@ -1093,7 +1162,7 @@ def _analyze(streams, config, system, output, return_data=False, *, stream_data_
         )
     if options["barostat"] is not None:
         from ..analysis.diagnostics import correlated_mean_diagnostics
-        from ..constants import BOHR_M, HARTREE_J
+        from ..core.constants import BOHR_M, HARTREE_J
         result["barostat"] = {
             "method": "bzp", **options["barostat"],
             "target_pressure_bar": options["barostat"]["pressure_au"] * HARTREE_J / BOHR_M**3 / 1e5,
@@ -1231,3 +1300,60 @@ def _reanalyze_legacy_diffusion(config, system, output, return_data=False):
                             materialize=return_data, analysis=not return_data)
                for replica in range(options["replicas"])]
     return _analyze(streams, config, system, output, return_data, stream_data_prepared=True)
+
+
+def migrate_legacy_checkpoint(config, system, output, replica=0, *, storage):
+    """Atomically convert one stopped legacy replica between memory and stream.
+
+    Completed and partial checkpoints are supported. Validation includes the
+    scientific identity and every committed frame before anything is published.
+    Every non-trajectory payload array is copied without reserializing metadata.
+    Source chunks are retained, so a failed replacement leaves the old checkpoint
+    usable; unreferenced chunks never advance a trajectory. As in propagation,
+    there must be one writer per replica, with no concurrent running simulation.
+
+    The caller's config, saved inputs and run manifest are never changed. A later
+    resume follows the storage requested by its configuration. The returned
+    detached workflow view describes the new checkpoint without propagating.
+    """
+    from ..core.checkpoint import CheckpointError
+    from ._pimd_checkpoint_core import _LEGACY_KINDS, _integer, _legacy_info
+
+    if storage not in ("memory", "stream"):
+        raise ValueError("storage must be memory or stream")
+    if (config.get("task") not in ("pimd", "diffusion")
+            or config.get("sampling", {}).get("engine", "legacy") != "legacy"):
+        raise ValueError("storage migration requires a legacy pimd/diffusion run; it cannot change engines")
+    replica = _integer(replica, "replica")
+    changed = copy.deepcopy(config)
+    changed.setdefault("output", {})["trajectory_storage"] = storage
+    options = resolve_materials(changed, system)
+    if replica >= options["replicas"]:
+        raise ValueError("replica is outside the configured replica count")
+    schema = _trajectory_schema(system, options)
+    checkpoint = _checkpoint_path(output, replica)
+    with load_checkpoint(checkpoint, require_integrity=True) as data:
+        kind = data.envelope.get("kind")
+        if not isinstance(kind, str) or kind not in _LEGACY_KINDS:
+            raise CheckpointError("Storage migration requires a legacy materials checkpoint")
+        _legacy_info(data, kind)
+        # Preserve unknown auxiliary payload arrays too; future state must not
+        # disappear merely because this storage utility does not interpret it.
+        payload = {name: data[name] for name in data.files if name not in schema and name != "trajectory"}
+    saved = _read_stream(changed, system, output, replica, options, materialize=False)
+    if saved["storage"] == storage:
+        return saved
+    if storage == "stream":
+        writer = TrajectoryStream(_stream_directory(output, replica),
+                                            schema=schema, chunk_frames=options["chunk_frames"])
+        writer.extend({name: saved[name] for name in schema})
+        payload["trajectory"] = np.asarray(json.dumps(writer.prepare_commit()))
+        kind = STREAM_CHECKPOINT_KIND
+    else:
+        payload.update(materialize_stream(saved["trajectory_directory"], saved["trajectory"]))
+        kind = CHECKPOINT_KIND
+    # Keep the workflow's established publication/fault-injection boundary.
+    atomic_savez(checkpoint, kind=kind, **payload)
+    return _read_stream(changed, system, output, replica, options, materialize=False)
+
+

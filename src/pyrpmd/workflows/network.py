@@ -9,15 +9,14 @@ visible in the network matrix.
 
 from __future__ import annotations
 
-import copy
 import json
 from pathlib import Path
 
 import numpy as np
 
-from ..io import file_sha256, referenced_files, write_json
+from ..core.io import file_sha256, referenced_files, write_json
 from ..parallel import root_call
-from ..reactions import network_jobs, validate_network
+from ..nonadiabatic.reactions import network_jobs, validate_network
 from .prepare import prepare_rate
 from .rate import run_rate
 

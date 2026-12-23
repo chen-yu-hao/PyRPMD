@@ -348,7 +348,7 @@ def test_checkpoint_io_counts_serialized_bytes_without_claiming_engine_speed(
         counters = {"state_writes": 0, "chunk_writes": 0, "history_frames_written": 0,
                     "history_payload_bytes": 0, "npz_bytes_written": 0, "largest_state_npz": 0}
 
-        def chunk(path, *, kind="arrays", **arrays):
+        def chunk(path, *, kind="arrays", counters=counters, **arrays):
             result = original_chunk(path, kind=kind, **arrays)
             if kind == CHUNK_KIND:
                 counters["chunk_writes"] += 1
@@ -357,7 +357,7 @@ def test_checkpoint_io_counts_serialized_bytes_without_claiming_engine_speed(
                 counters["npz_bytes_written"] += Path(path).stat().st_size
             return result
 
-        def state(path, **arrays):
+        def state(path, counters=counters, **arrays):
             result = original_state(path, **arrays)
             size = Path(path).stat().st_size
             counters["state_writes"] += 1

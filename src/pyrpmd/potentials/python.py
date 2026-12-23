@@ -15,14 +15,16 @@ from .base import (
     _fast_pes_result,
     _is_energy_only_output,
     coordinates,
+    register_self_validating_potential,
     validate_result,
 )
-from ..geometry import validate_cell_pbc
-from ..constants import BOHR_ANGSTROM, EV_TO_AU as EV_HARTREE, KB_AU
+from ..core.geometry import validate_cell_pbc
+from ..core.constants import BOHR_ANGSTROM, KB_AU
+from ..core.constants import EV_TO_AU as EV_HARTREE  # noqa: F401
 
 
 def import_object(name):
-    from ..io import _PLUGIN_FILE_SUFFIXES, split_plugin_reference
+    from ..core.io import PLUGIN_FILE_SUFFIXES as _PLUGIN_FILE_SUFFIXES, split_plugin_reference
 
     if not isinstance(name, str):
         raise ValueError("factory must be module:object")
@@ -71,7 +73,7 @@ def _resolve_length_unit(unit):
     token = unit.strip().lower()
     if token in ("pm", "picometer", "picometre"):
         return 0.01 / BOHR_ANGSTROM
-    from ..units import unit_factor
+    from ..core.units import unit_factor
 
     try:
         return unit_factor(unit, "length")
@@ -91,7 +93,7 @@ def _resolve_energy_unit(unit):
     token = unit.strip().lower()
     if token in ("k", "kelvin"):
         return KB_AU
-    from ..units import unit_factor
+    from ..core.units import unit_factor
 
     try:
         return unit_factor(unit, "energy")
@@ -225,7 +227,7 @@ def _parse_finite_diff_step(step):
     if step is None:
         return None
     if isinstance(step, str):
-        from ..units import parse_quantity
+        from ..core.units import parse_quantity
         value = float(parse_quantity(step, "length"))
     elif isinstance(step, (bool, np.bool_)) or not isinstance(step, (int, float, np.integer, np.floating)):
         raise ValueError("finite_diff_step must be a positive finite length (in bohr or Quantity string)")
@@ -375,20 +377,20 @@ class PythonPotential(Potential):
         self.cell = new_cell
 
     def native_binding(self):
-        from ..propagation import NativeUnavailableError
+        from .native import native_unavailable_error
         if self.pbc.any():
-            raise NativeUnavailableError("periodic Python PES requires the cell-aware Python route")
+            raise native_unavailable_error("periodic Python PES requires the cell-aware Python route")
         if (type(self) is not PythonPotential or self.sign != 1
                 or self.length_factor != 1 or self.energy_factor != 1
                 or self.batched is False or self._resolved_batched is False
                 or self.finite_diff_step is not None):
-            raise NativeUnavailableError("custom or unit-converting Python PES requires Python")
+            raise native_unavailable_error("custom or unit-converting Python PES requires Python")
         if ("evaluate" in self.__dict__ or PythonPotential.evaluate is not _PYTHON_EVALUATE
                 or self.fn != (self.obj.evaluate if hasattr(self.obj, "evaluate") else self.obj)):
-            raise NativeUnavailableError("overridden Python PES function requires Python")
+            raise native_unavailable_error("overridden Python PES function requires Python")
         factory = getattr(self.obj, "native_binding", None)
         if factory is None:
-            raise NativeUnavailableError("Python PES has no explicit native binding")
+            raise native_unavailable_error("Python PES has no explicit native binding")
         return factory()
 
     def _call_fn(self, q):
@@ -772,3 +774,8 @@ class RPMDratePotential(Potential):
 
 
 _RPMDRATE_EVALUATE = RPMDratePotential.evaluate
+
+PYTHON_EVALUATE = _PYTHON_EVALUATE
+RPMDRATE_EVALUATE = _RPMDRATE_EVALUATE
+register_self_validating_potential(PythonPotential, _PYTHON_EVALUATE)
+register_self_validating_potential(RPMDratePotential, _RPMDRATE_EVALUATE)

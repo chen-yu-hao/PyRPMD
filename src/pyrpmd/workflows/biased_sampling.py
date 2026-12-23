@@ -12,35 +12,35 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from ..block_propagation import (
+from ..engine.block_propagation import (
     PropagationError,
     NotNative,
-    _fast_python_step_supported,
-    _native_plan,
-    _stateless_provider,
+    fast_python_step_supported as _fast_python_step_supported,
+    native_plan as _native_plan,
+    stateless_provider as _stateless_provider,
 )
-from ..momentum_refresh import plan_refresh
+from ..engine.momentum_refresh import plan_refresh
 from ..potentials.base import evaluate_checked
-from ..propagation import _original_methods
-from ..sampling_block import (
-    _SAMPLING_STEP_METHODS,
-    _ring_energy_from_potential,
+from ..engine.propagation import original_methods as _original_methods
+from ..engine.sampling_block import (
+    ring_energy_from_potential as _ring_energy_from_potential,
     propagate_sampling_block,
-    _eligibility as _sampling_native_eligibility,
+    sampling_eligibility as _sampling_native_eligibility,
 )
-from ..dynamics import (
+from ..engine.dynamics import (
+    SAMPLING_STEP_METHODS as _SAMPLING_STEP_METHODS,
+    BLOCK_DYNAMICS_METHODS as _BLOCK_DYNAMICS_METHODS,
+    BLOCK_INTEGRATOR_METHODS as _BLOCK_INTEGRATOR_METHODS,
     CayleyIntegrator,
     Dynamics,
+    PILE_DYNAMICS_METHODS as _PILE_DYNAMICS_METHODS,
+    PILE_INTEGRATOR_METHODS as _PILE_INTEGRATOR_METHODS,
     State,
-    _BLOCK_DYNAMICS_METHODS,
-    _BLOCK_INTEGRATOR_METHODS,
-    _PILE_DYNAMICS_METHODS,
-    _PILE_INTEGRATOR_METHODS,
 )
 from ..parallel import run_tasks
-from ..thermostats import NoseHooverChain, nhc_options
-from ..trajectory_batch import map_trajectory_tasks
-from ..units import parse_quantity
+from ..engine.thermostats import NoseHooverChain, nhc_options
+from ..engine.trajectory_batch import map_trajectory_tasks
+from ..core.units import parse_quantity
 from .sampling import AndersenSchedule, FESSampler
 
 _FES_SAMPLER_METHODS = {"step": FESSampler.step}
@@ -398,9 +398,9 @@ def _pair_distance_report(q):
         "minimum_bead": int(b),
         "minimum_pair": [int(i[pair]), int(j[pair])],
         "per_pair_bead_minimum": {f"{int(a)}-{int(c)}": float(v)
-                                  for a, c, v in zip(i, j, bead.min(axis=0))},
+                                  for a, c, v in zip(i, j, bead.min(axis=0), strict=False)},
         "centroid_pair_distances": {f"{int(a)}-{int(c)}": float(v)
-                                    for a, c, v in zip(i, j, centroid_pairs)},
+                                    for a, c, v in zip(i, j, centroid_pairs, strict=False)},
     }
 
 
@@ -483,7 +483,7 @@ def failure_writer(path, dynamics, cv, *, identity, neq, nprod, bias_state=None,
     """Return a ``run_biased_sampling`` failure hook writing ``path`` atomically."""
     from pathlib import Path
 
-    from ..io import write_report_json
+    from ..core.io import write_report_json
 
     def write(runtime, error):
         target = Path(path)
@@ -518,7 +518,7 @@ def supersede_failure(path, *, checkpoint, elapsed_steps):
     import json
     from pathlib import Path
 
-    from ..io import write_report_json
+    from ..core.io import write_report_json
 
     target = Path(path)
     if not target.exists():
@@ -593,7 +593,7 @@ def _fixed_step(runtime, dynamics, cv, bias, *, neq, total, interval,
             if accumulator is not None:
                 if block.q is None or len(block.q) != len(block.values):
                     raise RuntimeError("centroid path accumulation needs the recorded ring states")
-                for q, value in zip(block.q, block.values):
+                for q, value in zip(block.q, block.values, strict=False):
                     accumulator.add(q, float(np.asarray(value).reshape(-1)[0]))
             if block.error is not None:
                 raise PropagationError(block)
@@ -849,7 +849,7 @@ def _history_block(runtime, dynamics, cv, update, *, neq, total, interval,
             observed_index += 1
 
         runtime.elapsed += int(block.completed)
-        for value, step, time, observed, energy, frame_state in value_rows:
+        for value, step, _time, observed, energy, frame_state in value_rows:
             if observed is not None:
                 runtime.values.append(value)
                 runtime.clocks.append(step)

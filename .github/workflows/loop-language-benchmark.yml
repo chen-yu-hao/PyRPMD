@@ -4,19 +4,18 @@ on:
   push:
     branches:
       - main
-      - bench/native-loop-bkmp2-20261030
     paths:
       - 'benchmarks/loop_native/**'
       - 'benchmarks/h3/**'
       - 'native/cayley.cpp'
-      - 'src/pyrpmd/dynamics.py'
+      - 'src/pyrpmd/engine/dynamics.py'
       - '.github/workflows/loop-language-benchmark.yml'
   pull_request:
     paths:
       - 'benchmarks/loop_native/**'
       - 'benchmarks/h3/**'
       - 'native/cayley.cpp'
-      - 'src/pyrpmd/dynamics.py'
+      - 'src/pyrpmd/engine/dynamics.py'
       - '.github/workflows/loop-language-benchmark.yml'
   workflow_dispatch:
 
@@ -39,8 +38,10 @@ jobs:
       MKL_NUM_THREADS: '1'
       PYTHONUNBUFFERED: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - name: Install C / C++ / Fortran toolchains
@@ -65,7 +66,7 @@ jobs:
             --output runs/loop-language/toy-control.json
       - name: Upload raw timings and correctness comparisons
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pyrpmd-loop-languages-h3-bkmp2
           path: |

@@ -366,10 +366,10 @@ def load_completed_run(directory):
     return json.loads((directory / "summary.json").read_text())
 
 
-def run_generated_job(directory, job, *, output, allow_unvalidated=False, resume=False):
+def run_generated_job(directory, job, *, output, allow_unvalidated=False, resume=False, runner=None):
     """Hand a fitted molecular PES to an existing JobSpec; never invent a rate setup."""
-    from ..input import JobSpec
-    from ..runner import run
+    from ..config.input import JobSpec
+    from .runner_hook import resolve_job_runner
     directory = Path(directory).resolve()
     summary = load_completed_run(directory)
     if type(allow_unvalidated) is not bool:
@@ -383,4 +383,4 @@ def run_generated_job(directory, job, *, output, allow_unvalidated=False, resume
     )
     spec.data["potential"] = {"provider": "cabi", "library": str(directory / "bundle/libpes.so")}
     # JobSpec and the ABI enforce molecular identity, charge, spin and no PBC.
-    return run(spec, output=output, resume=resume)
+    return resolve_job_runner(runner)(spec, output=output, resume=resume)

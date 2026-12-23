@@ -13,8 +13,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..geometry import validate_cell_pbc
-from ..nonadiabatic import DiabaticResult, validate_diabatic_result
+from ..core.geometry import validate_cell_pbc
+from ..nonadiabatic.nonadiabatic import DiabaticResult, validate_diabatic_result
 from ..potentials.base import Potential, PESResult, PotentialError, coordinates
 from .potentials import AdiabaticElectrodePotential, AdiabaticElectrodeResult
 
@@ -161,7 +161,7 @@ class ConstantPotentialDiabaticPotential(Potential):
         # The matrix contract uses +dV/dR; the scalar contract supplies -dV/dR.
         gradients[:, index, index] -= electrode.pes.forces[:, None]
         messages = tuple("; ".join(filter(None, (left, right)))
-                         for left, right in zip(matrix_messages, electrode.pes.messages))
+                         for left, right in zip(matrix_messages, electrode.pes.messages, strict=False))
         full = validate_diabatic_result(DiabaticResult(matrix, gradients, status, messages), q.shape)
         return ConstantPotentialDiabaticResult(full, electrode, mu)
 
@@ -169,4 +169,30 @@ class ConstantPotentialDiabaticPotential(Potential):
         return self.solve(q).diabatic
 
 
-__all__ = ["ConstantPotentialDiabaticPotential", "ConstantPotentialDiabaticResult"]
+@dataclass(frozen=True)
+class ElectrodeDiabaticEvaluation:
+    """Compatibility evaluation container pairing diabatic and electrode results."""
+
+    diabatic: DiabaticResult
+    electrode: AdiabaticElectrodeResult
+
+
+class StateIndependentElectrodeDiabaticPotential(ConstantPotentialDiabaticPotential):
+    """Unified compatibility adapter exposing ``relative_diabatic`` and ``evaluate_with_electrode``."""
+
+    def __init__(self, relative_diabatic, electrode, *, trajectory_batch_safe=None):
+        super().__init__(relative_diabatic, electrode, trajectory_batch_safe=trajectory_batch_safe)
+        self.relative_diabatic = self.matrix_potential
+        self.electrode = self.electrode_potential
+
+    def evaluate_with_electrode(self, q):
+        solved = self.solve(q)
+        return ElectrodeDiabaticEvaluation(solved.diabatic, solved.electrode)
+
+
+__all__ = [
+    "ConstantPotentialDiabaticPotential",
+    "ConstantPotentialDiabaticResult",
+    "ElectrodeDiabaticEvaluation",
+    "StateIndependentElectrodeDiabaticPotential",
+]

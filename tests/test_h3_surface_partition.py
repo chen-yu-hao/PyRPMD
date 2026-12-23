@@ -4,13 +4,12 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from scipy.special import logsumexp
 
 from benchmarks.h3.classical_tst import MASS_AU, quadrature
 from benchmarks.h3.mixing_sampling import free_ring, spring_action
 from benchmarks.h3.surface_partition import (
     analyze_samples, bennett, estimate_reference_domain, evaluate_paths,
-    harmonic_log_ratio, importance_diagnostic, log_density, path_coordinates, reference_quadrature,
+    harmonic_log_ratio, importance_diagnostic, log_density, reference_quadrature,
     run, shape_log_weight, transition_centroids,
 )
 from pyrpmd.checkpoint import ENVELOPE, load_checkpoint

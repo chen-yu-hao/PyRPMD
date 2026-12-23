@@ -1,6 +1,5 @@
 """User-facing regression checks across input, plugin, run and resume layers."""
 
-import copy
 import json
 import os
 from pathlib import Path
@@ -12,7 +11,7 @@ import unittest
 import numpy as np
 
 from pyrpmd.constants import KB_AU
-from pyrpmd.input import JobSpec, InputError
+from pyrpmd.input import JobSpec
 from pyrpmd.io import referenced_files
 from pyrpmd.potentials import make_potential
 from pyrpmd.runner import run, resume_run

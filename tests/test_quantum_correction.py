@@ -48,7 +48,6 @@ def test_full_subspace_limit_recovers_quantum_response():
 
 
 def test_inverse_defect_has_the_stated_sign_and_matrix_support():
-    frequencies = np.array([0.3, 0.8])
     rpmd = response_series([1.0, 1.2])
     quantum = response_series([2.0, 2.4])
     defect = inverse_response_defect(rpmd, quantum)

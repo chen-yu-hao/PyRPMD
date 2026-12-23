@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
 #include <filesystem>
@@ -27,14 +28,25 @@ extern char **environ;
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
 
+static bool valid_error_sink(const pyrpmd_error_v1* e) noexcept {
+    return !e || (e->capacity >= 0 && (e->capacity == 0 || e->message != nullptr));
+}
 static void error_message(pyrpmd_error_v1* e, const char* text) noexcept {
+    if (!valid_error_sink(e)) return;
     if (!e) return;
     const size_t length = std::strlen(text);
-    e->required_capacity = static_cast<int64_t>(length+1);
+    e->required_capacity = static_cast<int64_t>(length + 1);
     if (e->message && e->capacity > 0) {
-        const size_t n = std::min(length, static_cast<size_t>(e->capacity-1));
-        std::memcpy(e->message, text, n); e->message[n] = 0;
+        const size_t n = std::min(length, static_cast<size_t>(e->capacity - 1));
+        std::memcpy(e->message, text, n);
+        e->message[n] = 0;
     }
+}
+static bool ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) noexcept {
+    if (!a || !b || a_bytes == 0 || b_bytes == 0) return false;
+    const auto a0 = reinterpret_cast<uintptr_t>(a);
+    const auto b0 = reinterpret_cast<uintptr_t>(b);
+    return a0 <= b0 ? (b0 - a0) < a_bytes : (a0 - b0) < b_bytes;
 }
 struct pyrpmd_pes_context_v1 {
     int socket = -1;
@@ -142,9 +154,13 @@ static void validate_config(const pyrpmd_create_options_v1* o) {
 extern "C" int32_t pyrpmd_pes_abi_version_v1(void) { return 1; }
 extern "C" pyrpmd_rc_v1 pyrpmd_pes_create_v1(const pyrpmd_create_options_v1* o,
         pyrpmd_pes_context_v1** out, pyrpmd_error_v1* e) {
-    if(!out) return PYRPMD_INVALID_ARGUMENT_V1;
+    if(!valid_error_sink(e)) return PYRPMD_INVALID_ARGUMENT_V1;
+    if(!out) { error_message(e, "null output context pointer"); return PYRPMD_INVALID_ARGUMENT_V1; }
     *out=nullptr;
-    if(!o || o->abi_version!=1 || o->struct_size!=sizeof(*o)) return PYRPMD_ABI_MISMATCH_V1;
+    if(!o || o->abi_version!=1 || o->struct_size!=sizeof(*o)) {
+        error_message(e, "create ABI version or struct_size mismatch");
+        return PYRPMD_ABI_MISMATCH_V1;
+    }
     pyrpmd_pes_context_v1* c=nullptr;
     try {
         validate_config(o);
@@ -159,8 +175,20 @@ extern "C" pyrpmd_rc_v1 pyrpmd_pes_create_v1(const pyrpmd_create_options_v1* o,
         char ch;
         while(binary.get(ch)) { hash^=static_cast<unsigned char>(ch); hash*=1099511628211ULL; ++bytes; }
         if(hash!=WORKER_FNV || bytes!=WORKER_BYTES) throw std::runtime_error("Caracal worker integrity mismatch");
-        char temp[]="/tmp/pyrpmd-caracal-XXXXXX";
-        char* dirname=mkdtemp(temp);
+        std::string tmp_root;
+        if (const char* env_tmp = std::getenv("TMPDIR")) {
+            if (*env_tmp) tmp_root = env_tmp;
+        }
+        if (tmp_root.empty()) {
+            std::error_code ec;
+            const fs::path sys_tmp = fs::temp_directory_path(ec);
+            tmp_root = (!ec && !sys_tmp.empty()) ? sys_tmp.string() : std::string("/tmp");
+        }
+        while (tmp_root.size() > 1 && tmp_root.back() == '/') tmp_root.pop_back();
+        const std::string tmpl = tmp_root + "/pyrpmd-caracal-XXXXXX";
+        std::vector<char> temp_buf(tmpl.begin(), tmpl.end());
+        temp_buf.push_back('\0');
+        char* dirname = mkdtemp(temp_buf.data());
         if(!dirname) throw std::runtime_error("cannot create isolated work directory");
         c->directory=dirname;
         for(const auto& f : MODEL_FILES) {
@@ -201,31 +229,74 @@ extern "C" pyrpmd_rc_v1 pyrpmd_pes_create_v1(const pyrpmd_create_options_v1* o,
 }
 extern "C" pyrpmd_rc_v1 pyrpmd_pes_metadata_v1(const pyrpmd_pes_context_v1* c, char* out,
         int64_t capacity, int64_t* required, pyrpmd_error_v1* e) {
-    if(!c || !required || capacity<0) return PYRPMD_INVALID_ARGUMENT_V1;
+    if(!valid_error_sink(e)) return PYRPMD_INVALID_ARGUMENT_V1;
+    if(!c || !required || capacity<0) {
+        error_message(e, "invalid metadata query arguments");
+        return PYRPMD_INVALID_ARGUMENT_V1;
+    }
     *required=sizeof(METADATA);
-    if(capacity<*required) { if(out && capacity) out[0]=0; return PYRPMD_BUFFER_TOO_SMALL_V1; }
-    if(!out) return PYRPMD_INVALID_ARGUMENT_V1;
+    if(capacity<*required) {
+        if(out && capacity) out[0]=0;
+        error_message(e, "metadata buffer too small");
+        return PYRPMD_BUFFER_TOO_SMALL_V1;
+    }
+    if(!out) {
+        error_message(e, "null metadata output buffer");
+        return PYRPMD_INVALID_ARGUMENT_V1;
+    }
     std::memcpy(out,METADATA,sizeof(METADATA)); error_message(e, ""); return PYRPMD_OK_V1;
 }
 extern "C" pyrpmd_rc_v1 pyrpmd_pes_evaluate_v1(pyrpmd_pes_context_v1* c,
         const pyrpmd_pes_input_v1* x, pyrpmd_pes_output_v1* y, pyrpmd_error_v1* e) {
-    if(!c || !x || !y) return PYRPMD_INVALID_ARGUMENT_V1;
-    if(x->abi_version!=1 || y->abi_version!=1 || x->struct_size!=sizeof(*x) || y->struct_size!=sizeof(*y))
+    if(!valid_error_sink(e)) return PYRPMD_INVALID_ARGUMENT_V1;
+    if(!c || !x || !y) {
+        error_message(e, "null evaluate argument");
+        return PYRPMD_INVALID_ARGUMENT_V1;
+    }
+    if(x->abi_version!=1 || y->abi_version!=1 || x->struct_size!=sizeof(*x) || y->struct_size!=sizeof(*y)) {
+        error_message(e, "evaluate ABI version or struct_size mismatch");
         return PYRPMD_ABI_MISMATCH_V1;
+    }
     const int64_t b=x->nstructures, d=3*NATOMS;
     if(b<1 || b>1000000 || b>10000000/NATOMS || x->natoms!=NATOMS || x->layout!=1 || x->scalar_type!=1 ||
        x->positions_count!=b*d || y->energies_count!=b || y->forces_count!=b*d || y->structure_status_count!=b ||
-       !x->positions || !y->energies || !y->forces || !y->structure_status) return PYRPMD_INVALID_ARGUMENT_V1;
+       !x->positions || !y->energies || !y->forces || !y->structure_status) {
+        error_message(e, "invalid evaluate dimensions or tensor buffers");
+        return PYRPMD_INVALID_ARGUMENT_V1;
+    }
     if(y->structure_messages) {
         if(y->structure_message_stride<1 || b>INT64_MAX/y->structure_message_stride ||
-           y->structure_messages_capacity<b*y->structure_message_stride) return PYRPMD_INVALID_ARGUMENT_V1;
-    } else if(y->structure_message_stride || y->structure_messages_capacity) return PYRPMD_INVALID_ARGUMENT_V1;
-    // Keep the lock alive through exception handling. A failed transfer must
-    // poison the context before another evaluator can start a transaction.
-    std::unique_lock<std::mutex> lock(c->mutex, std::defer_lock);
+           y->structure_messages_capacity<b*y->structure_message_stride) {
+            error_message(e, "invalid evaluate message buffer");
+            return PYRPMD_INVALID_ARGUMENT_V1;
+        }
+    } else if(y->structure_message_stride || y->structure_messages_capacity) {
+        error_message(e, "omitted evaluate message buffer requires zero stride and capacity");
+        return PYRPMD_INVALID_ARGUMENT_V1;
+    }
+    const size_t pos_bytes = static_cast<size_t>(b * d) * sizeof(double);
+    const size_t ene_bytes = static_cast<size_t>(b) * sizeof(double);
+    const size_t sta_bytes = static_cast<size_t>(b) * sizeof(pyrpmd_structure_status_v1);
+    const size_t msg_bytes = y->structure_messages
+        ? static_cast<size_t>(b * y->structure_message_stride) : 0;
+    if (ranges_overlap(x->positions, pos_bytes, y->energies, ene_bytes)
+        || ranges_overlap(x->positions, pos_bytes, y->forces, pos_bytes)
+        || ranges_overlap(x->positions, pos_bytes, y->structure_status, sta_bytes)
+        || ranges_overlap(x->positions, pos_bytes, y->structure_messages, msg_bytes)
+        || ranges_overlap(y->energies, ene_bytes, y->forces, pos_bytes)
+        || ranges_overlap(y->energies, ene_bytes, y->structure_status, sta_bytes)
+        || ranges_overlap(y->energies, ene_bytes, y->structure_messages, msg_bytes)
+        || ranges_overlap(y->forces, pos_bytes, y->structure_status, sta_bytes)
+        || ranges_overlap(y->forces, pos_bytes, y->structure_messages, msg_bytes)
+        || ranges_overlap(y->structure_status, sta_bytes, y->structure_messages, msg_bytes)) {
+        error_message(e, "evaluate input and output buffers must not overlap");
+        return PYRPMD_INVALID_ARGUMENT_V1;
+    }
+    // Keep the lock alive through exception handling so c->failed is always
+    // written under c->mutex.
+    std::lock_guard<std::mutex> lock(c->mutex);
     try {
         if(c->owner!=getpid()) throw std::runtime_error("PES context cannot be inherited across fork; recreate it");
-        lock.lock();
         if(c->failed) throw std::runtime_error("Caracal worker is unusable after a failed transaction");
         std::fill(y->energies,y->energies+b,std::numeric_limits<double>::quiet_NaN());
         std::fill(y->forces,y->forces+b*d,std::numeric_limits<double>::quiet_NaN());

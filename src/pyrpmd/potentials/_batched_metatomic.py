@@ -9,7 +9,7 @@ from __future__ import annotations
 import importlib
 import os
 
-from ..system import _Z
+from ..core.system import ATOMIC_NUMBERS as _Z
 from ._batched_ml_base import _TensorBatchPotential
 from .base import BackendUnavailableError, PotentialError
 from .python import BOHR_ANGSTROM, EV_HARTREE
@@ -258,7 +258,7 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
                 ).unsqueeze(-1)
                 ps_chunks = torch.split(all_ps, counts, dim=0)
                 d_chunks = torch.split(all_vectors, counts, dim=0)
-                for system, ps_chunk, d_chunk in zip(systems, ps_chunks, d_chunks):
+                for system, ps_chunk, d_chunk in zip(systems, ps_chunks, d_chunks, strict=False):
                     block = mts.TensorBlock(
                         values=d_chunk,
                         samples=mts.Labels(
@@ -284,7 +284,7 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
                     system.add_neighbor_list(request, block)
 
     def _evaluate_tensor(self, positions):
-        from ..torch_backend import TensorPESResult
+        from .base import make_tensor_pes_result
 
         torch = self._torch
         if torch.is_inference_mode_enabled():
@@ -357,7 +357,7 @@ class MetatomicBatchedPotential(_TensorBatchPotential):
                 raise PotentialError("metatomic energy is disconnected from positions or strain")
             forces = -gradients[0]
             virial = None if strain is None else -gradients[1]
-            return TensorPESResult(
+            return make_tensor_pes_result(
                 energy=energy.detach(), forces=forces.detach(),
                 virial=None if virial is None else virial.detach(),
             )

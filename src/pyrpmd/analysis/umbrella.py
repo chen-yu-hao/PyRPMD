@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.special import logsumexp
 
-from ..bias import displacement
+from ..cv.bias import displacement
 
 
 def umbrella_reduced_potentials(samples, centers, stiffness, beta, periods=None):
@@ -15,7 +15,7 @@ def umbrella_reduced_potentials(samples, centers, stiffness, beta, periods=None)
     if stiffness.ndim == 2:
         stiffness = np.broadcast_to(stiffness, (len(centers),) + stiffness.shape)
     values = []
-    for center, k in zip(centers, stiffness):
+    for center, k in zip(centers, stiffness, strict=False):
         delta = displacement(x, center, periods)
         values.append(beta * 0.5 * np.einsum("ni,ij,nj->n", delta, k, delta))
     return np.asarray(values)
@@ -101,3 +101,5 @@ def umbrella_integration(samples, centers, kappa, beta, grid):
     if not np.isfinite(f).all() or not np.isfinite(derivative).all():
         raise FloatingPointError("nonfinite Gaussian UI curve")
     return f, derivative
+
+histogram = _histogram

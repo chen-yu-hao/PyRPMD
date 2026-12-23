@@ -8,7 +8,6 @@ from pathlib import Path
 import shlex
 import subprocess
 import tempfile
-import threading
 import tomllib
 import numpy as np
 from .base import (
@@ -17,9 +16,19 @@ from .base import (
     PESResult,
     PotentialError,
     coordinates,
+    make_tensor_pes_result,
     validate_result,
+    register_self_validating_potential,
+    wrap_legacy_torch_pes,
 )
-from ..geometry import validate_cell_pbc
+from .native import (
+    _LIBRARY_LOCKS,
+    NativePESBinding,
+    library_lock,
+    native_unavailable_error,
+)
+from ..core.geometry import validate_cell_pbc
+from ..core.io import atomic_replace
 
 I32 = C.c_int32
 I64 = C.c_int64
@@ -119,15 +128,13 @@ class CudaOutputV1(C.Structure):
     ]
 
 
-_UNSET = object()
+_UNSET = globals().setdefault("_UNSET", object())
 _IS_WINDOWS = os.name == "nt"
-_PROCESS_LOCKS = {}
-_LOCK = threading.Lock()
+_PROCESS_LOCKS = _LIBRARY_LOCKS
 
 
 def _lock_for(path):
-    with _LOCK:
-        return _PROCESS_LOCKS.setdefault(str(path), threading.RLock())
+    return library_lock(path)
 
 
 def _unload_cdll(lib):
@@ -158,7 +165,7 @@ def _parse_cuda_device(value):
 
 def _symbol_numbers(symbols):
     """Canonical element identities, including isotope aliases in dict inputs."""
-    from ..system import _Z
+    from ..core.system import ATOMIC_NUMBERS as _Z
 
     if isinstance(symbols, str):
         raise PotentialError("PES symbols must be a sequence of element symbols")
@@ -242,7 +249,7 @@ def build_object(library, manifest, cache_directory=None):
                 "PES linking failed. Existing objects may need recompilation with -fPIC or missing runtime libraries.\n"
                 + result.stderr[-6000:]
             )
-        os.replace(temporary, target)
+        atomic_replace(temporary, target)
     return target
 
 
@@ -260,6 +267,9 @@ class CABIPotential(Potential):
         self._geometry_generation = 0
         self._cuda_base_geometry = None
         self._cuda_geometry_cache = {}
+        self._err_buf = C.create_string_buffer(4096)
+        self._msg_buf = None
+        self._msg_capacity = 0
         if abi_version == 1 and self.pbc.any():
             raise PotentialError("PES C ABI v1 is nonperiodic and cannot accept a periodic System; use ABI v2")
         path = Path(library).resolve()
@@ -695,7 +705,6 @@ class CABIPotential(Potential):
         return torch, torch_device
 
     def _evaluate_cuda_impl(self, positions, torch, torch_device, *, cell=_UNSET, pbc=_UNSET, return_status=False):
-        from ..torch_backend import TensorPESResult
 
         if self.closed:
             raise PotentialError("PES context is closed")
@@ -725,10 +734,11 @@ class CABIPotential(Potential):
         status = torch.full((b,), -1, dtype=torch.int32, device=torch_device) if return_status else None
         stream_handle = int(torch.cuda.current_stream(torch_device).cuda_stream)
 
-        eb = C.create_string_buffer(4096)
-        err = Error(C.addressof(eb), len(eb), 0)
-
         with self._lock:
+            if getattr(self, "_err_buf", None) is None:
+                self._err_buf = C.create_string_buffer(4096)
+            self._err_buf[0] = b"\0"
+            err = Error(C.addressof(self._err_buf), len(self._err_buf), 0)
             if self.closed:
                 raise PotentialError("PES context is closed")
             cells_t = pbc_t = None
@@ -775,12 +785,10 @@ class CABIPotential(Potential):
                 0 if status is None else b,
             )
             rc = self._evaluate_cuda(self._context, C.byref(inp), C.byref(out), C.byref(err))
-
-        if rc:
-            raise PotentialError(
-                f"PES CUDA batch failed ({rc}): {eb.value.decode(errors='replace')}"
-            )
-        result = TensorPESResult(energy, forces, virial)
+            if rc:
+                msg = self._err_buf.value.decode("utf-8", errors="replace")
+                raise PotentialError(f"PES CUDA batch failed ({rc}): {msg}")
+        result = make_tensor_pes_result(energy, forces, virial)
         return (result, status) if return_status else result
 
     def evaluate_tensor(self, positions, *, cell=_UNSET, pbc=_UNSET, return_status=False):
@@ -800,7 +808,6 @@ class CABIPotential(Potential):
         with no NumPy or host-staging fallback.
         """
         torch, torch_device = self._validate_cuda_bridge_ready()
-        from ..torch_backend import TorchPES
 
         with self._lock:
             if self.closed:
@@ -823,28 +830,30 @@ class CABIPotential(Potential):
         if version_number == 2 and getattr(self, "has_virial", False):
             adapter_metadata["virial_dtype"] = "float64"
 
-        class _CABITorchPES(TorchPES):
-            def __init__(self, provider):
-                self.provider = provider
-                self.device = torch_device
-                self.metadata = adapter_metadata
-
-            def evaluate_tensor(self, positions):
-                return self.provider._evaluate_cuda_impl(positions, torch, self.device)
-
-        return _CABITorchPES(self)
+        return wrap_legacy_torch_pes(
+            self,
+            torch_device,
+            torch.float64,
+            adapter_metadata,
+            lambda positions: self._evaluate_cuda_impl(positions, torch, torch_device),
+        )
 
     def native_binding(self):
-        from ..propagation import NativePESBinding, NativeUnavailableError
         if getattr(self, "abi_version", 1) != 1:
-            raise NativeUnavailableError("C ABI v2 uses cell-aware batch evaluation, not the v1 fused kernel")
+            raise native_unavailable_error("C ABI v2 uses cell-aware batch evaluation, not the v1 fused kernel")
         if (type(self) is not CABIPotential or "evaluate" in self.__dict__
                 or CABIPotential.evaluate is not _CABI_EVALUATE):
-            raise NativeUnavailableError("overridden C ABI provider uses Python semantics")
+            raise native_unavailable_error("overridden C ABI provider uses Python semantics")
         if self.metadata.get("capabilities", {}).get("stateful") is not False:
-            raise NativeUnavailableError("C ABI provider must explicitly declare stateful=false")
-        return NativePESBinding(self, self._evaluate, self._lock, self.natoms,
-                                context=self._context.value or 0)
+            raise native_unavailable_error("C ABI provider must explicitly declare stateful=false")
+        return NativePESBinding(
+            "cabi-v1",
+            self._evaluate,
+            self.natoms,
+            self,
+            self._lock,
+            context=self._context.value or 0,
+        )
 
     def evaluate(self, x, *, cell=_UNSET, pbc=_UNSET):
         if self.closed:
@@ -859,31 +868,38 @@ class CABIPotential(Potential):
         e = np.full(n, np.nan, dtype=np.float64)
         f = np.full_like(x, np.nan)
         s = np.full(n, -1, dtype=np.int32)
-        messages = C.create_string_buffer(n * 512)
-        eb = C.create_string_buffer(4096)
-        err = Error(C.addressof(eb), len(eb), 0)
         version_number = getattr(self, "abi_version", 1)
         input_type = InputV2 if version_number == 2 else Input
         output_type = OutputV2 if version_number == 2 else Output
         inp = input_type(version_number, C.sizeof(input_type), 1, 1, n, self.natoms, _ptr(x), x.size)
-        out = output_type(
-            version_number,
-            C.sizeof(output_type),
-            _ptr(e),
-            n,
-            _ptr(f),
-            f.size,
-            s.ctypes.data_as(C.POINTER(I32)),
-            n,
-            C.addressof(messages),
-            512,
-            len(messages),
-        )
+        msg_bytes = n * 512
         with self._lock:
             # close() may have run while coordinates/output buffers were built.
             # Test the lifetime under the same lock used for native evaluation.
             if self.closed:
                 raise PotentialError("PES context is closed")
+            if getattr(self, "_err_buf", None) is None:
+                self._err_buf = C.create_string_buffer(4096)
+            if getattr(self, "_msg_capacity", 0) < msg_bytes:
+                self._msg_buf = C.create_string_buffer(msg_bytes)
+                self._msg_capacity = msg_bytes
+            self._err_buf[0] = b"\0"
+            msg_mv = memoryview(self._msg_buf).cast("B")
+            msg_mv[:msg_bytes:512] = b"\0" * n
+            err = Error(C.addressof(self._err_buf), len(self._err_buf), 0)
+            out = output_type(
+                version_number,
+                C.sizeof(output_type),
+                _ptr(e),
+                n,
+                _ptr(f),
+                f.size,
+                s.ctypes.data_as(C.POINTER(I32)),
+                n,
+                C.addressof(self._msg_buf),
+                512,
+                msg_bytes,
+            )
             virial = None
             if version_number == 2:
                 cells, flags = self._batch_geometry(n, cell, pbc)
@@ -898,17 +914,21 @@ class CABIPotential(Potential):
             elif cell is not _UNSET or pbc is not _UNSET:
                 raise PotentialError("Per-call cells/PBC require PES C ABI v2")
             rc = self._evaluate(self._context, C.byref(inp), C.byref(out), C.byref(err))
-        if rc:
-            raise PotentialError(
-                f"PES batch failed ({rc}): {eb.value.decode(errors='replace')}"
-            )
-        raw_messages = messages.raw
-        text = tuple(
-            raw_messages[i * 512 : (i + 1) * 512]
-            .split(b"\0", 1)[0]
-            .decode(errors="replace")
-            for i in range(n)
-        )
+            if rc:
+                msg = self._err_buf.value.decode(errors="replace")
+                raise PotentialError(f"PES batch failed ({rc}): {msg}")
+            if not any(msg_mv[:msg_bytes:512]):
+                text = ("",) * n
+            else:
+                raw_messages = self._msg_buf.raw[:msg_bytes]
+                text = tuple(
+                    ""
+                    if raw_messages[i * 512] == 0
+                    else raw_messages[i * 512 : (i + 1) * 512]
+                    .split(b"\0", 1)[0]
+                    .decode(errors="replace")
+                    for i in range(n)
+                )
         return validate_result(PESResult(e, f, s, text, virial), x.shape, require_success=False)
 
     def close(self):
@@ -937,3 +957,6 @@ class CABIPotential(Potential):
 
 # Binding export skips evaluate(), so only its original formula is eligible.
 _CABI_EVALUATE = CABIPotential.evaluate
+
+CABI_EVALUATE = _CABI_EVALUATE
+register_self_validating_potential(CABIPotential, _CABI_EVALUATE)

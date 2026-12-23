@@ -17,7 +17,7 @@ def bond_difference_gradient(centroid, bonds=((0, 1), (1, 2))):
         raise ValueError("expected two bonds")
     g = np.zeros_like(q)
     d = []
-    for sign, bond in zip((1., -1.), bonds):
+    for sign, bond in zip((1., -1.), bonds, strict=False):
         a, b = map(int, bond)
         if a == b or min(a,b) < 0 or max(a,b) >= len(q):
             raise ValueError("invalid bond indices")

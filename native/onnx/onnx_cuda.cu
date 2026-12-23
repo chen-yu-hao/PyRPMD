@@ -77,9 +77,7 @@ bool ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes
     if (!a || !b || a_bytes == 0 || b_bytes == 0) return false;
     const auto a0 = reinterpret_cast<uintptr_t>(a);
     const auto b0 = reinterpret_cast<uintptr_t>(b);
-    const uintptr_t a1 = a0 + a_bytes;
-    const uintptr_t b1 = b0 + b_bytes;
-    return a0 < b1 && b0 < a1;
+    return a0 <= b0 ? (b0 - a0) < a_bytes : (a0 - b0) < b_bytes;
 }
 
 __global__ void scale_positions_kernel(
@@ -104,13 +102,15 @@ __global__ void finalize_outputs_kernel(
     int64_t dof_per_frame,
     double coordinate_factor,
     double energy_factor,
-    double force_factor) {
+    double force_factor,
+    const volatile int32_t* d_oob_flag) {
     __shared__ int s_all_finite[256];
     const double nan_val = nan("");
+    const bool oob_fault = (d_oob_flag != nullptr && *d_oob_flag != 0);
 
     for (int64_t k = blockIdx.x; k < b; k += gridDim.x) {
         const int64_t base = k * dof_per_frame;
-        int local_ok = 1;
+        int local_ok = oob_fault ? 0 : 1;
 
         for (int64_t j = threadIdx.x; j < dof_per_frame; j += blockDim.x) {
             const double q = d_positions[base + j];
@@ -152,7 +152,8 @@ __global__ void finalize_outputs_kernel(
             if (threadIdx.x == 0) {
                 d_energies[k] = nan_val;
                 if (d_status) {
-                    d_status[k] = PYRPMD_CUDA_STRUCTURE_NONFINITE_V1;
+                    d_status[k] = oob_fault ? PYRPMD_CUDA_STRUCTURE_OUT_OF_DOMAIN_V1
+                                            : PYRPMD_CUDA_STRUCTURE_NONFINITE_V1;
                 }
             }
             for (int64_t j = threadIdx.x; j < dof_per_frame; j += blockDim.x) {
@@ -304,7 +305,8 @@ void CudaExecState::finalize_outputs_on_caller_stream(
     int64_t b,
     int64_t natoms,
     double coordinate_factor,
-    double energy_factor) {
+    double energy_factor,
+    const volatile int32_t* d_oob_flag) {
     CudaDeviceGuard guard(device_id_);
 
     const auto caller_stream = static_cast<cudaStream_t>(caller_stream_raw);
@@ -325,7 +327,7 @@ void CudaExecState::finalize_outputs_on_caller_stream(
     const double force_factor = energy_factor * coordinate_factor;
     finalize_outputs_kernel<<<blocks, threads, 0, caller_stream>>>(
         d_positions, d_energies, d_forces, d_structure_status,
-        b, dof, coordinate_factor, energy_factor, force_factor);
+        b, dof, coordinate_factor, energy_factor, force_factor, d_oob_flag);
     check_cuda(cudaGetLastError(), "finalize_outputs_kernel launch");
 }
 

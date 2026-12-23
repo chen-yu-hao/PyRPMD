@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import tempfile
 
-from pyrpmd.io import jsonable, _replace_text_file
+from pyrpmd.core.io import atomic_replace, jsonable
 from .drpmd_persistence import _load_npz
 
 LEGACY_PARENT_KIND = "PyRPMD.drpmd.parent-checkpoint.v1"
@@ -117,7 +117,7 @@ class ParentRecordLedger:
                     digest = _advance_digest(digest, line)
                 stream.flush()
                 os.fsync(stream.fileno())
-            _replace_text_file(temporary, self.path)
+            atomic_replace(temporary, self.path)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)

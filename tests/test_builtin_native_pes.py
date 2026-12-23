@@ -17,7 +17,6 @@ from pyrpmd.potentials import (
     MorsePairPotential,
     PeriodicCosinePotential,
     PotentialError,
-    validate_result,
 )
 from pyrpmd.potentials.cabi import DP, Error, I32, Input, Output
 from pyrpmd.potentials.native import NativePESBinding

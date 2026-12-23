@@ -37,6 +37,9 @@ tests:
         - pyrpmd
         - pyrpmd._native
         - pyrpmd._thermal
+        - pyrpmd._electronic
+        - pyrpmd._subspace
+        - pyrpmd._mbar
       pip_check: true
   - script: python tests/wheel_smoke.py
     files:
@@ -47,8 +50,9 @@ about:
   repository: https://github.com/chen-yu-hao/PyRPMD
   documentation: https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/index.md
   summary: Ring-polymer dynamics, reaction networks and adaptive free-energy sampling
-  license: MIT
+  license: MIT AND Apache-2.0
   license_file:
     - LICENSE
     - THIRD_PARTY_NOTICES.md
     - native/thermal-NOTICE.md
+    - src/pyrpmd/potentials/_licenses/chempotpy-APACHE-2.0.txt

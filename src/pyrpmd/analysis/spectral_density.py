@@ -259,7 +259,7 @@ def harmonic_bath_spectral_density(
     weights = 0.5 * np.pi * c**2 / (m * modes)
     if broadening is None:
         out = np.zeros_like(omega)
-        for Om, weight in zip(modes, weights):
+        for Om, weight in zip(modes, weights, strict=False):
             idx = int(np.argmin(np.abs(omega - Om)))
             if np.isclose(omega[idx], Om, rtol=1e-10, atol=1e-12):
                 out[idx] += weight
@@ -271,7 +271,7 @@ def harmonic_bath_spectral_density(
     # Normalize each Gaussian on the supplied half-line grid.  This keeps the
     # discretized integrated weight equal to the delta-mode weight even when
     # the grid is finite and the mode lies close to a boundary.
-    for Om, weight in zip(modes, weights):
+    for Om, weight in zip(modes, weights, strict=False):
         g = np.exp(-0.5 * ((omega - Om) / sigma) ** 2)
         norm = _trapezoid(g, omega) if omega.size > 1 else g[0]
         if norm > 0:

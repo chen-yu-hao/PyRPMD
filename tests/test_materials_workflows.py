@@ -217,7 +217,6 @@ def test_initial_observation_failure_has_recoverable_state(tmp_path, monkeypatch
     import pyrpmd.workflows.materials as module
     cfg = config()
     cfg["sampling"]["equilibration_steps"] = 0
-    original = module.quantum_observables
     with monkeypatch.context() as patch:
         patch.setattr(module, "quantum_observables", lambda *args: (_ for _ in ()).throw(RuntimeError("initial failure")))
         with pytest.raises(RuntimeError, match="initial failure"):

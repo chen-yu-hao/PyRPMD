@@ -34,7 +34,7 @@ def marginalize_fes(free_energy, edges, beta, *, axes=0, mask=None, selection=No
         raise ValueError("one edge array is required per FES dimension")
     bounds = [np.asarray(e, float) for e in edges]
     if any(e.shape != (n + 1,) or not np.isfinite(e).all() or np.any(np.diff(e) <= 0)
-           for e, n in zip(bounds, free.shape)):
+           for e, n in zip(bounds, free.shape, strict=False)):
         raise ValueError("edges must be finite, strictly increasing and match the FES")
     invalid = ~np.isfinite(free)
     if mask is not None:
@@ -77,8 +77,8 @@ def project_run(directory, *, axes, output, selection_file=None):
     """Project a saved FES without running dynamics; persist source provenance."""
     import json
     from pathlib import Path
-    from ..checkpoint import atomic_savez
-    from ..io import file_sha256, write_json
+    from ..core.checkpoint import atomic_savez
+    from ..core.io import file_sha256, write_json
     from .fes_result import FESResult
 
     source = Path(directory)

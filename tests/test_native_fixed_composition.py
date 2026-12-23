@@ -9,7 +9,7 @@ from pyrpmd.block_propagation import PropagationError
 from pyrpmd.cv import Cartesian
 from pyrpmd.dynamics import Dynamics, INTEGRATORS, native_capabilities
 
-from test_native_propagation import CompiledPotential, native_library, state
+from test_native_propagation import CompiledPotential, native_library, state  # noqa: F401, state
 
 
 pytestmark = pytest.mark.skipif(not native_capabilities()["available"], reason="native build required")
@@ -34,7 +34,7 @@ def _assert_fixed(dynamics, snapshot):
 @pytest.mark.parametrize("scheme", INTEGRATORS)
 @pytest.mark.parametrize("api", ["propagate", "propagate_block"])
 @pytest.mark.parametrize("biased", [False, True])
-def test_fixed_native_blocks_match_independent_numpy_map(native_library, monkeypatch, scheme, api, biased):
+def test_fixed_native_blocks_match_independent_numpy_map(native_library, monkeypatch, scheme, api, biased):  # noqa: F811
     native_pes = CompiledPotential(native_library)
     dynamics, actual = _system(native_pes, scheme)
     reference, expected = _system(CompiledPotential(native_library), scheme, native=False)
@@ -67,7 +67,7 @@ def test_fixed_native_blocks_match_independent_numpy_map(native_library, monkeyp
 
 
 @pytest.mark.parametrize("nonfinite", [0, 1])
-def test_fixed_native_failure_preserves_valid_prefix_without_python_retry(native_library, nonfinite):
+def test_fixed_native_failure_preserves_valid_prefix_without_python_retry(native_library, nonfinite):  # noqa: F811
     potential = CompiledPotential(native_library)
     dynamics, actual = _system(potential)
     actual.step, actual.time = 11, .7
@@ -85,7 +85,7 @@ def test_fixed_native_failure_preserves_valid_prefix_without_python_retry(native
     _assert_fixed(dynamics, actual)
 
 
-def test_fixed_native_transactional_block_rolls_back_entire_state(native_library):
+def test_fixed_native_transactional_block_rolls_back_entire_state(native_library):  # noqa: F811
     potential = CompiledPotential(native_library)
     dynamics, actual = _system(potential)
     before, rng = actual.copy(), copy.deepcopy(dynamics.rng.bit_generator.state)
@@ -100,7 +100,7 @@ def test_fixed_native_transactional_block_rolls_back_entire_state(native_library
     assert dynamics.propagation_stats["native_steps"] == 0
 
 
-def test_fixed_projection_requires_native_api_marker_before_state_mutation(native_library, monkeypatch):
+def test_fixed_projection_requires_native_api_marker_before_state_mutation(native_library, monkeypatch):  # noqa: F811
     dynamics, actual = _system(CompiledPotential(native_library))
     before = actual.copy()
     monkeypatch.setattr(dynamics.integrator._native, "FIXED_ATOMS_API", 0)
@@ -111,7 +111,7 @@ def test_fixed_projection_requires_native_api_marker_before_state_mutation(nativ
     np.testing.assert_array_equal(actual.p, before.p)
 
 
-def test_mobile_constraint_with_fixed_substrate_retains_python_fallback(native_library):
+def test_mobile_constraint_with_fixed_substrate_retains_python_fallback(native_library):  # noqa: F811
     dynamics, actual = _system(CompiledPotential(native_library))
     actual.q[:, 1, 0] = 0.0
     actual.p[:, 1, 0] -= actual.p[:, 1, 0].mean()

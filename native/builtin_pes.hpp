@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 #include "include/pyrpmd/pes_api_v1.h"
+#include "py_compat.hpp"
 
 namespace builtin_pes {
 
@@ -39,25 +40,32 @@ struct Context {
     Context(Kind kind_, int64_t natoms_) : kind(kind_), natoms(natoms_) {}
 };
 
-inline double pairwise_sum(const double* values, int64_t n) noexcept {
+inline double harmonic_pairwise_sum(const double* q, const double* center,
+                                    const double* k, int64_t start, int64_t n) noexcept {
     if (n <= 0) return 0.;
     if (n <= 128) {
         double lanes[8] = {0., 0., 0., 0., 0., 0., 0., 0.};
         int64_t i = 0;
         for (; i + 8 <= n; i += 8) {
-            lanes[0] += values[i];     lanes[1] += values[i + 1];
-            lanes[2] += values[i + 2]; lanes[3] += values[i + 3];
-            lanes[4] += values[i + 4]; lanes[5] += values[i + 5];
-            lanes[6] += values[i + 6]; lanes[7] += values[i + 7];
+            for (int lane = 0; lane < 8; ++lane) {
+                const int64_t idx = start + i + lane;
+                const double d = q[idx] - center[idx];
+                lanes[lane] += (k[idx] * d) * d;
+            }
         }
         double result = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3]))
                       + ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
-        for (; i < n; ++i) result += values[i];
+        for (; i < n; ++i) {
+            const int64_t idx = start + i;
+            const double d = q[idx] - center[idx];
+            result += (k[idx] * d) * d;
+        }
         return result;
     }
     int64_t split = n / 2;
     split -= split % 8;
-    return pairwise_sum(values, split) + pairwise_sum(values + split, n - split);
+    return harmonic_pairwise_sum(q, center, k, start, split)
+         + harmonic_pairwise_sum(q, center, k, start + split, n - split);
 }
 
 inline void message(pyrpmd_error_v1* error, const char* text) noexcept {
@@ -110,10 +118,25 @@ extern "C" inline pyrpmd_rc_v1 pyrpmd_builtin_evaluate_v1(
     } else if (output->structure_message_stride || output->structure_messages_capacity) {
         return reject(error, "omitted built-in PES messages require zero sizes");
     }
+    const size_t pos_bytes = static_cast<size_t>(count) * sizeof(double);
+    const size_t ene_bytes = static_cast<size_t>(batches) * sizeof(double);
+    const size_t sta_bytes = static_cast<size_t>(batches) * sizeof(pyrpmd_structure_status_v1);
+    const size_t msg_bytes = output->structure_messages
+        ? static_cast<size_t>(batches * output->structure_message_stride) : 0;
+    if (pyrpmd_native::overlaps(input->positions, pos_bytes, output->energies, ene_bytes)
+        || pyrpmd_native::overlaps(input->positions, pos_bytes, output->forces, pos_bytes)
+        || pyrpmd_native::overlaps(input->positions, pos_bytes, output->structure_status, sta_bytes)
+        || pyrpmd_native::overlaps(input->positions, pos_bytes, output->structure_messages, msg_bytes)
+        || pyrpmd_native::overlaps(output->energies, ene_bytes, output->forces, pos_bytes)
+        || pyrpmd_native::overlaps(output->energies, ene_bytes, output->structure_status, sta_bytes)
+        || pyrpmd_native::overlaps(output->energies, ene_bytes, output->structure_messages, msg_bytes)
+        || pyrpmd_native::overlaps(output->forces, pos_bytes, output->structure_status, sta_bytes)
+        || pyrpmd_native::overlaps(output->forces, pos_bytes, output->structure_messages, msg_bytes)
+        || pyrpmd_native::overlaps(output->structure_status, sta_bytes, output->structure_messages, msg_bytes)) {
+        return reject(error, "built-in PES input and output buffers must not overlap");
+    }
     const double pi = std::acos(-1.);
     const double nan = std::numeric_limits<double>::quiet_NaN();
-    std::vector<double> harmonic_terms;
-    if (context.kind == Kind::harmonic) harmonic_terms.resize(static_cast<size_t>(dims));
     for (int64_t b = 0; b < batches; ++b) {
         const double* q = input->positions + b * dims;
         double* f = output->forces + b * dims;
@@ -131,11 +154,10 @@ extern "C" inline pyrpmd_rc_v1 pyrpmd_builtin_evaluate_v1(
         case Kind::harmonic:
             for (int64_t j = 0; j < dims; ++j) {
                 const double d = q[j] - context.center[j];
-                const double kd = context.k[j] * d;
-                harmonic_terms[static_cast<size_t>(j)] = kd * d;
-                f[j] = -kd;
+                f[j] = -(context.k[j] * d);
             }
-            energy = .5 * pairwise_sum(harmonic_terms.data(), dims);
+            energy = .5 * harmonic_pairwise_sum(
+                q, context.center.data(), context.k.data(), 0, dims);
             break;
         case Kind::morse_pair: {
             const int64_t a = context.atoms[0], c = context.atoms[1];
@@ -230,13 +252,7 @@ extern "C" inline pyrpmd_rc_v1 pyrpmd_builtin_evaluate_v1(
 // pointer are leased by NativePESBinding together with their owning capsule.
 constexpr const char* capsule_name = "pyrpmd.BuiltinPES.v1";
 
-struct OwnedObject {
-    PyObject* value;
-    explicit OwnedObject(PyObject* value_) : value(value_) {}
-    ~OwnedObject() { Py_XDECREF(value); }
-    OwnedObject(const OwnedObject&) = delete;
-    OwnedObject& operator=(const OwnedObject&) = delete;
-};
+
 
 inline PyObject* parameter(PyObject* spec, const char* name) {
     PyObject* value = PyDict_GetItemString(spec, name);
@@ -260,33 +276,33 @@ inline double scalar(PyObject* spec, const char* name, bool positive = false) {
 
 inline int64_t integer(PyObject* value) {
     if (PyBool_Check(value)) throw std::invalid_argument("built-in PES indices and counts must be integers");
-    OwnedObject indexed(PyNumber_Index(value));
-    if (!indexed.value) throw std::invalid_argument("built-in PES indices and counts must be integers");
-    const long long result = PyLong_AsLongLong(indexed.value);
+    pyrpmd_native::PyRef indexed(PyNumber_Index(value), "built-in PES indices and counts must be integers");
+    if (!indexed.p) throw std::invalid_argument("built-in PES indices and counts must be integers");
+    const long long result = PyLong_AsLongLong(indexed.p);
     if (PyErr_Occurred()) throw std::invalid_argument("built-in PES integer is out of range");
     return static_cast<int64_t>(result);
 }
 
 inline std::vector<double> vector(PyObject* spec, const char* name, int64_t size) {
-    OwnedObject sequence(PySequence_Fast(parameter(spec, name), "built-in PES parameter must be a sequence"));
-    if (!sequence.value) throw std::invalid_argument("built-in PES parameter must be a sequence");
-    if (PySequence_Fast_GET_SIZE(sequence.value) != size)
+    pyrpmd_native::PyRef sequence(PySequence_Fast(parameter(spec, name), "built-in PES parameter must be a sequence"), "built-in PES parameter must be a sequence");
+    if (!sequence.p) throw std::invalid_argument("built-in PES parameter must be a sequence");
+    if (PySequence_Fast_GET_SIZE(sequence.p) != size)
         throw std::invalid_argument(std::string("invalid built-in PES parameter size: ") + name);
     std::vector<double> result(static_cast<size_t>(size));
     for (int64_t i = 0; i < size; ++i)
-        result[i] = real(PySequence_Fast_GET_ITEM(sequence.value, i));
+        result[i] = real(PySequence_Fast_GET_ITEM(sequence.p, i));
     return result;
 }
 
 inline std::vector<int64_t> atom_indices(PyObject* value, int64_t natoms) {
     if (value == Py_None) return {};
-    OwnedObject sequence(PySequence_Fast(value, "built-in PES atoms must be a sequence"));
-    if (!sequence.value) throw std::invalid_argument("built-in PES atoms must be a sequence");
-    const Py_ssize_t size = PySequence_Fast_GET_SIZE(sequence.value);
+    pyrpmd_native::PyRef sequence(PySequence_Fast(value, "built-in PES atoms must be a sequence"), "built-in PES atoms must be a sequence");
+    if (!sequence.p) throw std::invalid_argument("built-in PES atoms must be a sequence");
+    const Py_ssize_t size = PySequence_Fast_GET_SIZE(sequence.p);
     if (size < 1) throw std::invalid_argument("built-in PES atom selection must be nonempty");
     std::vector<int64_t> result(static_cast<size_t>(size));
     for (Py_ssize_t i = 0; i < size; ++i) {
-        result[i] = integer(PySequence_Fast_GET_ITEM(sequence.value, i));
+        result[i] = integer(PySequence_Fast_GET_ITEM(sequence.p, i));
         if (result[i] < 0 || result[i] >= natoms)
             throw std::invalid_argument("built-in PES atom index out of range");
     }

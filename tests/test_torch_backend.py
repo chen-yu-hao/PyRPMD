@@ -565,3 +565,55 @@ def test_pile_sampling_preserves_harmonic_configurational_variance(beads):
     centroid_variance = state.q.mean(dim=1).square().mean()
     torch.testing.assert_close(centroid_variance, torch.tensor(1 / (beta * stiffness),
                                dtype=torch.float64), atol=0., rtol=0.04)
+
+
+def test_torch_pes_from_provider_builtin_and_strict_fp32():
+    from pyrpmd.potentials import HarmonicPotential, PotentialError
+    from pyrpmd.potentials.base import BorrowedTensorPotential
+
+    default_pes = TorchPES(Harmonic())
+    assert default_pes.dtype == torch.float64
+
+    builtin = HarmonicPotential(k=0.25)
+    pes32 = TorchPES.from_provider(builtin, dtype=torch.float32)
+    assert pes32.dtype == torch.float32
+    q32 = torch.ones((2, 1, 3), dtype=torch.float32) * 0.5
+    out = pes32.evaluate_tensor(q32)
+    assert out.energy.dtype == torch.float32 and out.forces.dtype == torch.float32
+
+    dyn32 = TorchDynamics(builtin, [2.0], 4.0, 2, 0.02, dtype=torch.float32)
+    assert dyn32.dtype == torch.float32
+    state32 = TorchState.from_arrays(np.ones((1, 2, 1, 3)) * 0.1, np.zeros((1, 2, 1, 3)), dtype=torch.float32)
+    dyn32.step(state32)
+    assert state32.q.dtype == torch.float32 and state32.step == 1
+
+    # Refusal to silently fall back to float64 when FP32 conversion fails:
+    class StubbornFloat64Module(torch.nn.Module):
+        metadata = {"batch_independent": True}
+
+        def __init__(self):
+            super().__init__()
+            self.k = torch.nn.Parameter(torch.tensor(1.0, dtype=torch.float64), requires_grad=False)
+
+        def to(self, *args, **kwargs):
+            return self  # broken .to() refuses to cast self.k to float32
+
+        def forward(self, q):
+            return 0.5 * self.k * q.square().sum(dim=(1, 2))
+
+    with pytest.raises(PotentialError, match="without fallback"):
+        TorchPES(StubbornFloat64Module(), dtype=torch.float32)
+
+    class FailingFP32Provider:
+        def as_torch_module(self, *, dtype=None, device="cpu"):
+            raise RuntimeError("fp32 unsupported")
+
+    with pytest.raises(PotentialError, match="fp32 unsupported"):
+        TorchPES.from_provider(FailingFP32Provider(), dtype=torch.float32)
+
+    borrowed64 = BorrowedTensorPotential(
+        builtin, torch.device("cpu"), torch.float64, {"batch_independent": True},
+        lambda q: out,
+    )
+    with pytest.raises(PotentialError, match="refusing implicit cast"):
+        TorchPES.from_provider(borrowed64, dtype=torch.float32)

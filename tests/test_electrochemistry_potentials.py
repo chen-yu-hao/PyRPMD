@@ -92,7 +92,7 @@ def test_nonlinear_convex_electronic_surface_matches_independent_root_and_force(
     q = np.array([[[-0.7, 0.2, 0]], [[2.0, -0.5, 0]]])
     pes = AdiabaticElectrodePotential(Quartic(), reservoir(0.11), electron_bounds=(-2, 3), chemical_potential_tolerance_au=1e-13)
     result = pes.solve(q)
-    expected = [brentq(lambda n: 1.3 * n + 0.8 * n**3 - 0.4 * x - 0.11, -2, 3) for x in q[:, 0, 0]]
+    expected = [brentq(lambda n, x=x: 1.3 * n + 0.8 * n**3 - 0.4 * x - 0.11, -2, 3) for x in q[:, 0, 0]]
     np.testing.assert_allclose(result.electron_numbers, expected, atol=1e-12)
     assert check_potential(pes, q)["max_absolute_force_error"] < 1e-9
 
@@ -241,7 +241,11 @@ def test_outer_factory_contract_failure_closes_its_owned_model(monkeypatch):
     model = ChargingModel()
     closed = []
     model.close = lambda: closed.append(True)
-    pes = AdiabaticElectrodePotential(model, reservoir(), electron_bounds=(-1, 1))
+    borrowed = AdiabaticElectrodePotential(model, reservoir(), electron_bounds=(-1, 1))
+    borrowed.close()
+    assert closed == []
+
+    pes = AdiabaticElectrodePotential(model, reservoir(), electron_bounds=(-1, 1), owns_model=True)
     monkeypatch.setattr("pyrpmd.potentials.import_object", lambda value: lambda **kw: pes)
     with pytest.raises(PotentialError, match="atomic units"):
         make_potential({"provider": "python", "factory": "unused:builder", "units": {"energy": "eV"}})

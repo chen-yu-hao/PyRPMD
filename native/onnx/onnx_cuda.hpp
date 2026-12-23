@@ -49,7 +49,8 @@ public:
         int64_t b,
         int64_t natoms,
         double coordinate_factor,
-        double energy_factor);
+        double energy_factor,
+        const volatile int32_t* d_oob_flag = nullptr);
 
 private:
     int device_id_ = 0;

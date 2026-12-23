@@ -52,7 +52,7 @@ def main():
         first = run(config, output=directory)
         second = resume_run(directory, execution={"block_steps": 7})
 
-        def check():
+        def check(first=first, second=second, task=task, directory=directory):
             assert first["samples_per_replica"] == [81, 81, 81]
             assert first["samples_per_replica"] == second["samples_per_replica"]
             assert first["coordinate_convention"] == "continuous_unwrapped_ring_polymer_centroids"
@@ -82,7 +82,7 @@ def main():
             report = analyze_run(directory, recompute=True,
                                  diffusion={"axes": [0], "fit_range": [None, None]})
 
-            def check_analysis():
+            def check_analysis(report=report):
                 assert report["diffusion"]["input"]["axes"] == [0]
                 assert report["analysis_status"] == "ballistic_or_drifting"
 

@@ -20,14 +20,16 @@ concurrency:
 
 jobs:
   ni-h-eam:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: sudo apt-get update && sudo apt-get install -y libopenmpi-dev openmpi-bin
@@ -49,7 +51,7 @@ jobs:
           --modes serial,process,batch,process_batch,mpi,mpi_batch,mpi_dynamic,mpi_dynamic_batch
           --mpi-command "mpiexec --map-by :OVERSUBSCRIBE -n 2"
           --mpi-dynamic-command "mpiexec --map-by :OVERSUBSCRIBE -n 3"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: ni-h-eam-finite-pilot

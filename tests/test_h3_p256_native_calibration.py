@@ -1,7 +1,6 @@
 """Bounded authorization, resource and state-envelope tests; no PES evaluations."""
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 from types import SimpleNamespace

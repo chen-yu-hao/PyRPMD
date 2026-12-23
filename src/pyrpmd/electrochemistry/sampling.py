@@ -14,10 +14,10 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..dynamics import Dynamics, State
+from ..engine.dynamics import Dynamics, State
 from ..potentials.base import coordinates
 from ..potentials.cache import StepEvaluationCache
-from ..validation import nonnegative_integer as _integer
+from ..core.validation import nonnegative_integer as _integer
 from .potentials import FixedElectronNumberPotential, evaluate_electronic
 from .reservoir import ElectronReservoir, _electron_bounds
 from .reservoir import _finite_real as _real

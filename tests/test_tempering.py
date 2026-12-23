@@ -509,3 +509,35 @@ def test_fes_umbrella_hremd_and_frozen_metadynamics_whitelist(tmp_path):
     }
     with pytest.raises(ValueError, match="evolving metadynamics"):
         resolve_tempering(invalid, system())
+
+
+def test_tempering_worker_init_exits_provider_cm_when_static_raises(monkeypatch):
+    import pyrpmd.parallel.worker_pool as worker_pool
+    import pyrpmd.workflows.tempering as tempering_mod
+
+    events = []
+
+    class _LeakyProviderCM:
+        def __enter__(self):
+            events.append("enter")
+            return object()
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append(("exit", exc_type))
+            return False
+
+    cfg = config()
+    cfg["tempering"] = {"temperatures": ["220 K", "360 K"], "exchange_interval_steps": 2}
+
+    monkeypatch.setattr(worker_pool, "task_potential", lambda *args, **kwargs: _LeakyProviderCM())
+    monkeypatch.setattr(
+        tempering_mod,
+        "_static",
+        lambda _provider: (_ for _ in ()).throw(RuntimeError("static check boom")),
+    )
+
+    with pytest.raises(RuntimeError, match="static check boom"):
+        tempering_mod._init_tempering_worker(cfg, system())
+
+    assert events[0] == "enter"
+    assert len(events) == 2 and events[1][0] == "exit" and events[1][1] is RuntimeError

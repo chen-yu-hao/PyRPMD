@@ -12,7 +12,7 @@ import tempfile
 import numpy as np
 import h5py
 import pyrpmd
-from pyrpmd import _native, _thermal, _mbar
+from pyrpmd import _native, _thermal, _electronic, _subspace, _mbar
 from pyrpmd.constants import BOHR_ANGSTROM
 from pyrpmd.dynamics import Dynamics, State, native_capabilities
 from pyrpmd.potentials import FreePotential, HarmonicPotential
@@ -27,8 +27,11 @@ def main():
     assert source not in Path(pyrpmd.__file__).resolve().parents, pyrpmd.__file__
     capabilities = native_capabilities()
     assert capabilities["available"], capabilities
-    for module in (_native, _thermal, _mbar):
+    for module in (_native, _thermal, _electronic, _subspace, _mbar):
         assert Path(module.__file__).suffix in {".so", ".pyd"}, module.__file__
+    assert callable(getattr(_electronic, "mapping_flow", None))
+    for fn in ("create", "evaluate", "advance"):
+        assert callable(getattr(_subspace, fn, None)), fn
     if sys.platform.startswith("linux"):
         assert capabilities["openmp"], capabilities
     rng = np.random.default_rng(818)

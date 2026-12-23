@@ -189,7 +189,7 @@ def write_centroid_path(output, streams, *, masses, reference, permutations, bet
         "coordinates": "bohr; covariances mass weighted (sqrt(m) x)",
         "complete_windows": int(complete.sum()), "windows": int(len(centers)),
     }
-    from ..checkpoint import atomic_savez
+    from ..core.checkpoint import atomic_savez
 
     atomic_savez(path, window_center=centers, count=count, xi_mean=xi_mean, xi_variance=xi_var,
                  centroid=centroids, centroid_covariance=centroid_cov, bead_covariance=bead_cov,
@@ -258,11 +258,11 @@ class RingPolymerMeanPath:
             n = len(self.masses)
             ref = np.asarray(self.reference, dtype=float)
             order = np.argsort(ref @ axis)
-            lookup = {pair: k for k, pair in enumerate(zip(*np.triu_indices(n, 1)))}
+            lookup = {pair: k for k, pair in enumerate(zip(*np.triu_indices(n, 1), strict=False))}
             out = np.zeros_like(self.centroid)
             for w, row in enumerate(self.mean_distance):
                 position = np.zeros(n)
-                for a, b in zip(order[:-1], order[1:]):
+                for a, b in zip(order[:-1], order[1:], strict=False):
                     position[b] = position[a] + row[lookup[(min(a, b), max(a, b))]]
                 position -= np.sum(position * self.masses) / self.masses.sum()
                 out[w] = position[:, None] * axis[None, :]
@@ -395,7 +395,7 @@ def mean_path_from_rate_run(directory) -> RingPolymerMeanPath:
             break
     else:
         raise ValueError(f"No {FILENAME} in {root}; run the rate with output.centroid_path = true")
-    from ..checkpoint import load_checkpoint
+    from ..core.checkpoint import load_checkpoint
 
     with load_checkpoint(path) as data:
         metadata = json.loads(str(data["metadata"]))

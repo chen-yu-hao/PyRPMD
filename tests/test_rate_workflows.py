@@ -4,9 +4,9 @@ import unittest
 from pathlib import Path
 import numpy as np
 
-from pyrpmd.cv import Distance, RPMDrateCoordinate
+from pyrpmd.cv import Distance
 from pyrpmd.dynamics import Dynamics, State
-from pyrpmd.potentials import FreePotential, HarmonicPotential, PESResult
+from pyrpmd.potentials import FreePotential, HarmonicPotential
 from pyrpmd.system import System
 from pyrpmd.workflows.fes import run_fes, resolve_umbrellas, reanalyze_fes, _fingerprint
 from pyrpmd.workflows.rate import (
@@ -247,7 +247,7 @@ class FESWorkflowTests(unittest.TestCase):
             self.assertEqual(rebuilt["data"]["free_energy"].shape, (7,))
             altered = copy.deepcopy(config)
             altered["beta"] *= 1.1
-            with self.assertRaises(Exception):
+            with self.assertRaises(ValueError):
                 run_fes(altered, system, directory)
 
     def test_mixed_units_and_2d_grid(self):

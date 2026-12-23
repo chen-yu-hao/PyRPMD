@@ -1,4 +1,4 @@
-"""Explicit, float64 tensor bindings for the materials Torch workflow.
+"""Explicit, float64/float32 tensor bindings for the materials Torch workflow.
 
 The bindings never call a NumPy evaluator. Analytic bindings own a snapshot of
 their parameters; module/ML bindings borrow an already configured provider.
@@ -9,14 +9,27 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import re
-import numpy as np
+import sys
 
-from .base import BackendUnavailableError
+from .base import (
+    BackendUnavailableError,
+    TensorPotential,
+    is_tensor_pes_result,
+    make_tensor_pes_result,
+    normalize_torch_dtype,
+    validate_torch_tensor,
+    wrap_legacy_torch_pes,
+)
 from .builtin import (
-    DoubleWellPotential, FreePotential, HarmonicPotential,
-    MorsePairPotential, PeriodicCosinePotential, _BUILTIN_EVALUATE,
+    DoubleWellPotential,
+    FreePotential,
+    HarmonicPotential,
+    MorsePairPotential,
+    PeriodicCosinePotential,
+    _BUILTIN_EVALUATE,
 )
 from .optional import TorchPotential
+from .registry import tensor_workflow_providers
 
 
 _TORCH_EVALUATE = TorchPotential.evaluate
@@ -34,18 +47,7 @@ TENSOR_WORKFLOW_ANALYTIC_MODELS = (
     "double_well",
     "periodic_cosine",
 )
-TENSOR_WORKFLOW_BRIDGE_PROVIDERS = (
-    "jaxpip",
-    "jax-dlpack",
-    "torch",
-    "mace-batched",
-    "nequip-batched",
-    "fairchem-batched",
-    "deepmd-batched",
-    "metatomic",
-    "cabi",
-    "native",
-)
+TENSOR_WORKFLOW_BRIDGE_PROVIDERS = tensor_workflow_providers()
 
 
 def validate_workflow_torch_provider_spec(
@@ -55,12 +57,12 @@ def validate_workflow_torch_provider_spec(
 
     Runs at input preflight without importing Torch/JAX or opening model files.
     """
-    from . import _LivePotentialSpec
+    from .base import LivePotentialSpec
 
     expected_dtype = "float64" if dtype is None else str(dtype).removeprefix("torch.")
     if expected_dtype not in ("float64", "float32"):
         raise ValueError(f"{context} dtype must be float64 or float32")
-    if isinstance(potential, _LivePotentialSpec):
+    if isinstance(potential, LivePotentialSpec):
         potential = potential.potential
     if isinstance(potential, Mapping):
         if not potential:
@@ -121,11 +123,13 @@ def _independent(metadata, *, explicit, expected_dtype="float64"):
     capabilities = metadata.get("capabilities", {})
     if not isinstance(capabilities, dict):
         raise ValueError("tensor workflow provider capabilities must be a mapping")
-    if ((explicit and metadata.get("batch_independent") is not True)
-            or metadata.get("batch_independent") is False
-            or metadata.get("trajectory_batch_safe") is False
-            or any(metadata.get(key) for key in ("stateful", "coupled_frames", "ring_polymer_coupled"))
-            or capabilities.get("stateful")):
+    if (
+        (explicit and metadata.get("batch_independent") is not True)
+        or metadata.get("batch_independent") is False
+        or metadata.get("trajectory_batch_safe") is False
+        or any(metadata.get(key) for key in ("stateful", "coupled_frames", "ring_polymer_coupled"))
+        or capabilities.get("stateful")
+    ):
         raise ValueError("tensor workflow requires an explicitly batch-independent, stateless provider")
     for name in ("dtype", "energy_dtype"):
         if name in metadata and metadata[name] != expected_dtype:
@@ -138,10 +142,10 @@ def _device(torch, value):
     except (TypeError, RuntimeError) as error:
         raise ValueError("tensor workflow device must be cpu or cuda[:index]") from error
     if requested.type not in ("cpu", "cuda") or (
-            requested.type == "cpu" and requested.index not in (None, 0)):
+        requested.type == "cpu" and requested.index not in (None, 0)
+    ):
         raise ValueError("tensor workflow device must be cpu or cuda[:index]")
     try:
-        # Resolve cuda to its current index and cpu:0 to cpu once at binding.
         return torch.empty(0, device=requested).device
     except (RuntimeError, AssertionError) as error:
         raise BackendUnavailableError(
@@ -149,177 +153,210 @@ def _device(torch, value):
         ) from error
 
 
-def _snapshot(value, name, *, shape=None, nonnegative=False):
-    raw = np.asarray(value)
-    if (raw.dtype.kind not in "iuf" or not np.isfinite(raw).all()
-            or (shape is not None and raw.shape != shape)
-            or (nonnegative and np.any(raw < 0))):
-        raise ValueError(f"invalid tensor workflow {name} parameters")
-    return np.array(raw, dtype=np.float64, copy=True)
+class ModuleTensorPotential:
+    """Standalone TensorPotential adapter for a torch.nn.Module (no engine dependency)."""
+
+    def __init__(
+        self,
+        model,
+        *,
+        device="cpu",
+        dtype=None,
+        length_factor=1.0,
+        energy_factor=1.0,
+        cell=None,
+        pbc=None,
+        periodic=False,
+        virial="none",
+    ):
+        import torch
+
+        self.dtype = normalize_torch_dtype(dtype)
+        self.device = _device(torch, device)
+        self.length_factor = float(length_factor)
+        self.energy_factor = float(energy_factor)
+        self._is_unit_length = self.length_factor == 1.0
+        self._is_unit_energy = self.energy_factor == 1.0
+        self._force_scale = self.energy_factor / self.length_factor
+        self._is_unit_force = self._force_scale == 1.0
+        self.periodic = bool(periodic)
+        self.virial_mode = virial
+        flags = torch.as_tensor([False] * 3 if pbc is None else pbc, device=self.device)
+        self.pbc = flags.detach().clone()
+        self.cell = None
+        if cell is not None:
+            cell64 = torch.as_tensor(cell, dtype=torch.float64, device=self.device).detach().clone()
+            cell64 /= self.length_factor
+            self.cell = cell64.to(dtype=self.dtype)
+        self._volume = None if self.cell is None else torch.linalg.det(self.cell).abs()
+        self._eye3 = torch.eye(3, dtype=self.dtype, device=self.device)
+        self.model = model.to(device=self.device, dtype=self.dtype).eval()
+        meta = getattr(model, "metadata", {}) or {}
+        self._analytic_fast_path = bool(
+            meta.get("analytic_forces") is True
+            and self.virial_mode != "autograd"
+            and not (self.virial_mode == "auto" and self.periodic and not meta.get("analytic_virial"))
+        )
+        self.metadata = {
+            "provider": "torch-tensor",
+            "batch_independent": True,
+            "trajectory_batch_safe": True,
+            "execution_device": str(self.device),
+        }
+        if self.dtype != torch.float64:
+            self.metadata["dtype"] = "float32"
+
+    @classmethod
+    def from_provider(cls, provider, *, dtype=None):
+        resolved_dtype = provider.metadata.get("dtype", "float64") if dtype is None else dtype
+        return cls(
+            provider.model,
+            device=provider.device,
+            dtype=resolved_dtype,
+            length_factor=provider.length_factor,
+            energy_factor=provider.energy_factor,
+            cell=provider.cell,
+            pbc=provider.pbc,
+            periodic=provider.periodic,
+            virial=provider.virial_mode,
+        )
+
+    def _unpack_output(self, out, frames, torch):
+        force = virial = stress = None
+        if isinstance(out, dict):
+            energy = out.get("energy", out.get("energies"))
+            force, virial, stress = out.get("forces"), out.get("virial"), out.get("stress")
+            if virial is not None and stress is not None:
+                raise ValueError("return either virial or stress, not both")
+        elif isinstance(out, (tuple, list)):
+            if len(out) != 2:
+                raise ValueError("model tuple must contain (energy, forces)")
+            energy, force = out
+        else:
+            energy = out
+        if not isinstance(energy, torch.Tensor) or energy.shape not in ((frames,), (frames, 1)):
+            raise ValueError("energy must be a tensor [frames] or [frames,1]")
+        energy = energy.reshape(frames)
+        validate_torch_tensor(energy, "energy", (frames,), self.device, self.dtype)
+        if stress is not None:
+            validate_torch_tensor(stress, "stress", (frames, 3, 3), self.device, self.dtype)
+            if self._volume is None:
+                raise ValueError("stress requires a cell")
+            virial = -stress * self._volume
+        return energy, force, virial
+
+    def _finalize_result(self, energy, force, virial, positions_shape, frames):
+        validate_torch_tensor(force, "forces", positions_shape, self.device, self.dtype)
+        if self.virial_mode == "provided" and virial is None:
+            raise ValueError("virial='provided' requires virial or stress")
+        if self.virial_mode == "none":
+            virial = None
+        if virial is not None:
+            validate_torch_tensor(virial, "virial", (frames, 3, 3), self.device, self.dtype)
+            virial = virial.detach() if self._is_unit_energy else (virial.detach() * self.energy_factor)
+        out_energy = energy.detach() if self._is_unit_energy else (energy.detach() * self.energy_factor)
+        out_force = force.detach() if self._is_unit_force else (force.detach() * self._force_scale)
+        return make_tensor_pes_result(out_energy, out_force, virial)
+
+    def evaluate_tensor(self, positions):
+        import torch
+
+        if not isinstance(positions, torch.Tensor) or positions.ndim != 3 or min(positions.shape) < 1:
+            raise ValueError("positions must be a nonempty tensor [frames,atoms,3]")
+        frames = positions.shape[0]
+        validate_torch_tensor(positions, "positions", (frames, positions.shape[1], 3), self.device, self.dtype)
+        if torch.is_inference_mode_enabled():
+            raise ValueError("use no_grad, not inference_mode: energy-only models need coordinate gradients")
+        if self._analytic_fast_path:
+            with torch.no_grad():
+                qe = positions.detach() if self._is_unit_length else (positions.detach() / self.length_factor)
+                if self.periodic:
+                    cell = None if self.cell is None else self.cell.expand(frames, 3, 3)
+                    out = self.model(qe, cell, self.pbc.expand(frames, 3))
+                else:
+                    out = self.model(qe)
+            energy, force, virial = self._unpack_output(out, frames, torch)
+            if force is not None and not (self.virial_mode == "auto" and self.periodic and virial is None):
+                return self._finalize_result(energy, force, virial, positions.shape, frames)
+            self._analytic_fast_path = False
+
+        with torch.enable_grad():
+            q_base = positions.detach() if self._is_unit_length else (positions.detach() / self.length_factor)
+            q = q_base.requires_grad_(True)
+            cell = None if self.cell is None else self.cell.expand(frames, 3, 3)
+            strain = None
+            qe = q
+            if self.virial_mode == "autograd" or (self.virial_mode == "auto" and self.periodic):
+                strain = torch.zeros((frames, 3, 3), dtype=self.dtype, device=self.device, requires_grad=True)
+                transform = self._eye3 + strain
+                qe = q @ transform.transpose(-1, -2)
+                if cell is not None:
+                    cell = cell @ transform.transpose(-1, -2)
+            out = self.model(qe, cell, self.pbc.expand(frames, 3)) if self.periodic else self.model(qe)
+            energy, force, virial = self._unpack_output(out, frames, torch)
+            derive_strain = strain is not None and (self.virial_mode == "autograd" or virial is None)
+            targets = ([q] if force is None else []) + ([strain] if derive_strain else [])
+            if targets:
+                if not energy.requires_grad:
+                    if force is None or self.virial_mode == "autograd":
+                        raise ValueError("detached model energy cannot supply forces/virial")
+                else:
+                    gradients = torch.autograd.grad(energy.sum(), targets, allow_unused=True)
+                    if all(g is None for g in gradients):
+                        raise ValueError("model energy is disconnected from coordinates/strain")
+                    it = iter(gradients)
+                    if force is None:
+                        g = next(it)
+                        force = torch.zeros_like(q) if g is None else -g
+                    if derive_strain:
+                        g = next(it)
+                        virial = torch.zeros_like(strain) if g is None else -g
+            return self._finalize_result(energy, force, virial, positions.shape, frames)
 
 
-def _builtin(provider, torch, TorchPES, device, *, torch_dtype=None):
+def make_module_torch_pes(model, *, device="cpu", dtype=None, length_factor=1.0, energy_factor=1.0,
+                          cell=None, pbc=None, periodic=False, virial="none"):
+    """Construct a TorchPES if torch_backend is loaded, else ModuleTensorPotential."""
+    mod = sys.modules.get("pyrpmd.engine.torch_backend")
+    torch_pes_cls = getattr(mod, "TorchPES", None) if mod is not None else None
+    cls = torch_pes_cls if isinstance(torch_pes_cls, type) else ModuleTensorPotential
+    return cls(
+        model,
+        device=device,
+        dtype=dtype,
+        length_factor=length_factor,
+        energy_factor=energy_factor,
+        cell=cell,
+        pbc=pbc,
+        periodic=periodic,
+        virial=virial,
+    )
+
+
+def _builtin(provider, torch, device, *, torch_dtype=None):
     kind = type(provider)
-    if ("evaluate" in provider.__dict__ or kind.evaluate is not _BUILTIN_EVALUATE[kind]):
+    if "evaluate" in provider.__dict__ or kind.evaluate is not _BUILTIN_EVALUATE[kind]:
         raise ValueError("overridden built-in evaluator requires an explicit tensor binding")
     dtype = torch.float64 if torch_dtype is None else torch_dtype
     dtype_label = "float32" if dtype == torch.float32 else "float64"
     _independent(provider.metadata, explicit=False, expected_dtype=dtype_label)
 
-    class Free(torch.nn.Module):
-        metadata = {"batch_independent": True, "analytic_forces": True, "analytic_virial": True}
-
-        def forward(self, q):
-            return {"energy": q.new_zeros(len(q)), "forces": torch.zeros_like(q),
-                    "virial": q.new_zeros((len(q), 3, 3))}
-
-    class Harmonic(torch.nn.Module):
-        metadata = {"batch_independent": True, "analytic_forces": True}
-
-        def __init__(self):
-            super().__init__()
-            for name in ("k", "center"):
-                value = _snapshot(getattr(provider, name), "harmonic " + name,
-                                  nonnegative=name == "k")
-                if value.ndim > 2:
-                    raise ValueError("tensor harmonic parameters cannot depend on the frame axis")
-                self.register_buffer(name, torch.from_numpy(value))
-
-        def forward(self, q):
-            try:
-                k = torch.broadcast_to(self.k, q.shape[1:])
-                center = torch.broadcast_to(self.center, q.shape[1:])
-            except RuntimeError as error:
-                raise ValueError("harmonic k and center must broadcast to [atoms,3]") from error
-            difference = q - center
-            return 0.5 * (k * difference.square()).sum((1, 2)), -k * difference
-
-    class MorsePair(torch.nn.Module):
-        metadata = {"batch_independent": True, "analytic_forces": True}
-
-        def __init__(self):
-            super().__init__()
-            atoms = tuple(provider.atoms)
-            if (len(atoms) != 2 or len(set(atoms)) != 2
-                    or any(isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) or int(i) < 0 for i in atoms)):
-                raise ValueError("invalid tensor workflow morse_pair atoms")
-            self.atom_a, self.atom_b = int(atoms[0]), int(atoms[1])
-            self.depth = float(_snapshot(provider.depth, "morse_pair depth", shape=()))
-            self.alpha = float(_snapshot(provider.alpha, "morse_pair alpha", shape=()))
-            self.equilibrium = float(_snapshot(provider.equilibrium, "morse_pair equilibrium", shape=()))
-            if min(self.depth, self.alpha, self.equilibrium) <= 0.0:
-                raise ValueError("invalid tensor workflow morse_pair parameters")
-
-        def forward(self, q):
-            if max(self.atom_a, self.atom_b) >= q.shape[1]:
-                raise ValueError("morse_pair atom index out of range")
-            d = q[:, self.atom_a] - q[:, self.atom_b]
-            r = torch.linalg.norm(d, dim=1)
-            valid = r > 1e-14
-            safe_r = torch.where(valid, r, torch.ones_like(r))
-            exp_term = torch.exp(-self.alpha * (safe_r - self.equilibrium))
-            one_minus_e = 1.0 - exp_term
-            v = self.depth * (one_minus_e * one_minus_e)
-            dv = 2.0 * self.depth * self.alpha * exp_term * one_minus_e
-            fa = -dv[:, None] * d / safe_r[:, None]
-            nan_v = torch.full_like(v, float("nan"))
-            v = torch.where(valid, v, nan_v)
-            fa = torch.where(valid[:, None], fa, torch.full_like(fa, float("nan")))
-            f = torch.zeros_like(q)
-            f[:, self.atom_a] = fa
-            f[:, self.atom_b] = -fa
-            return v, f
-
-    class DoubleWell(torch.nn.Module):
-        metadata = {"batch_independent": True, "analytic_forces": True}
-
-        def __init__(self):
-            super().__init__()
-            self.height = float(_snapshot(provider.height, "double_well height", shape=()))
-            self.width = float(_snapshot(provider.width, "double_well width", shape=()))
-            self.confinement = float(_snapshot(provider.confinement, "double_well confinement",
-                                               shape=(), nonnegative=True))
-            atom, axis = provider.atom, provider.axis
-            if (isinstance(atom, (bool, np.bool_)) or not isinstance(atom, (int, np.integer)) or int(atom) < 0
-                    or isinstance(axis, (bool, np.bool_)) or not isinstance(axis, (int, np.integer))
-                    or int(axis) not in (0, 1, 2)
-                    or self.height <= 0.0 or self.width <= 0.0):
-                raise ValueError("invalid tensor workflow double_well parameters")
-            self.atom = int(atom)
-            self.axis = int(axis)
-
-        def forward(self, q):
-            if self.atom >= q.shape[1]:
-                raise ValueError("double_well atom index out of range")
-            qa = q[:, self.atom, self.axis]
-            y = qa / self.width
-            y2m1 = y * y - 1.0
-            v = self.height * (y2m1 * y2m1)
-            f = -self.confinement * q
-            vv = 0.5 * self.confinement * (q.square().sum(dim=(1, 2)) - qa * qa)
-            f[:, self.atom, self.axis] = -4.0 * self.height * y * y2m1 / self.width
-            return v + vv, f
-
-    class PeriodicCosine(torch.nn.Module):
-        metadata = {"batch_independent": True, "analytic_forces": True}
-
-        def __init__(self):
-            super().__init__()
-            for name, shape in (("height", (3,)), ("inverse", (3, 3)),
-                                ("perpendicular", (3, 3))):
-                value = _snapshot(getattr(provider, name), "periodic cosine " + name,
-                                  shape=shape, nonnegative=name == "height")
-                self.register_buffer(name, torch.from_numpy(value))
-            repeats = np.asarray(provider.repeats)
-            if repeats.shape != (3,) or repeats.dtype.kind not in "iu" or np.any(repeats < 1):
-                raise ValueError("periodic cosine repeats must be three positive integers")
-            self.register_buffer("repeats", torch.from_numpy(repeats.astype(np.float64)))
-            confinement = _snapshot(provider.confinement, "periodic cosine confinement",
-                                    shape=(), nonnegative=True)
-            self.confinement = float(confinement)
-            self.maximum_atom = None
-            atoms = None
-            if provider.atoms is not None:
-                atoms = np.asarray(provider.atoms)
-                if (atoms.ndim != 1 or atoms.dtype.kind not in "iu" or not len(atoms)
-                        or np.any(atoms < 0) or len(np.unique(atoms)) != len(atoms)
-                        or np.any(atoms > np.iinfo(np.int64).max)):
-                    raise ValueError("periodic cosine atoms must be distinct nonnegative indices")
-                self.maximum_atom = int(atoms.max())
-                atoms = torch.from_numpy(atoms.astype(np.int64, copy=True))
-            self.register_buffer("atoms", atoms)
-
-        def forward(self, q, cell, pbc):
-            # This is the original fixed-lattice model. Its NumPy provider has
-            # no variable-cell derivative or virial; neither is invented here.
-            if self.maximum_atom is not None and self.maximum_atom >= q.shape[1]:
-                raise ValueError("periodic_cosine atom index out of range")
-            selected = q if self.atoms is None else q[:, self.atoms]
-            phase = 2 * torch.pi * (selected @ self.inverse) * self.repeats
-            energy = 0.5 * (self.height * (1 - torch.cos(phase))).sum((1, 2))
-            gradient = torch.pi * self.height * self.repeats * torch.sin(phase)
-            force = -gradient @ self.inverse.T
-            if self.confinement:
-                perpendicular = selected @ self.perpendicular
-                energy = energy + 0.5 * self.confinement * perpendicular.square().sum((1, 2))
-                force = force - self.confinement * perpendicular
-            if self.atoms is not None:
-                full = torch.zeros_like(q)
-                full[:, self.atoms] = force
-                force = full
-            return energy, force
-
+    module = provider.as_torch_module(dtype=dtype, device=device)
     if kind is FreePotential:
-        result = TorchPES(Free(), device=device, dtype=dtype, virial="provided")
-    elif kind is HarmonicPotential:
-        result = TorchPES(Harmonic(), device=device, dtype=dtype, virial="none")
-    elif kind is MorsePairPotential:
-        result = TorchPES(MorsePair(), device=device, dtype=dtype, virial="none")
-    elif kind is DoubleWellPotential:
-        result = TorchPES(DoubleWell(), device=device, dtype=dtype, virial="none")
+        result = make_module_torch_pes(module, device=device, dtype=dtype, virial="provided")
+    elif kind is PeriodicCosinePotential:
+        result = make_module_torch_pes(
+            module,
+            device=device,
+            dtype=dtype,
+            cell=provider.cell,
+            pbc=provider.pbc,
+            periodic=True,
+            virial="none",
+        )
     else:
-        result = TorchPES(PeriodicCosine(), device=device, dtype=dtype, cell=provider.cell,
-                          pbc=provider.pbc, periodic=True, virial="none")
+        result = make_module_torch_pes(module, device=device, dtype=dtype, virial="none")
+
     source_name = {
         FreePotential: "free",
         HarmonicPotential: "harmonic",
@@ -328,48 +365,38 @@ def _builtin(provider, torch, TorchPES, device, *, torch_dtype=None):
         PeriodicCosinePotential: "periodic_cosine",
     }[kind]
     is_periodic = kind in (FreePotential, PeriodicCosinePotential)
-    result.metadata.update(source_provider=source_name, dtype=dtype_label,
-                           energy_dtype=dtype_label, periodic=is_periodic,
-                           supports_pbc=is_periodic)
+    result.metadata.update(
+        source_provider=source_name,
+        dtype=dtype_label,
+        energy_dtype=dtype_label,
+        periodic=is_periodic,
+        supports_pbc=is_periodic,
+    )
     return result
 
 
 def make_workflow_torch_pes(provider, *, device=None, dtype=None):
-    """Bind one provider to float64 (or explicit float32) tensor propagation without a host fallback.
-
-    Free, harmonic, morse_pair, double_well, and fixed-lattice periodic-cosine
-    bindings require the exact built-in class and its original evaluator.
-    Harmonic parameters may broadcast over atoms/Cartesian axes but cannot
-    select individual frames. Other models need an open module-backed
-    :class:`TorchPotential`, or an explicit ``as_torch_pes()`` bridge such as
-    the T04 batched ML providers or CUDA device-pointer :class:`CABIPotential`
-    plugins. Both source and returned adapter must declare independent,
-    stateless frames.
-
-    ``device`` selects the device for analytic snapshots. For borrowed providers
-    it must agree with their existing device: binding never moves a provider or
-    changes its precision. No binding closes the source provider. This binding
-    leaves finite-value checks to TorchDynamics's block boundary; its own
-    shape/device/dtype checks introduce no per-evaluation host synchronization.
-    Borrowed providers can still perform their existing validation/synchronization.
-    """
+    """Bind one provider to float64 (or explicit float32) tensor propagation without a host fallback."""
     try:
         import torch
     except ImportError as error:
         raise BackendUnavailableError("tensor workflow requires PyTorch; install pyrpmd[gpu]") from error
-    from ..torch_backend import TorchPES, TensorPESResult, _normalize_dtype, _tensor
-    from . import _LivePotentialSpec
+    from .base import LivePotentialSpec
 
-    target_dtype = _normalize_dtype(dtype)
+    target_dtype = normalize_torch_dtype(dtype)
     expected_label = "float32" if target_dtype == torch.float32 else "float64"
 
-    if isinstance(provider, _LivePotentialSpec):
+    if isinstance(provider, LivePotentialSpec):
         provider = provider.potential
     if getattr(provider, "closed", False):
         raise ValueError("tensor workflow cannot bind a closed provider")
     if type(provider) in _BUILTINS:
-        return _builtin(provider, torch, TorchPES, _device(torch, "cpu" if device is None else device),
-                        torch_dtype=target_dtype)
+        return _builtin(
+            provider,
+            torch,
+            _device(torch, "cpu" if device is None else device),
+            torch_dtype=target_dtype,
+        )
     bridge = getattr(provider, "as_torch_pes", None)
     if type(provider) is not TorchPotential and not callable(bridge):
         raise ValueError("provider has no supported tensor workflow binding; no NumPy fallback")
@@ -392,7 +419,7 @@ def make_workflow_torch_pes(provider, *, device=None, dtype=None):
         else:
             adapter = bridge()
     else:
-        if ("evaluate" in provider.__dict__ or type(provider).evaluate is not _TORCH_EVALUATE):
+        if "evaluate" in provider.__dict__ or type(provider).evaluate is not _TORCH_EVALUATE:
             raise ValueError("overridden Torch evaluator requires an explicit tensor binding")
         if provider.delegate is not None or not isinstance(provider.model, torch.nn.Module):
             raise ValueError("tensor workflow requires a module-backed TorchPotential, not a NumPy delegate")
@@ -401,9 +428,14 @@ def make_workflow_torch_pes(provider, *, device=None, dtype=None):
                 raise ValueError(f"tensor workflow model must retain {expected_label}; no precision conversion")
             if tensor.device != actual:
                 raise ValueError("tensor workflow model and provider device differ; no device conversion")
-        adapter = TorchPES.from_provider(provider, dtype=target_dtype)
-    if not isinstance(adapter, TorchPES):
-        raise ValueError("as_torch_pes must return a TorchPES")
+        mod = sys.modules.get("pyrpmd.engine.torch_backend")
+        torch_pes_cls = getattr(mod, "TorchPES", None) if mod is not None else None
+        if isinstance(torch_pes_cls, type):
+            adapter = torch_pes_cls.from_provider(provider, dtype=target_dtype)
+        else:
+            adapter = ModuleTensorPotential.from_provider(provider, dtype=target_dtype)
+    if not isinstance(adapter, TensorPotential):
+        raise ValueError("as_torch_pes must return a TensorPotential")
     _independent(getattr(adapter, "metadata", None), explicit=True, expected_dtype=expected_label)
     if _device(torch, adapter.device) != actual:
         raise ValueError("tensor bridge changed the provider device")
@@ -411,31 +443,34 @@ def make_workflow_torch_pes(provider, *, device=None, dtype=None):
     if declaration is not None and _device(torch, declaration) != actual:
         raise ValueError("tensor bridge device declaration is inconsistent")
 
-    class Borrowed(TorchPES):
-        def __init__(self):
-            self.provider, self.adapter = provider, adapter
-            self.device = actual
-            self.dtype = target_dtype
-            self.metadata = {**provider.metadata, **adapter.metadata}
-            self._source_device = str(provider.device)
+    source_device = str(provider.device)
 
-        def evaluate_tensor(self, positions):
-            if getattr(self.provider, "closed", False):
-                raise ValueError("borrowed tensor workflow provider is closed")
-            if str(self.provider.device) != self._source_device:
-                raise ValueError("borrowed tensor workflow provider device changed")
-            if not isinstance(positions, torch.Tensor) or positions.ndim != 3 or min(positions.shape) < 1:
-                raise ValueError("positions must be a nonempty tensor [frames,atoms,3]")
-            frames, atoms, _ = positions.shape
-            _tensor(positions, "positions", (frames, atoms, 3), self.device, self.dtype)
-            result = self.adapter.evaluate_tensor(positions)
-            if not isinstance(result, TensorPESResult):
-                raise ValueError("tensor bridge must return TensorPESResult")
-            _tensor(result.energy, "energy", (frames,), self.device, self.dtype)
-            _tensor(result.forces, "forces", positions.shape, self.device, self.dtype)
-            if result.virial is not None:
-                _tensor(result.virial, "virial", (frames, 3, 3), self.device, self.dtype)
-            return TensorPESResult(result.energy.detach(), result.forces.detach(),
-                                   None if result.virial is None else result.virial.detach())
+    def _evaluate_borrowed(positions):
+        if getattr(provider, "closed", False):
+            raise ValueError("borrowed tensor workflow provider is closed")
+        if str(provider.device) != source_device:
+            raise ValueError("borrowed tensor workflow provider device changed")
+        if not isinstance(positions, torch.Tensor) or positions.ndim != 3 or min(positions.shape) < 1:
+            raise ValueError("positions must be a nonempty tensor [frames,atoms,3]")
+        frames, atoms, _ = positions.shape
+        validate_torch_tensor(positions, "positions", (frames, atoms, 3), actual, target_dtype)
+        result = adapter.evaluate_tensor(positions)
+        if not is_tensor_pes_result(result):
+            raise ValueError("tensor bridge must return TensorPESResult")
+        validate_torch_tensor(result.energy, "energy", (frames,), actual, target_dtype)
+        validate_torch_tensor(result.forces, "forces", positions.shape, actual, target_dtype)
+        if result.virial is not None:
+            validate_torch_tensor(result.virial, "virial", (frames, 3, 3), actual, target_dtype)
+        return make_tensor_pes_result(
+            result.energy.detach(),
+            result.forces.detach(),
+            None if result.virial is None else result.virial.detach(),
+        )
 
-    return Borrowed()
+    return wrap_legacy_torch_pes(
+        provider,
+        actual,
+        target_dtype,
+        {**provider.metadata, **adapter.metadata},
+        _evaluate_borrowed,
+    )

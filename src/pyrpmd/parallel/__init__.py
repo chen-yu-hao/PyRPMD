@@ -1,30 +1,49 @@
-"""Task and bead parallelism with explicit resource ownership.
-
-MPI is optional. In MPI mode all ranks call ``run_tasks``; only world rank zero
-receives results. A task executes on its group leader and obtains its potential
-through ``make_task_potential``. Other ranks serve PES requests for that group.
-"""
+"""Task, process-pool, bead-parallel and MPI execution utilities."""
 
 from .execution import (
+    ExecutionPlan,
+    ProcessBeadPotential,
+    RootCallError,
     TaskExecutor,
+    blas_thread_limit,
+    broadcast,
+    execution_context,
     execution_plan,
     is_root,
     make_task_potential,
-    task_potential,
-    run_tasks,
-    ProcessBeadPotential,
-    broadcast,
+    optional_world,
+    process_dynamic_init,
     root_call,
+    run_tasks,
+    task_potential,
+)
+from .path_executor import PathTaskExecutor
+from .worker_pool import (
+    WorkerPoolSession,
+    WorkerState,
+    close_worker_resources,
+    open_worker_resources,
 )
 
 __all__ = [
+    "ExecutionPlan",
+    "PathTaskExecutor",
+    "ProcessBeadPotential",
+    "RootCallError",
     "TaskExecutor",
+    "WorkerPoolSession",
+    "WorkerState",
+    "blas_thread_limit",
+    "broadcast",
+    "close_worker_resources",
+    "execution_context",
     "execution_plan",
     "is_root",
     "make_task_potential",
-    "task_potential",
-    "run_tasks",
-    "ProcessBeadPotential",
-    "broadcast",
+    "open_worker_resources",
+    "optional_world",
+    "process_dynamic_init",
     "root_call",
+    "run_tasks",
+    "task_potential",
 ]

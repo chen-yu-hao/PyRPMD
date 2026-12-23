@@ -8,7 +8,7 @@ from pyrpmd import Dynamics, ForceSplitting, State
 from pyrpmd.potentials import HarmonicPotential, FreePotential
 from pyrpmd.potentials.contraction import SplitPotential
 from pyrpmd.propagation import NativeUnavailableError
-from test_native_propagation import native_library, CompiledPotential
+from test_native_propagation import CompiledPotential, native_library  # noqa: F401
 
 
 def initial():
@@ -134,7 +134,7 @@ def test_strict_native_rejects_missing_binding_without_rng_change():
     assert dynamics.operator_state_dict() == operators
 
 
-def test_native_provider_rebinding_never_reuses_old_force_cache(native_library):
+def test_native_provider_rebinding_never_reuses_old_force_cache(native_library):  # noqa: F811
     pytest.importorskip("pyrpmd._thermal")
     dynamics = Dynamics(CompiledPotential(native_library), [1., 2., 3.], 3., 3, .01,
                         thermostat="nhc", potential_identity="harmonic-reference")
@@ -148,7 +148,7 @@ def test_native_provider_rebinding_never_reuses_old_force_cache(native_library):
     assert dynamics.operator_state_dict() == operators
 
 
-def test_portable_native_checkpoint_requires_explicit_potential_identity(native_library):
+def test_portable_native_checkpoint_requires_explicit_potential_identity(native_library):  # noqa: F811
     pytest.importorskip("pyrpmd._thermal")
     args = (CompiledPotential(native_library), [1., 2., 3.], 3., 3, .01)
     first, second = Dynamics(*args, thermostat="nhc"), Dynamics(*args, thermostat="nhc")
@@ -159,7 +159,7 @@ def test_portable_native_checkpoint_requires_explicit_potential_identity(native_
     assert second.operator_state_dict() == before
 
 
-def test_zero_length_strict_native_composed_block_is_a_noop(native_library):
+def test_zero_length_strict_native_composed_block_is_a_noop(native_library):  # noqa: F811
     dynamics = Dynamics(CompiledPotential(native_library), [1., 2., 3.], 3., 3, .01,
                         thermostat="nhc", loop_backend="native")
     state, before = initial(), initial()
@@ -200,7 +200,7 @@ def test_sample_step_rejects_conflicting_friction_before_state_changes(spec, fri
 
 @pytest.mark.parametrize("record_centroids", [False, True])
 @pytest.mark.parametrize("compact", [False, True])
-def test_sparse_native_whole_block_bounds_dense_temporary_records(native_library, monkeypatch, record_centroids, compact):
+def test_sparse_native_whole_block_bounds_dense_temporary_records(native_library, monkeypatch, record_centroids, compact):  # noqa: F811
     from pyrpmd import propagation, _thermal
     from pyrpmd.native_ensemble import NativeEnsemble, _COLUMNS
     if compact and not getattr(_thermal, "COMMON_POSITION_OBSERVATIONS_API", 0):

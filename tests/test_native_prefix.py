@@ -4,13 +4,13 @@ import pytest
 
 pytest.importorskip("pyrpmd._thermal")
 from pyrpmd.native_ensemble import NativeEnsemble
-from test_native_propagation import native_library, CompiledPotential
+from test_native_propagation import CompiledPotential, native_library  # noqa: F401
 from test_native_python_bridge import PeriodicFree
 
 
 @pytest.mark.parametrize("thermostat", ["pile-l", "svr", "nhc",
     {"mode": "nm-gle", "gle": {"A": [[1., 2.], [-2., 1.]]}}])
-def test_native_prefix_rolls_back_failed_step_and_restarts_exactly(native_library, thermostat):
+def test_native_prefix_rolls_back_failed_step_and_restarts_exactly(native_library, thermostat):  # noqa: F811
     q = np.random.default_rng(712).normal(scale=.1, size=(3, 3, 3))
     p = np.random.default_rng(713).normal(scale=.1, size=q.shape)
     options = dict(q=q, p=p, masses=[1., 2., 3.], beta=2., dt=.01,
@@ -174,7 +174,7 @@ def test_common_requested_energy_parts_validate_even_without_record_energy():
     assert actual.state()["digest"] == saved["digest"]
 
 
-def test_common_sparse_diagnostics_match_dense_records_and_restart(native_library):
+def test_common_sparse_diagnostics_match_dense_records_and_restart(native_library):  # noqa: F811
     q = np.random.default_rng(77).normal(scale=.1, size=(3, 3, 3))
     options = dict(q=q, p=q*.2, masses=[1., 2., 3.], beta=2., dt=.01,
                    thermostat="pile-l", seed=44, potential_identity="prefix-common-harmonic-v1")

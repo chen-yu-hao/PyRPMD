@@ -6,7 +6,6 @@ import pytest
 
 from pyrpmd.pesgen.reference import ReferencePoint, PySCFSettings, PySCFReference, mayer_bond_orders
 from pyrpmd.pesgen.formats import read_xyz, write_xyz, export_qmdff_reference, validate_coordinates, write_grad_hess
-from pyrpmd.pesgen.build import source_digest, SOURCE_DIGEST, patch_source
 
 
 def point():

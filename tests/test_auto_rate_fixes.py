@@ -14,12 +14,10 @@ import pytest
 from pyrpmd.analysis import report_sampling
 from pyrpmd.analysis.reporting import collect_run
 from pyrpmd.checkpoint import atomic_savez
-from pyrpmd.constants import KB_AU
 from pyrpmd.cv import RPMDrateBranchError
 from pyrpmd.input import InputError, JobSpec
 from pyrpmd.io import write_json
 from pyrpmd.progress_readers import CheckpointProgress
-from pyrpmd.runner import resume_run
 from pyrpmd.stability import classify_stability
 from pyrpmd.system import System
 from pyrpmd.units import time_steps

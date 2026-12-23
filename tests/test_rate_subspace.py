@@ -317,7 +317,7 @@ def test_small_real_factor_pipeline_and_verified_reuse(tmp_path, monkeypatch):
             data = json.loads(record.read_text()); data["factor"] *= 2
             write_json(record, data)
         invoked = []
-        monkeypatch.setattr(pipe, "subspace_correction", lambda *a, **k: invoked.append(True) or original(*a, **k))
+        monkeypatch.setattr(pipe, "subspace_correction", lambda *a, invoked=invoked, **k: invoked.append(True) or original(*a, **k))
         pipe.run_subspace_pipeline(request, apply=False, reuse_key=key)
         assert invoked == [True]
     assert len(closed) == 4

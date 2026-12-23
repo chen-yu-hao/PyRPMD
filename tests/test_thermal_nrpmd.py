@@ -119,7 +119,6 @@ def test_one_state_finite_bead_weight_has_exact_harmonic_normal_mode_stiffness()
         trial.q[:, 0, 0] = x
         return -thermal_weight(potential, trial, [mass], beta).log_density
     eps = 1e-3
-    zero = np.zeros(beads)
     basis = np.eye(beads)
     hessian = np.empty((beads, beads))
     for i, ei in enumerate(basis):

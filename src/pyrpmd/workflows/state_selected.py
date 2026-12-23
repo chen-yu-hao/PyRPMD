@@ -14,16 +14,16 @@ from pathlib import Path
 
 import numpy as np
 
-from ..block_propagation import ENERGY_PARTS, state_diagnostics
-from ..constants import AU_TIME_FS
-from ..dynamics import Dynamics, State
-from ..initial_states import prepare_initial_ensemble
-from ..input import InputError, JobSpec, load_input
-from ..io import jsonable, write_json
+from ..engine.block_propagation import ENERGY_PARTS, state_diagnostics
+from ..core.constants import AU_TIME_FS
+from ..engine.dynamics import Dynamics, State
+from ..engine.initial_states import prepare_initial_ensemble
+from ..config.input import InputError, JobSpec, load_input
+from ..core.io import jsonable, write_json
 from ..potentials import make_potential, evaluate_checked
-from ..propagation import loop_options
-from ..units import time_steps
-from ..validation import positive_integer
+from ..engine.propagation import loop_options
+from ..core.units import time_steps
+from ..core.validation import positive_integer
 
 _DIAGNOSTICS = {"energy_parts": True, "ring_radii": True}
 
@@ -74,7 +74,7 @@ def _frame(prepared, state, bead_diagnostics, hamiltonian, initial_hamiltonian, 
         "time_fs": float(state.time * AU_TIME_FS),
         "hamiltonian_per_bead_au": float(hamiltonian),
         "hamiltonian_per_bead_drift_au": float(hamiltonian - initial_hamiltonian),
-        "energy_parts_au": {name: float(value) for name, value in zip(ENERGY_PARTS, parts)},
+        "energy_parts_au": {name: float(value) for name, value in zip(ENERGY_PARTS, parts, strict=False)},
         "full_pes_primitive_relative_reference_au": float(parts[0] + parts[1] + parts[2] - parts[3] - reference_energy),
         "atom_ring_radii_au": np.asarray(bead_diagnostics["ring_radii"]).tolist(),
         "fragment_com_separation_au": float(separation),
@@ -109,7 +109,7 @@ def _series(samples):
                 fragment_stats[name] = _statistics([row[name] for row in current])
             fragment_stats["action_change_from_initial"] = _statistics([
                 np.asarray(now["harmonic_mode_actions"]) - before["harmonic_mode_actions"]
-                for now, before in zip(current, initial)
+                for now, before in zip(current, initial, strict=False)
             ])
             record["fragments"].append(fragment_stats)
         series.append(record)

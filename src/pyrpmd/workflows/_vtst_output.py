@@ -6,7 +6,6 @@ from collections.abc import Mapping, Sequence
 import copy
 import csv
 import io
-import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -15,8 +14,8 @@ from typing import Any
 import numpy as np
 
 from .. import __version__
-from ..input import InputError
-from ..io import atomic_write_text, referenced_files, write_json
+from ..config.input import InputError
+from ..core.io import atomic_replace, atomic_write_text, referenced_files, write_json
 from ..vtst import MEPOptions
 
 _SCHEMA = "pyrpmd.vtst-run"
@@ -107,7 +106,7 @@ def _path_csv(result: Mapping[str, Any]) -> str:
             modes["effective_frequency_au"],
             modes["transverse_turning_point_bohr"],
             modes["effective_mass_ratio_sct"],
-            modes["frequencies_au"],
+            modes["frequencies_au"], strict=False,
         )
     ):
         writer.writerow(
@@ -258,7 +257,7 @@ def _publish(
             raise InputError(
                 f"VTST output appeared while publishing: {target}; no files were replaced"
             )
-        os.replace(stage, target)
+        atomic_replace(stage, target)
         return summary
     finally:
         if stage.exists():

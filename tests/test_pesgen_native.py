@@ -11,7 +11,7 @@ pytest.importorskip("fcntl", reason="the optional native Caracal workflow requir
 
 from pyrpmd.pesgen.build import bundle_native, load_build, run_command, source_digest, SOURCE_DIGEST
 from pyrpmd.pesgen.formats import read_xyz, write_xyz
-from pyrpmd.pesgen.reference import PySCFReference, PySCFSettings, file_hash
+from pyrpmd.pesgen.reference import file_hash
 from pyrpmd.pesgen.workflow import generate, run_generated_job, verify_bundle
 from pyrpmd.potentials.cabi import CABIPotential
 
@@ -77,7 +77,7 @@ def test_qmdff_native_forces_contexts_and_fused_steps(water):
         h=1e-4;plus=q.copy();minus=q.copy();plus[1,2]+=h;minus[1,2]-=h
         e=p.evaluate(np.stack([plus,minus])).energy
         assert abs(-(e[0]-e[1])/(2*h)-value.forces[0,1,2])<1e-7
-        with pytest.raises(Exception): CABIPotential(lib,config={'natoms':99})
+        with pytest.raises((ValueError, RuntimeError)): CABIPotential(lib,config={'natoms':99})
         if native_capabilities()['available']:
             state=State(frames[:1].copy(),np.zeros((1,3,3)))
             dyn=Dynamics(p,_masses_for_symbols(symbols),1000.,1,.1,loop_backend='native')

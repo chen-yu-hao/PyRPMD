@@ -26,14 +26,14 @@ def _validate_common(config, system, engine):
     if select_engine(config).name != engine:
         raise ValueError("sampling.engine differs from the selected PIMD route")
     from ..potentials.lifecycle import active_learning_options
-    from ..trajectory_batch import trajectory_batch_size
+    from ..engine.trajectory_batch import trajectory_batch_size
 
     if trajectory_batch_size(config) > 1 and "active_learning" in config:
         raise ValueError("materials trajectory batching does not support active-learning uncertainty callbacks")
     active_learning_options(config)
     if system.bond_constraints:
-        from ..bond_constraints import BondConstraints
-        from ..propagation import loop_options
+        from ..engine.bond_constraints import BondConstraints
+        from ..engine.propagation import loop_options
 
         BondConstraints(system.masses, system.bond_constraints, cell=system.cell, pbc=system.pbc)
         loop = loop_options(config)

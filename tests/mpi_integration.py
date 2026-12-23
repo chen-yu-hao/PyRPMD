@@ -4,13 +4,11 @@ Exercises actual MPI collectives with two trajectories, each with two bead
 ranks. Four ranks on one host verify communication, not multi-node scaling.
 """
 
-from pathlib import Path
 import shutil
 import tempfile
 from unittest.mock import patch
 
 import numpy as np
-from mpi4py import MPI
 
 from pyrpmd.parallel import make_task_potential, task_potential, root_call, run_tasks
 from pyrpmd.workflows.drpmd import KB, run_drpmd

@@ -10,7 +10,7 @@ from pyrpmd.workflows.drpmd import (
     ConnectivityClassifier, PilotConnectivityClassifier, formula,
     fragment_com, fragment_velocity,
 )
-from test_native_propagation import CompiledPotential, native_library
+from test_native_propagation import CompiledPotential, native_library  # noqa: F401
 
 
 def _explicit(cls=ConnectivityClassifier):
@@ -234,7 +234,7 @@ def test_h3_descriptor_declines_overrides_and_honors_python_dispatch(hook):
 
 @pytest.mark.skipif(not native_capabilities()["available"], reason="native build required")
 @pytest.mark.parametrize("boundary", ["bond", "exit", "outward"])
-def test_nonaxis_native_boundary_preserves_python_workflow_decision(native_library, tmp_path, boundary):
+def test_nonaxis_native_boundary_preserves_python_workflow_decision(native_library, tmp_path, boundary):  # noqa: F811
     """BLAS dot rounding at a strict boundary must not change a chemical outcome."""
     from pyrpmd.workflows.drpmd import _trajectory
 

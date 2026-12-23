@@ -9,72 +9,10 @@ CV_CORRELATION_OBSERVABLES = (
 )
 
 
-def statistical_inefficiency(series):
-    """Initial-positive-sequence estimate; a diagnostic, not proof of mixing."""
-    x = np.asarray(series, float)
-    if x.ndim == 2:
-        return max(statistical_inefficiency(x[:, i]) for i in range(x.shape[1]))
-    n = len(x)
-    if n < 4:
-        return 1.0
-    x = x - x.mean()
-    var = float(x @ x / n)
-    if var <= np.finfo(float).tiny:
-        return float(n)
-    nfft = 1 << (2 * n - 1).bit_length()
-    spec = np.fft.rfft(x, nfft)
-    ac = np.fft.irfft(spec * spec.conj(), nfft)[:n]
-    ac = ac / (np.arange(n, 0, -1) * var)
-    total = 0.0
-    for lag in range(1, n - 1, 2):
-        pair = ac[lag] + ac[lag + 1]
-        if not np.isfinite(pair) or pair <= 0:
-            break
-        total += pair
-    return float(np.clip(1 + 2 * total, 1, n))
-
-
-def cv_statistical_inefficiency(values, periods=None):
-    """Estimate the slowest resolved linear/amplitude CV correlation.
-
-    Fast sign changes can hide a slowly relaxing oscillator amplitude from
-    the initial-positive-sequence estimate of the coordinate alone. Include
-    its centered square, or first/second circular harmonics for periodic CVs.
-    Constant derived traces contain no additional fluctuations to diagnose;
-    a truly constant CV retains the existing unresolved-variation convention
-    (g=N for N>=4). This still cannot establish equilibration or detect every
-    slow variable relevant to a histogram or rate.
-    """
-    values = np.asarray(values, float)
-    if values.ndim == 1:
-        values = values[:, None]
-    if values.ndim != 2 or min(values.shape) == 0 or not np.isfinite(values).all():
-        raise ValueError("CV correlation requires finite nonempty [N,D] values")
-    periods = (None,) * values.shape[1] if periods is None else tuple(periods)
-    if len(periods) != values.shape[1] or any(
-        p is not None and (not np.isscalar(p) or not np.isfinite(p) or p <= 0)
-        for p in periods
-    ):
-        raise ValueError("periods must contain one positive finite number or None per CV")
-    gs = []
-    for j, period in enumerate(periods):
-        if period is None:
-            coordinate = values[:, j]
-            gs.append(statistical_inefficiency(coordinate))
-            square = (coordinate - coordinate.mean())**2
-            if (np.ptp(square) > 16 * np.finfo(float).eps * np.max(square)
-                    and np.var(square) > np.finfo(float).tiny):
-                gs.append(statistical_inefficiency(square))
-        else:
-            angle = 2 * np.pi * (values[:, j] % period) / period
-            traces = (np.sin(angle), np.cos(angle), np.sin(2 * angle), np.cos(2 * angle))
-            # Discard roundoff-sized variation, e.g. sin(pi) versus sin(0).
-            # A constant circular CV may have different raw branch labels.
-            varying = [trace for trace in traces if np.ptp(trace) > 16 * np.finfo(float).eps]
-            gs.extend(statistical_inefficiency(trace) for trace in varying)
-            if not varying:
-                gs.append(statistical_inefficiency(np.zeros(len(values))))
-    return float(max(gs))
+from ..core.statistics import (  # noqa: F401
+    cv_statistical_inefficiency,
+    statistical_inefficiency,
+)
 
 
 def _block_resample(x, block, rng):

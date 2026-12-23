@@ -17,19 +17,19 @@ from pathlib import Path
 
 import numpy as np
 
-from ..checkpoint import CheckpointError, atomic_savez
-from ..constants import ATOMIC_TIME_S
-from ..cv import make_cvs
-from ..dynamics import Dynamics, State
-from ..ffs import ForwardFluxSampler
-from ..io import fingerprint, referenced_files
+from ..core.checkpoint import CheckpointError, atomic_savez
+from ..core.constants import ATOMIC_TIME_S
+from ..cv.cv import make_cvs
+from ..engine.dynamics import Dynamics, State
+from ..sampling.ffs import ForwardFluxSampler
+from ..core.io import fingerprint, referenced_files
 from ..parallel import execution_plan, task_potential
-from ..pptis import ReplicaExchangePPTIS, combine_pptis_rate
-from ..propagation import scientific_config
-from ..retis import ReplicaExchangeTIS
-from ..transition_interface import TransitionInterfaceSampler
-from ..units import parse_quantity, unit_factor
-from ..validation import checked_integer, finite_real
+from ..sampling.pptis import ReplicaExchangePPTIS, combine_pptis_rate
+from ..engine.propagation import scientific_config
+from ..sampling.retis import ReplicaExchangeTIS
+from ..sampling.transition_interface import TransitionInterfaceSampler
+from ..core.units import parse_quantity, unit_factor
+from ..core.validation import checked_integer, finite_real
 from .common import _dimension, write_json
 
 
@@ -294,8 +294,8 @@ def _seed_paths(sampler, options):
 
 def _infinite_worker(payload):
     """Importable spawn worker; all move randomness belongs to its saved seed."""
-    from ..infinite_retis import execute_retis_move
-    from ..system import System
+    from ..sampling.infinite_retis import execute_retis_move
+    from ..core.system import System
 
     context = payload["context"]
     config = context["config"]
@@ -421,7 +421,7 @@ def _run_repptis(sampler, options, checkpoint, resume, budget, interval):
 
 def _run_ffs(dynamics, coordinate, config, identity, checkpoint, resume, budget, interval):
     from ..potentials.base import evaluate_checked
-    from ..transition_interface import _propagate_until
+    from ..sampling.transition_interface import propagate_until as _propagate_until
 
     options = config["path_sampling"]
     # Reuse the same purity/reversibility guard for the deterministic MD part.
@@ -553,7 +553,7 @@ def _run_ffs(dynamics, coordinate, config, identity, checkpoint, resume, budget,
 
 
 def _run_infinite(sampler, config, system, identity, checkpoint, resume, budget, interval):
-    from ..infinite_retis import InfiniteRETIS
+    from ..sampling.infinite_retis import InfiniteRETIS
 
     options = config["path_sampling"]
     coordinator = InfiniteRETIS(

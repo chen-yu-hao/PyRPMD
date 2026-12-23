@@ -15,18 +15,17 @@ import json
 import os
 from pathlib import Path
 import shutil
-import sys
 import tempfile
 
 import numpy as np
 
 from .. import __version__
-from .._archive_paths import archive_path_mapping
-from ..input import InputError, rate_pmf_options, rate_pmf_stage
-from ..io import file_sha256, write_json
+from ..core.io import archive_path_mapping
+from ..config.input import InputError, rate_pmf_options, rate_pmf_stage
+from ..core.io import atomic_replace, file_sha256, scoped_sys_path, write_json
 from ..parallel import root_call, run_tasks
-from ..rate_artifacts import (EXTENSION_FORMAT, RECEIPT_FORMAT, generation_name,
-                              read_generation)
+from ..core.archive_paths import (EXTENSION_FORMAT, RECEIPT_FORMAT, generation_name,
+                                   read_generation)
 from . import fes, rate
 from .extend import _authenticate, _lock as _extension_lock, _unlock
 
@@ -129,7 +128,7 @@ def _snapshot_checkpoint(source, target):
             shutil.copyfileobj(origin, destination)
             destination.flush()
             os.fsync(destination.fileno())
-        os.replace(temporary, target)
+        atomic_replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -161,7 +160,7 @@ def _validate_ledger(ledger, identity, original):
 
 
 def _prepare_extension(directory, target):
-    from ..runner import _read_identity
+    from ..workflows.run_state import read_identity as _read_identity
 
     path = Path(directory)
     config = _json(path / "input" / "resolved.json")
@@ -169,19 +168,18 @@ def _prepare_extension(directory, target):
         raise InputError("Production-step extension supports only fixed-window gas-phase rate runs")
     _require_uniform_sampling(config)  # Repeat under the acquired run lock.
     _extension_options(config)
-    if config.get("_base_directory") and config["_base_directory"] not in sys.path:
-        sys.path.insert(0, config["_base_directory"])
-    system = _read_identity(config, path)
-    if any(system.pbc) or system.fixed_atoms:
-        raise InputError("Production-step extension supports only nonperiodic gas-phase rate runs")
-    _authenticate(config, system, path)
-    preparation = _json(path / "preparation.json")
-    if preparation.get("ready") is not True:
-        raise InputError("The saved rate preparation is not ready")
-    # The original checkpoint fingerprints independently authenticate this
-    # prepared reaction. No TS search, provider construction or input rewrite.
-    prepared_config, system = rate._prepare(config, system, path, return_system=True,
-                                            _preparation=preparation, _write=False)
+    with scoped_sys_path(config.get("_base_directory")):
+        system = _read_identity(config, path)
+        if any(system.pbc) or system.fixed_atoms:
+            raise InputError("Production-step extension supports only nonperiodic gas-phase rate runs")
+        _authenticate(config, system, path)
+        preparation = _json(path / "preparation.json")
+        if preparation.get("ready") is not True:
+            raise InputError("The saved rate preparation is not ready")
+        # The original checkpoint fingerprints independently authenticate this
+        # prepared reaction. No TS search, provider construction or input rewrite.
+        prepared_config, system = rate._prepare(config, system, path, return_system=True,
+                                                _preparation=preparation, _write=False)
     sampling_config = rate_pmf_stage(prepared_config, system)
     if sampling_config is None:
         sampling_config = copy.deepcopy(prepared_config)
@@ -387,7 +385,7 @@ def extend_rate(directory, *, production_steps):
     root_call(_lock, path)
     try:
         prepared = root_call(_prepare_extension, path, target)
-        from ..progress import RunProgress
+        from ..workflows.progress import RunProgress
 
         reporting = {**prepared["config"], "resume": True}
         options = rate._recrossing_options(prepared["config"])
@@ -410,33 +408,32 @@ def extend_rate(directory, *, production_steps):
             config, system = prepared["config"], prepared["system"]
             # Preparation runs on root. MPI workers also need the saved import
             # directory for module factories and file plugins' sibling imports.
-            if config.get("_base_directory") and config["_base_directory"] not in sys.path:
-                sys.path.insert(0, config["_base_directory"])
             generation = Path(prepared["generation"])
-            root_call(write_json, generation / "preparation.json", prepared["preparation"])
-            sampled = fes.sample_umbrellas(
-                prepared["sampling_config"], system, generation / "umbrella",
-                production_steps=target, checkpoint_output=path / "umbrella",
-            )
-            options = rate._recrossing_options(config)
-            pmf, parent_tasks = root_call(rate._pmf_and_parent_tasks,
-                sampled, config, system, str(generation), options)
-            generation_identity = root_call(_bind_generation, prepared, pmf, parent_tasks)
-            for task in parent_tasks:
-                task["generation_identity"] = generation_identity
+            with scoped_sys_path(config.get("_base_directory")):
+                root_call(write_json, generation / "preparation.json", prepared["preparation"])
+                sampled = fes.sample_umbrellas(
+                    prepared["sampling_config"], system, generation / "umbrella",
+                    production_steps=target, checkpoint_output=path / "umbrella",
+                )
+                options = rate._recrossing_options(config)
+                pmf, parent_tasks = root_call(rate._pmf_and_parent_tasks,
+                    sampled, config, system, str(generation), options)
+                generation_identity = root_call(_bind_generation, prepared, pmf, parent_tasks)
+                for task in parent_tasks:
+                    task["generation_identity"] = generation_identity
 
-            def dispatch(function, tasks):
-                return run_tasks(function, tasks, config.get("parallel", {}))
+                def dispatch(function, tasks):
+                    return run_tasks(function, tasks, config.get("parallel", {}))
 
-            if parent_tasks:
-                parents = rate._dispatch_parents(parent_tasks, config, dispatch, parent_task=rate._parent_task)
-                tasks = root_call(rate._child_tasks, parents, config, system,
-                                  str(generation), options, pmf)
-                children = rate._dispatch_children(tasks, config, dispatch)
-            else:
-                children = []
-            summary = root_call(rate._aggregate, children, pmf, config, str(generation), options)
-            progress.result = root_call(_finish_extension, prepared, summary)
-            return progress.result
+                if parent_tasks:
+                    parents = rate._dispatch_parents(parent_tasks, config, dispatch, parent_task=rate._parent_task)
+                    tasks = root_call(rate._child_tasks, parents, config, system,
+                                      str(generation), options, pmf)
+                    children = rate._dispatch_children(tasks, config, dispatch)
+                else:
+                    children = []
+                summary = root_call(rate._aggregate, children, pmf, config, str(generation), options)
+                progress.result = root_call(_finish_extension, prepared, summary)
+                return progress.result
     finally:
         root_call(_unlock, path)

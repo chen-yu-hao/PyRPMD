@@ -20,11 +20,11 @@ import tempfile
 import numpy as np
 
 from .. import __version__
-from ..checkpoint import load_checkpoint
-from ..constants import AU_TIME_FS
-from ..io import jsonable
-from ..units import unit_factor
-from .fes_result import FESResult, fes_method
+from ..core.constants import AU_TIME_FS
+from ..core.io import atomic_replace, jsonable
+from ..core.units import unit_factor
+from .fes_result import FESResult, fes_method  # noqa: F401
+from .report_helpers import (_finding, _guard, _json, _line, _npz, _selected_cv_names, _skip, _source, _table)
 
 SCHEMA = "pyrpmd.analysis-report"
 REFERENCES = [
@@ -51,76 +51,6 @@ def _number(value):
     except (TypeError, ValueError):
         return None
     return answer if np.isfinite(answer) else None
-
-
-def _source(run, path, **extra):
-    path = Path(path).resolve()
-    # A second digest at publication checks that a concurrent run did not change
-    # the source between collection and rendering.
-    with path.open("rb") as stream:
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-    previous = run["_sources"].get(str(path))
-    if previous is not None and previous["sha256"] != digest:
-        raise RuntimeError(f"Source changed during analysis: {path}")
-    run["_sources"][str(path)] = {
-        "path": str(path), "sha256": digest, "size": path.stat().st_size, **extra,
-    }
-
-
-def _json(run, path):
-    _source(run, path)
-    value = json.loads(Path(path).read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError(f"Expected a JSON object: {path}")
-    return value
-
-
-def _npz(run, path):
-    _source(run, path)
-    with load_checkpoint(path) as data:
-        run["_sources"][str(Path(path).resolve())]["integrity"] = data.envelope["integrity"]
-        return dict(data.items())
-
-
-def _finding(run, code, message, level="warning"):
-    run["findings"].append({"level": level, "code": code, "message": message})
-
-
-def _skip(run, figure, reason):
-    run["skipped"].append({"figure": figure, "reason": reason})
-
-
-def _guard(run, figure, action):
-    """Record optional-artifact failures and return whether collection succeeded."""
-    try:
-        action()
-        return True
-    except (OSError, ValueError, KeyError, TypeError, ImportError) as error:
-        _skip(run, figure, str(error))
-        _finding(run, "artifact_unavailable", f"{figure}: {error}")
-        return False
-
-
-def _line(run, suffix, title, xlabel, ylabel, series, caption, **extra):
-    plot = {"id": f"{run['id']}-{suffix}", "kind": "line", "title": title,
-            "xlabel": xlabel, "ylabel": ylabel, "series": series,
-            "caption": caption, **extra}
-    run["_plots"].append(plot)
-    return plot
-
-
-def _selected_cv_names(config, task, method=None):
-    """Resolve the saved sampling selection in the producer's axis order."""
-    section = method if method in ("umbrella", "metadynamics", "opes") else fes_method({**config, "task": task})
-    selected = config.get("fes", {}).get(section, config.get(section, {})).get("cvs")
-    if selected is None:
-        selected = config.get("fes", {}).get("cvs")
-    if selected is not None:
-        return [selected] if isinstance(selected, str) else list(selected)
-    specifications = config.get("cvs", [])
-    if isinstance(specifications, dict):
-        return list(specifications)
-    return [spec.get("name", f"CV {index + 1}") for index, spec in enumerate(specifications)]
 
 
 def _cv_axes(run, summary, dimension, length_unit, data=None):
@@ -185,14 +115,6 @@ def _curve_arrays(data, xkey, ykey, errkey=None):
             raise ValueError("Uncertainty mask shape differs from values")
         error = np.where(error_mask | ~np.isfinite(y) | ~np.isfinite(error) | (error < 0), np.nan, error)
     return x, y, error
-
-
-def _table(run, path):
-    _source(run, path)
-    values = np.genfromtxt(path, names=True, delimiter=",", encoding="utf-8", ndmin=1)
-    if not values.dtype.names:
-        raise ValueError("Expected a named CSV table")
-    return {key: values[key] for key in values.dtype.names}
 
 
 def _rate_artifacts(run, energy_unit, length_unit):
@@ -519,14 +441,14 @@ def collect_run(directory, *, label=None, prefix="run-001", energy_unit="kcal/mo
     run["converged"] = summary.get("converged")
     artifacts = path
     if run["task"] == "rate":
-        from ..rate_artifacts import active_rate_directory
+        from ..core.archive_paths import active_rate_directory
 
         # A published generation is one scientific result. Failure of its
         # receipt must not fall back to the preserved, older root artifacts.
         artifacts = active_rate_directory(path, summary)
         run["_rate_artifact_directory"] = str(artifacts)
         if artifacts != path:
-            from .._archive_paths import archive_path_mapping
+            from ..core.archive_paths import archive_path_mapping
 
             receipt = _json(run, artifacts / "receipt.json")
             run["_rate_generation"] = _json(run, artifacts / "generation.json")
@@ -758,12 +680,12 @@ def generate_report(directories, output=None, *, formats=("png", "pdf"), dpi=300
         if output.exists():
             backup = Path(tempfile.mkdtemp(prefix=".pyrpmd-report-previous-", dir=output.parent))
             backup.rmdir()
-            os.replace(output, backup)
+            atomic_replace(output, backup)
         try:
-            os.replace(stage, output)
+            atomic_replace(stage, output)
         except OSError:
             if backup is not None:
-                os.replace(backup, output)
+                atomic_replace(backup, output)
             raise
         if backup is not None:
             shutil.rmtree(backup)

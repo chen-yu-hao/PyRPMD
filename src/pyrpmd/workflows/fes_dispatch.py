@@ -2,7 +2,7 @@
 
 from importlib import import_module
 
-from ..input import fes_method
+from ..config.input import fes_method
 
 
 _WORKFLOWS = {

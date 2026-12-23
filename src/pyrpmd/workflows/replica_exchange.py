@@ -6,25 +6,30 @@ propagation/exchange event, not an individual window, is the rollback unit.
 """
 from __future__ import annotations
 
-import atexit
-from concurrent.futures import ProcessPoolExecutor
-import copy
 import json
 import multiprocessing as mp
 import pickle
 from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
-from ..warm_start import initial_ring
+from ..workflows.warm_start import initial_ring
 
-from ..bias import UmbrellaBias, displacement
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..dynamics import Dynamics, State
-from ..parallel import make_task_potential, root_call, run_tasks
+from ..cv.bias import UmbrellaBias, displacement
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..engine.dynamics import Dynamics, State
+from ..parallel import (
+    WorkerPoolSession,
+    make_task_potential,
+    open_worker_resources,
+    root_call,
+    run_tasks,
+)
 from ..parallel.execution import execution_plan
-from ..propagation import _original_methods, loop_options
-from ..sampling_block import _SAMPLING_STEP_METHODS, propagate_sampling_block
+from ..engine.propagation import original_methods as _original_methods, loop_options
+from ..engine.sampling_block import propagate_sampling_block
+from ..engine.dynamics import SAMPLING_STEP_METHODS as _SAMPLING_STEP_METHODS
 from .biased_sampling import (
     _FES_SAMPLER_METHODS,
     _copy_propagation_stats,
@@ -32,7 +37,7 @@ from .biased_sampling import (
     _restore_rollback_token,
     _rollback_token,
 )
-from .fes import _analyze_streams, resolve_umbrellas, steer_to_center
+from ._umbrella_core import _analyze_streams, resolve_umbrellas, steer_to_center
 from .common import _fingerprint, checked_integer, write_json, fingerprint_matches
 from .sampling import FESSampler, checkpoint_cv_config, fes_sampler
 
@@ -324,56 +329,30 @@ def _advance_window(dynamics, state, bias, cv, stop, options, values, energies, 
 
 _ORIGINAL_ADVANCE_WINDOW = _advance_window
 _ORIGINAL_EXCHANGE_SWEEP = _exchange_sweep
-_REUS_WORKER_STATE = {}
-
-
-def _close_reus_worker():
-    blas_cm = _REUS_WORKER_STATE.pop("blas_cm", None)
-    provider = _REUS_WORKER_STATE.pop("provider", None)
-    _REUS_WORKER_STATE.clear()
-    try:
-        if provider is not None and hasattr(provider, "close"):
-            provider.close()
-    finally:
-        if blas_cm is not None:
-            blas_cm.__exit__(None, None, None)
+_WORKER_STATE: dict[str, object] = {}
 
 
 def _init_reus_worker(config, system, replica):
-    from multiprocessing.util import Finalize
-    from ..parallel.execution import _blas_thread_limit
-
-    _close_reus_worker()
-    blas_cm = _blas_thread_limit()
-    blas_cm.__enter__()
-    provider = None
-    try:
-        options = exchange_options(config, system)
-        provider = make_task_potential(config["potential"], system)
-    except BaseException:
-        try:
-            if provider is not None and hasattr(provider, "close"):
-                provider.close()
-        finally:
-            blas_cm.__exit__(None, None, None)
-        raise
-    _REUS_WORKER_STATE.update(
-        config=config,
-        system=system,
-        replica=replica,
-        blas_cm=blas_cm,
-        options=options,
-        provider=provider,
-        dynamics={},
-        biases={},
+    options = exchange_options(config, system)
+    open_worker_resources(
+        config["potential"],
+        system,
+        reuse_potentials=False,
+        state_factory=lambda _provider: {
+            "config": config,
+            "system": system,
+            "replica": replica,
+            "options": options,
+            "dynamics": {},
+            "biases": {},
+        },
+        state_holder=_WORKER_STATE,
     )
-    Finalize(None, _close_reus_worker, exitpriority=10)
-    atexit.register(_close_reus_worker)
 
 
 def _run_reus_window_chunk(payload):
     idx, q, p, step, time_val, rng_state, stats, label, stop = payload
-    ws = _REUS_WORKER_STATE
+    ws = _WORKER_STATE
     options = ws["options"]
     config = ws["config"]
     system = ws["system"]
@@ -405,14 +384,14 @@ def _run_reus_window_chunk(payload):
 
 
 def _can_parallelize_windows(config, system, options, dynamics, store_operators):
-    from ..parallel.execution import _can_reuse_potential, _optional_world
+    from ..parallel.execution import can_reuse_potential, optional_world as _optional_world
 
     if (options["replicas"] != 1 or len(options["centers"]) < 2
             or store_operators or mp.current_process().daemon):
         return 0
     if not bool(config.get("parallel", {}).get("reuse_potentials", True)):
         return 0
-    if not _can_reuse_potential(dynamics[0].potential):
+    if not can_reuse_potential(dynamics[0].potential):
         return 0
     world = _optional_world()
     if world is not None and world.Get_size() > 1:
@@ -517,16 +496,16 @@ def _sample_ladder(task):
 
         save()
         window_workers = _can_parallelize_windows(config, system, options, dynamics, store_operators)
-        pool = (
-            ProcessPoolExecutor(
-                max_workers=window_workers,
-                mp_context=mp.get_context("spawn"),
-                initializer=_init_reus_worker,
-                initargs=(config, system, replica),
-            )
-            if window_workers > 1 else None
-        )
-        try:
+        with ExitStack() as run_stack:
+            pool_session = None
+            if window_workers > 1:
+                pool_session = run_stack.enter_context(
+                    WorkerPoolSession(
+                        workers=window_workers,
+                        initializer=_init_reus_worker,
+                        initargs=(config, system, replica),
+                    )
+                )
             while elapsed < total:
                 stop = min(total, elapsed + options["interval_steps"] - elapsed % options["interval_steps"],
                            elapsed + options["checkpoint_steps"] - elapsed % options["checkpoint_steps"])
@@ -536,7 +515,7 @@ def _sample_ladder(task):
                 operator_before = ([_rollback_token(d) for d in dynamics]
                                    if store_operators else None)
                 try:
-                    if pool is not None:
+                    if pool_session is not None:
                         payloads = [
                             (i, states[i].q, states[i].p, states[i].step, states[i].time,
                              dynamics[i].rng.bit_generator.state, dynamics[i].propagation_stats,
@@ -544,7 +523,7 @@ def _sample_ladder(task):
                             for i in range(nwin)
                         ]
                         for (i, q_new, p_new, step_new, time_new, rng_new, stats_new,
-                             new_vals, new_engs, new_walks) in pool.map(_run_reus_window_chunk, payloads):
+                             new_vals, new_engs, new_walks) in pool_session.map(_run_reus_window_chunk, payloads):
                             states[i].q[:] = q_new
                             states[i].p[:] = p_new
                             states[i].step = step_new
@@ -555,7 +534,7 @@ def _sample_ladder(task):
                             energies[i].extend(new_engs)
                             walkers[i].extend(new_walks)
                     else:
-                        for i, (dyn, state, bias) in enumerate(zip(dynamics, states, biases)):
+                        for i, (dyn, state, bias) in enumerate(zip(dynamics, states, biases, strict=False)):
                             _advance_window(dyn, state, bias, cv, stop, options,
                                             values[i], energies[i], walkers[i], labels[i])
                     if any(s.step != stop or s.time != states[0].time for s in states):
@@ -567,7 +546,7 @@ def _sample_ladder(task):
                 except BaseException:
                     # A half-propagated window or half-sweep is not a valid ensemble.
                     old_states, old_rngs, old_stats, old_exchange, old_labels, old_attempts, old_accepts, nobs, nhist = before
-                    for i, (dyn, state, old) in enumerate(zip(dynamics, states, old_states)):
+                    for i, (dyn, state, old) in enumerate(zip(dynamics, states, old_states, strict=False)):
                         state.q[:], state.p[:] = old.q, old.p
                         state.step, state.time = old.step, old.time
                         if store_operators:
@@ -587,9 +566,6 @@ def _sample_ladder(task):
                 if elapsed % options["checkpoint_steps"] == 0 or elapsed == total:
                     # Atomic write failure leaves either old or new complete ensemble.
                     save()
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=True, cancel_futures=True)
         return {"replica": replica, "data": payload(), "checkpoint": str(path)}
     finally:
         if hasattr(provider, "close"):

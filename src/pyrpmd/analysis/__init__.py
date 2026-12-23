@@ -94,8 +94,6 @@ from .subspace_channels import (
 )
 from .subspace_rpmd import RingPolymerRateResult, ring_polymer_rate
 from .centroid_path import CentroidAccumulator, RingPolymerMeanPath, mean_path_from_rate_run
-from .subspace_pipeline import run_subspace_pipeline
-from .subspace_execution import subspace_corrections
 from .subspace_correction import (
     SubspaceCorrection,
     apply_subspace_correction,
@@ -199,3 +197,20 @@ __all__ = [
     "mean_path_from_rate_run",
     "run_subspace_pipeline",
 ]
+
+
+
+def __getattr__(name: str):
+    if name == "run_subspace_pipeline":
+        from importlib import import_module
+
+        value = import_module("pyrpmd.workflows.subspace.pipeline").run_subspace_pipeline
+        globals()[name] = value
+        return value
+    if name == "subspace_corrections":
+        from importlib import import_module
+
+        value = import_module("pyrpmd.workflows.subspace.execution").subspace_corrections
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

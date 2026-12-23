@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..constants import AU_RATE_TO_CM3_S
+from ..core.constants import AU_RATE_TO_CM3_S
 from .bond_flux import bond_difference_gradient
 from .rate_postprocess import surface_rate_2d
 

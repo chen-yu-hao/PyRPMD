@@ -16,7 +16,7 @@ import threading
 
 import numpy as np
 
-from ..constants import BOHR_ANGSTROM, EV_TO_AU
+from ..core.constants import BOHR_ANGSTROM, EV_TO_AU
 from .base import Potential, PotentialError, BackendUnavailableError, coordinates
 from .nah2_leps import NaH2LEPS5G, _SOURCE
 
@@ -113,7 +113,7 @@ class ChemPotPyDPEM(Potential):
                 "source_identity": copy.deepcopy(self._identity)}
 
     def _matrix(self, q):
-        geom = [[symbol, *xyz] for symbol, xyz in zip(self.symbols, q*BOHR_ANGSTROM)]
+        geom = [[symbol, *xyz] for symbol, xyz in zip(self.symbols, q*BOHR_ANGSTROM, strict=False)]
         try:
             result = np.asarray(self._api.u("NaH2", "NaH2_LEPS_5G_1992_DPEM", geom))
         except SystemExit as exc:
@@ -123,7 +123,7 @@ class ChemPotPyDPEM(Potential):
         return result*EV_TO_AU
 
     def evaluate(self, q):
-        from ..nonadiabatic import DiabaticResult, validate_diabatic_result
+        from .nonadiabatic_types import DiabaticResult, validate_diabatic_result
 
         q = coordinates(q)
         if q.shape[1] != 3:

@@ -125,7 +125,6 @@ __global__ void scatter_nd_f64_kernel(double* __restrict__ output,
                 *params.oob_flag = 1;
                 __threadfence_system();
             }
-            output[s] = nan("");
             continue;
         }
         const double val = updates[tid];
@@ -372,20 +371,24 @@ struct ScatterNDCudaOp : Ort::CustomOpBase<ScatterNDCudaOp, ScatterNDCudaKernel,
         size_t attr_len = 0;
         OrtStatusPtr st = api.KernelInfoGetAttribute_string(info, "reduction", nullptr, &attr_len);
         if (st == nullptr && attr_len > 0) {
-            std::string attr(attr_len, '\0');
-            if (OrtStatusPtr st2 = api.KernelInfoGetAttribute_string(info, "reduction", attr.data(), &attr_len)) {
+            char attr[16]{};
+            if (attr_len > sizeof(attr)) {
+                return api.CreateStatus(ORT_INVALID_ARGUMENT,
+                                        "Unsupported ScatterND reduction mode for CUDA float64 kernel");
+            }
+            if (OrtStatusPtr st2 = api.KernelInfoGetAttribute_string(info, "reduction", attr, &attr_len)) {
                 return st2;
             }
-            if (!attr.empty() && attr.back() == '\0') attr.pop_back();
-            if (attr == "none") {
+            attr[sizeof(attr) - 1] = '\0';
+            if (std::strcmp(attr, "none") == 0) {
                 mode = ScatterReduction::kNone;
-            } else if (attr == "add") {
+            } else if (std::strcmp(attr, "add") == 0) {
                 mode = ScatterReduction::kAdd;
-            } else if (attr == "mul") {
+            } else if (std::strcmp(attr, "mul") == 0) {
                 mode = ScatterReduction::kMul;
-            } else if (attr == "max") {
+            } else if (std::strcmp(attr, "max") == 0) {
                 mode = ScatterReduction::kMax;
-            } else if (attr == "min") {
+            } else if (std::strcmp(attr, "min") == 0) {
                 mode = ScatterReduction::kMin;
             } else {
                 return api.CreateStatus(ORT_INVALID_ARGUMENT,
@@ -422,19 +425,48 @@ private:
 
 }  // namespace
 
+struct CudaDeviceGuard {
+    int prev_device = 0;
+    bool switched = false;
+
+    explicit CudaDeviceGuard(int target_device) {
+        const cudaError_t get_err = cudaGetDevice(&prev_device);
+        if (get_err != cudaSuccess) {
+            cudaGetLastError();
+            throw std::runtime_error(std::string("CUDA device query failed: ") + cudaGetErrorString(get_err));
+        }
+        if (prev_device != target_device) {
+            const cudaError_t set_err = cudaSetDevice(target_device);
+            if (set_err != cudaSuccess) {
+                cudaGetLastError();
+                throw std::runtime_error(std::string("CUDA device selection failed: ") + cudaGetErrorString(set_err));
+            }
+            switched = true;
+        }
+    }
+
+    ~CudaDeviceGuard() noexcept {
+        if (switched) {
+            cudaSetDevice(prev_device);
+            cudaGetLastError();
+        }
+    }
+
+    CudaDeviceGuard(const CudaDeviceGuard&) = delete;
+    CudaDeviceGuard& operator=(const CudaDeviceGuard&) = delete;
+};
+
 struct ScatterNDCudaRegistration::Impl {
+    int device_id = 0;
     int32_t* host_oob_flag = nullptr;
     volatile int32_t* dev_oob_flag = nullptr;
     std::unique_ptr<ScatterNDCudaOp> op;
     Ort::CustomOpDomain domain{kScatterNDCudaDomain};
 
-    explicit Impl(int device_id) {
-        cudaError_t err = cudaSetDevice(device_id);
-        if (err != cudaSuccess) {
-            throw std::runtime_error(std::string("CUDA device selection failed: ") + cudaGetErrorString(err));
-        }
-        err = cudaHostAlloc(reinterpret_cast<void**>(&host_oob_flag), sizeof(int32_t),
-                            cudaHostAllocPortable | cudaHostAllocMapped);
+    explicit Impl(int dev_id) : device_id(dev_id) {
+        CudaDeviceGuard guard(device_id);
+        cudaError_t err = cudaHostAlloc(reinterpret_cast<void**>(&host_oob_flag), sizeof(int32_t),
+                                        cudaHostAllocPortable | cudaHostAllocMapped);
         if (err != cudaSuccess) {
             throw std::runtime_error(std::string("CUDA mapped host allocation failed: ") + cudaGetErrorString(err));
         }
@@ -475,12 +507,28 @@ void ScatterNDCudaRegistration::ResetOutOfBoundsFlag() noexcept {
     }
 }
 
+void ScatterNDCudaRegistration::ResetOutOfBoundsFlagAsync(void* cuda_stream) noexcept {
+    if (!impl_ || !impl_->dev_oob_flag) return;
+    int prev = 0;
+    const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
+    const bool switched = have_prev && (prev != impl_->device_id);
+    if (!switched || cudaSetDevice(impl_->device_id) == cudaSuccess) {
+        cudaMemsetAsync(const_cast<int32_t*>(impl_->dev_oob_flag), 0, sizeof(int32_t),
+                        static_cast<cudaStream_t>(cuda_stream));
+        if (switched) cudaSetDevice(prev);
+    }
+}
+
 bool ScatterNDCudaRegistration::ConsumeOutOfBoundsFlag() noexcept {
     if (!impl_ || !impl_->host_oob_flag) return false;
     auto* ptr = static_cast<volatile int32_t*>(impl_->host_oob_flag);
     const bool triggered = (*ptr != 0);
     *ptr = 0;
     return triggered;
+}
+
+const volatile int32_t* ScatterNDCudaRegistration::DeviceOutOfBoundsFlag() const noexcept {
+    return impl_ ? impl_->dev_oob_flag : nullptr;
 }
 
 }  // namespace pyrpmd_onnx

@@ -1,6 +1,5 @@
 """Saved-data reports must preserve scientific meaning and source files."""
 
-import csv
 import hashlib
 import json
 from pathlib import Path

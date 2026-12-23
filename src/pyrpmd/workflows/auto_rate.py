@@ -15,11 +15,12 @@ from pathlib import Path
 
 import numpy as np
 
-from ..input import rate_pmf_stage
-from ..io import file_sha256, write_report_json
+from ..config.input import rate_pmf_stage
+from ..core.io import file_sha256, write_report_json
 from ..parallel import root_call
 from .common import _fingerprint
-from .fes import resolve_umbrellas, sample_umbrellas
+from ._umbrella_core import resolve_umbrellas
+from .fes import sample_umbrellas
 from .rate_analysis import _aggregate
 from .rate_options import _recrossing_options
 from .rate_pmf import _pmf_and_parent_tasks, _prepare
@@ -398,7 +399,7 @@ def _pmf_decision(pmf, state, config):
     if len(labels) == len(centers) and len(set(labels)) > 1:
         order = np.argsort(centers)
         candidates.extend(float((centers[i] + centers[j]) / 2)
-                          for i, j in zip(order[:-1], order[1:]) if labels[i] != labels[j])
+                          for i, j in zip(order[:-1], order[1:], strict=False) if labels[i] != labels[j])
     coverage = adaptive.get("production_coverage", {})
     if coverage and not coverage["target_met"]:
         lo, hi = coverage["ranges"][0]
@@ -418,7 +419,7 @@ def _pmf_decision(pmf, state, config):
         order = np.argsort(centers)
         if len(order) >= 2:
             gaps = [(float(centers[j] - centers[i]), float(0.5 * (centers[i] + centers[j])))
-                    for i, j in zip(order[:-1], order[1:])]
+                    for i, j in zip(order[:-1], order[1:], strict=False)]
             gaps.sort(key=lambda item: item[0], reverse=True)
             candidates.extend(mid for _, mid in gaps[: max(2, len(gaps) // 4)])
     limit = state["sampling_config"].get("adaptive_umbrella", {}).get("max_windows", 128)
@@ -536,7 +537,7 @@ def _incomplete(pmf, config, output, options, reason, history, *,
 
 def extend_auto_rate_budget(output, max_rounds):
     """Extend an exhausted or paused automatic rate round budget without mutating input identity."""
-    from ..validation import checked_integer
+    from ..core.validation import checked_integer
 
     target = checked_integer(max_rounds, "auto_max_rounds")
     path = _state_path(output)

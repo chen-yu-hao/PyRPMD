@@ -6,8 +6,8 @@ from collections.abc import Mapping
 import copy
 import numpy as np
 
-from ..dynamics import normalize_integrator
-from ..units import parse_quantity
+from ..engine.dynamics import normalize_integrator
+from ..core.units import parse_quantity
 
 
 def validate_andersen_schedule(config, workflow=None):
@@ -31,7 +31,7 @@ def validate_andersen_schedule(config, workflow=None):
     if workflow == "fes":
         # Canonical FES dispatch also includes history-dependent MetaD/OPES.
         # Their aliases and canonical spellings must reject the same clocks.
-        from .common import fes_method
+        from ..core.dynamics_options import fes_method
 
         if fes_method(config) != "umbrella":
             workflow = fes_method(config)
@@ -118,10 +118,9 @@ class AndersenSchedule:
 
 def _checkpoint_cv_identity(cv):
     """Describe only mathematical built-ins whose method identities are known."""
-    from ..analysis.metadynamics import _cv_signature
-    from ..cv import (
+    from ..cv.cv import (
         Angle, BondDifference, Cartesian, COMDistance, CVStack, Distance,
-        RateSurface, RPMDrateCoordinate, _BUILTIN_CV_METHODS,
+        RateSurface, RPMDrateCoordinate, BUILTIN_CV_METHODS,
     )
 
     allowed = (Angle, BondDifference, Cartesian, COMDistance, CVStack, Distance,
@@ -134,7 +133,7 @@ def _checkpoint_cv_identity(cv):
     )
     if kind not in allowed:
         raise ValueError(error)
-    methods = _BUILTIN_CV_METHODS[kind]
+    methods = BUILTIN_CV_METHODS[kind]
     if any(name in cv.__dict__ or getattr(kind, name, None) is not original
            for name, original in methods.items()):
         raise ValueError(error)
@@ -148,7 +147,7 @@ def _checkpoint_cv_identity(cv):
     # Stack metadata is mutable and is not part of _cv_signature's recursive
     # tuple. Include it explicitly because periods affect bias displacements.
     return {
-        "pyrpmd_builtin_cv": _cv_signature(cv),
+        "pyrpmd_builtin_cv": cv.semantic_signature(),
         "dimension": cv.dimension,
         "units": tuple(cv.units),
         "periods": tuple(cv.periods),
@@ -173,14 +172,7 @@ def checkpoint_cv_config(config):
     return canonical
 
 
-def middle_sampling_method(scheme, requested=None):
-    """Resolve a deliberately selected PILE middle map, not the NVE kernel."""
-    scheme = normalize_integrator(scheme)
-    default = {"cayley-bcb": "bcocb", "normal-mode-bab": "baoab"}.get(scheme)
-    selected = default if requested is None else requested
-    if default is None or selected not in ("bcocb", "baoab"):
-        raise ValueError("PILE-L requires BCOCB or BAOAB with Cayley or normal-mode dynamics")
-    return selected
+from ..core.dynamics_options import legacy_metadynamics_sampling, middle_sampling_method  # noqa: F401
 
 
 @dataclass(frozen=True)
@@ -209,7 +201,7 @@ def thermostat_spec(sampling):
     only converts workflow quantities to its atomic-unit contract. No mutable
     thermostat object or random stream is shared between independent tasks.
     """
-    from ..engine import normalize_thermostat
+    from ..engine.engine import normalize_thermostat
 
     raw = sampling.get("thermostat_params", {})
     if not isinstance(raw, Mapping):
@@ -248,7 +240,7 @@ def thermostat_spec(sampling):
         if not isinstance(parameters["gle"], Mapping):
             raise ValueError("GLE parameters must be a table")
         gle = copy.deepcopy(dict(parameters["gle"]))
-        from ..units import unit_factor
+        from ..core.units import unit_factor
         factor = unit_factor(gle.pop("A_unit", "autime^-1"), "frequency")
         drift = np.asarray(gle.get("A"))
         if drift.dtype.kind not in "fiu":
@@ -300,7 +292,7 @@ def fes_sampler(config):
     if thermostat != "pile-l" or sampling.get("thermostat_params"):
         spec = thermostat_spec(sampling)
         if spec["mode"] in ("gle", "nm-gle", "nm-gle-g"):
-            from ..native_ensemble import _gle_matrices
+            from ..engine.native_ensemble import gle_matrices as _gle_matrices
             # Check the canonical physical covariance before allocating output
             # or asking a provider for forces. Noncanonical GLE is not an MBAR
             # umbrella measure, even when its drift and diffusion are stable.
@@ -315,16 +307,7 @@ def fes_sampler(config):
                       operator_checkpoint=dynamics.get("loop_backend", "auto") == "native")
 
 
-def legacy_metadynamics_sampling(sampling):
-    """Keep established MetaD maps, chain resets and random streams intact."""
-    mode = sampling.get("thermostat", "andersen")
-    parameters = sampling.get("thermostat_params", {})
-    # Existing MetaD jobs may retain the NHC parameter table when switching
-    # their thermostat to PILE-L. That table was ignored by the legacy path.
-    composed_pile = isinstance(parameters, Mapping) and bool(
-        set(parameters) & {"gamma_centroid", "pile_scale"})
-    return mode in ("andersen", "nose-hoover-chain", "pile-l") and not (
-        mode == "pile-l" and composed_pile)
+
 
 
 def read_operator_checkpoint(data, sampler, elapsed, workflow):

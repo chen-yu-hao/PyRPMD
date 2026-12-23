@@ -8,128 +8,22 @@ bead count, PES, and Hamiltonian across all windows.
 
 from __future__ import annotations
 
-import copy
-from dataclasses import dataclass
-import hashlib
 
 import numpy as np
 from scipy.optimize import minimize
 from scipy.sparse.csgraph import connected_components
 from scipy.special import logsumexp
 
-
-def _finite_logsumexp(values, axis=None):
-    """Stable real reduction for the solver's checked finite arrays.
-
-    MBAR needs neither signed weights nor complex/array-API dispatch. Avoid
-    the extra exponentiation and full-size maximum masks in that general
-    path. Exceptional optimizer iterates retain SciPy's nonfinite semantics.
-    """
-    maximum = np.max(values, axis=axis, keepdims=True)
-    if not np.isfinite(maximum).all():
-        return logsumexp(values, axis=axis)
-    total = np.exp(values - maximum).sum(axis=axis, keepdims=True)
-    return np.squeeze(maximum + np.log(total), axis=axis)
-
-
-@dataclass
-class MBARResult:
-    free_energies: np.ndarray
-    weights: np.ndarray
-    state_weights: np.ndarray | None
-    overlap: np.ndarray
-    components: np.ndarray
-    converged: bool
-    residual: float
-    diagnostics: dict | None = None
-    # Normalized natural-log target weights. ``weights`` underflows to zero
-    # for frames far below the dominant weight; histogram estimators that
-    # must not silently lose such mass accumulate in this log domain.
-    log_weights: np.ndarray | None = None
-
-
-def _reweighting_signature(reduced_potentials, counts, overlap_threshold):
-    """Bind reusable target weights to the exact ordered bias problem."""
-    digest = hashlib.sha256()
-    for value, dtype in ((reduced_potentials, np.float64), (counts, np.int64)):
-        from .mbar_problem import ReducedPotentials
-        if isinstance(value, ReducedPotentials):
-            digest.update(str(value.shape).encode("ascii"))
-            for row in range(value.shape[0]):
-                selected = value.select(rows=[row])
-                for start in range(0, value.shape[1], 4096):
-                    array = np.ascontiguousarray(selected.block(start, min(start+4096, value.shape[1])))
-                    digest.update(memoryview(array).cast("B"))
-            continue
-        array = np.ascontiguousarray(value, dtype=dtype)
-        digest.update(str(array.shape).encode("ascii"))
-        digest.update(memoryview(array).cast("B"))
-    digest.update(float(overlap_threshold).hex().encode("ascii"))
-    return digest.hexdigest()
-
-
-@dataclass(frozen=True)
-class UmbrellaReweighting:
-    """Compact MBAR result reusable across histogram/binning choices.
-
-    This holds no per-state/per-sample matrix. The fingerprint verifies the
-    full ordered reduced potentials and stream counts before target weights
-    are reused; bins, support masks and basin estimates are always recomputed.
-    """
-
-    signature: str
-    free_energies: np.ndarray
-    weights: np.ndarray
-    overlap: np.ndarray
-    components: np.ndarray
-    converged: bool
-    residual: float
-    diagnostics: dict | None
-
-    def __post_init__(self):
-        for name in ("free_energies", "weights", "overlap", "components"):
-            value = np.ascontiguousarray(getattr(self, name))
-            # Immutable backing survives attempts to re-enable writes. The
-            # constructor also runs on process/MPI deserialization below.
-            snapshot = np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
-            object.__setattr__(self, name, snapshot)
-        object.__setattr__(self, "diagnostics", copy.deepcopy(self.diagnostics))
-
-    def __reduce__(self):
-        return (type(self), (self.signature, self.free_energies, self.weights,
-                            self.overlap, self.components, self.converged,
-                            self.residual, self.diagnostics))
-
-    @classmethod
-    def from_result(cls, result, reduced_potentials, counts, overlap_threshold):
-        return cls(_reweighting_signature(reduced_potentials, counts, overlap_threshold),
-                   result.free_energies, result.weights, result.overlap, result.components,
-                   result.converged, result.residual, result.diagnostics)
-
-    def validate_problem(self, reduced_potentials, counts, overlap_threshold):
-        if self.signature != _reweighting_signature(reduced_potentials, counts, overlap_threshold):
-            raise ValueError("MBAR reweighting belongs to different samples, umbrellas or overlap settings")
-
-
-def _identical_rows(rows):
-    """Exact row groups in first-occurrence order; verify hash collisions."""
-    representatives, inverse, buckets = [], [], {}
-    for i, row in enumerate(rows):
-        key = hash(np.ascontiguousarray(row).tobytes())
-        group = next(
-            (
-                g
-                for g in buckets.get(key, ())
-                if np.array_equal(row, rows[representatives[g]])
-            ),
-            None,
-        )
-        if group is None:
-            group = len(representatives)
-            representatives.append(i)
-            buckets.setdefault(key, []).append(group)
-        inverse.append(group)
-    return np.asarray(representatives), np.asarray(inverse)
+from ..core.mbar_core import (  # noqa: F401
+    MBARResult,
+    ReducedPotentials,
+    UmbrellaReweighting,
+    finite_logsumexp as _finite_logsumexp,
+    identical_rows,
+    identical_rows as _identical_rows,
+    reweighting_signature as _reweighting_signature,
+)
+from .mbar_streaming import solve
 
 
 def solve_mbar(
@@ -166,7 +60,6 @@ def solve_mbar(
     residual, regardless of optimizer termination. A warm start changes only
     convergence speed, not the reduced potentials or target distribution.
     """
-    from .mbar_problem import ReducedPotentials
     u = u_kn if isinstance(u_kn, ReducedPotentials) else np.asarray(u_kn, float)
     raw_counts = np.asarray(counts)
     if raw_counts.dtype.kind not in "iuf" or not np.isfinite(raw_counts).all():
@@ -216,7 +109,6 @@ def solve_mbar(
     if initial.shape != counts.shape or not np.isfinite(initial).all():
         raise ValueError("initial_free_energies must be finite [K]")
     if method != "legacy":
-        from .mbar_streaming import solve
         result = solve(u, counts, np.ascontiguousarray(target), initial, tolerance=tolerance,
                        max_iterations=max_iterations, overlap_threshold=overlap_threshold,
                        combine_identical_states=combine_identical_states,
@@ -283,7 +175,7 @@ def solve_mbar(
         lbfgs_iterations = int(fit.nit)
     # Independently certify the exact MBAR equations, including fallback cases.
     polish_iterations = 0
-    for polish_iterations in range(max_iterations):
+    for _polish_iterations in range(max_iterations):
         new, _, residual = equations(f)
         if residual < tolerance:
             break
@@ -317,3 +209,4 @@ def solve_mbar(
         },
         logw,
     )
+

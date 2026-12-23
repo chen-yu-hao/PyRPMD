@@ -12,17 +12,11 @@ import json
 from pathlib import Path
 
 import numpy as np
-import torch
 
-from ..checkpoint import atomic_savez as _atomic_npz, load_checkpoint
-from ..input import rate_pmf_options
-from ..io import fingerprint as _fingerprint
+from ..core.checkpoint import atomic_savez as _atomic_npz, load_checkpoint
+from ..core.io import fingerprint as _fingerprint
 from ..potentials import make_potential
 from ..potentials.torch_workflow import make_workflow_torch_pes
-from ..torch_backend import TorchDynamics, TorchState
-from ..torch_rate import (TorchBiasStack, TorchCVStack, TorchFluxMetricBias,
-                          TorchRateSurface, TorchUmbrellaBias,
-                          torch_cv_from_cpu)
 from .common import checked_integer
 from .rate_constraints import _normal, rate_coordinate
 from .rate_options import _pmf_method, _recrossing_options, _recrossing_spec
@@ -41,6 +35,8 @@ def _seed(config, *parts):
 
 
 def _engine(provider, config, system, *, seed, bias=None, warmup_frames=None):
+    import torch
+    from ..engine.torch_backend import TorchDynamics
     if getattr(system, "fixed_atoms", ()):
         raise ValueError(
             "sampling.engine='torch' rate workflow currently requires all atoms mobile (fixed_atoms is unsupported)"
@@ -81,6 +77,7 @@ def _torch_rng(engine):
 
 
 def _restore_torch_rng(engine, value):
+    import torch
     engine.generator.set_state(torch.as_tensor(np.asarray(value), dtype=torch.uint8))
 
 
@@ -94,9 +91,16 @@ def _read_checkpoint(path, identity):
 
 
 def _sampling_bias(config, cv, center, stiffness, system):
+    from ..engine.torch_rate import (
+        TorchBiasStack,
+        TorchCVStack,
+        TorchFluxMetricBias,
+        TorchUmbrellaBias,
+        torch_cv_from_cpu,
+    )
     tensor_cv = torch_cv_from_cpu(cv)
     biases = [TorchUmbrellaBias(tensor_cv, center, stiffness, cv.periods)]
-    from .fes import _flux_coordinate
+    from ._umbrella_core import _flux_coordinate
     flux = _flux_coordinate(config, cv)
     if flux is not None:
         if (isinstance(tensor_cv, TorchCVStack) and len(tensor_cv.cvs) == 1
@@ -109,6 +113,7 @@ def _sampling_bias(config, cv, center, stiffness, system):
 
 
 def _hamiltonian_from_potential_energy(q, p, potential_energy, engine):
+    import torch
     kinetic = (p.square() / (2 * engine._mass)).sum(dim=(1, 2, 3))
     dq = q - torch.roll(q, -1, dims=1)
     spring = 0.5 * (engine.nbeads / engine.beta) ** 2 * (engine._mass * dq.square()).sum(dim=(1, 2, 3))
@@ -116,6 +121,7 @@ def _hamiltonian_from_potential_energy(q, p, potential_energy, engine):
 
 
 def _eval_cv_values_with_valid(tensor_cv, q):
+    import torch
     if hasattr(tensor_cv, "_evaluate_value_centroid_with_valid"):
         values, valid = tensor_cv._evaluate_value_centroid_with_valid(q.mean(dim=1))
         if values.ndim == 1:
@@ -138,15 +144,15 @@ def _collect_collision_offsets(clock, start_step, count, rng):
 
 
 def _initial_window_ring(task, config, system, cv, center):
-    from .fes import separate_reactants_to_xi, steer_to_center
-    from ..cv import RPMDrateCoordinate
+    from ._umbrella_core import separate_reactants_to_xi, steer_to_center
+    from ..cv.cv import RPMDrateCoordinate
 
     geometry = system.geometry
     initialization = task.get("initialization", {})
     if "q" in initialization:
         q = np.array(initialization["q"], dtype=np.float64, copy=True)
     elif config.get("warm_start"):
-        from ..warm_start import initial_ring
+        from ..workflows.warm_start import initial_ring
         q = initial_ring(config, system)
     elif isinstance(cv.cvs[0], RPMDrateCoordinate) and not system.fixed_atoms:
         geometry = separate_reactants_to_xi(geometry, cv.cvs[0], center[0], system.masses)
@@ -158,8 +164,10 @@ def _initial_window_ring(task, config, system, cv, center):
 
 def sample_window(task):
     """GPU replacement for the scalar fixed-window sampler."""
-    from .fes import _window_checkpoint, _window_fingerprint
-    from ..cv import make_cvs, RPMDrateCoordinate
+    import torch
+    from ..engine.torch_backend import TorchState
+    from ._umbrella_core import _window_checkpoint, _window_fingerprint
+    from ..cv.cv import make_cvs, RPMDrateCoordinate
     config, system = task["config"], task["system"]
     cv = make_cvs(task["specs"], system)
     for component in cv.cvs:
@@ -230,7 +238,7 @@ def sample_window(task):
             }
             obs_frames = []
 
-            def _observe(local_step, q_now, p_now, _phys_res, tot_res):
+            def _observe(local_step, q_now, p_now, _phys_res, tot_res, *, observe_offsets=observe_offsets, obs_frames=obs_frames):
                 if local_step not in observe_offsets:
                     return None
                 cv_val, cv_valid = _eval_cv_values_with_valid(tensor_cv, q_now)
@@ -346,8 +354,10 @@ def sample_window_batch(tasks):
     if not _can_batch_windows(tasks):
         return [sample_window(task) for task in tasks]
 
-    from .fes import _window_checkpoint, _window_fingerprint
-    from ..cv import make_cvs, RPMDrateCoordinate
+    import torch
+    from ..engine.torch_backend import TorchState
+    from ._umbrella_core import _window_checkpoint, _window_fingerprint
+    from ..cv.cv import make_cvs, RPMDrateCoordinate
 
     first = tasks[0]
     config, system = first["config"], first["system"]
@@ -495,7 +505,7 @@ def sample_window_batch(tasks):
                 for off in offsets:
                     step_to_windows.setdefault(off, []).append(b_idx)
 
-            def _sample_for_step(step_idx, p_cur):
+            def _sample_for_step(step_idx, p_cur, *, step_to_windows=step_to_windows):
                 targets = step_to_windows[step_idx]
                 if len(targets) == n_batch:
                     draws = [
@@ -516,7 +526,7 @@ def sample_window_batch(tasks):
             }
             obs_frames = []
 
-            def _observe(local_step, q_now, p_now, _phys_res, tot_res):
+            def _observe(local_step, q_now, p_now, _phys_res, tot_res, *, observe_offsets=observe_offsets, obs_frames=obs_frames):
                 if local_step not in observe_offsets:
                     return None
                 cv_val, cv_valid = _eval_cv_values_with_valid(tensor_cv, q_now)
@@ -534,7 +544,7 @@ def sample_window_batch(tasks):
                     observer=_observe if observe_offsets else None,
                 )
             except BaseException:
-                for item, deadline, np_st, g_st in zip(prepared, saved_clocks, saved_np_rngs, saved_gens):
+                for item, deadline, np_st, g_st in zip(prepared, saved_clocks, saved_np_rngs, saved_gens, strict=False):
                     item["clock"].next_collision_step = deadline
                     item["rng"].bit_generator.state = np_st
                     item["gen"].set_state(g_st)
@@ -577,6 +587,7 @@ def sample_window_batch(tasks):
 
 
 def _surface_engine(task, *, seed, warmup_frames=None):
+    from ..engine.torch_rate import torch_cv_from_cpu
     surface = rate_coordinate(task["config"], task["system"]).dividing_surface(task["xi_star"])
     tensor_surface = torch_cv_from_cpu(surface)
     provider = make_potential(task["config"]["potential"], task["system"])
@@ -585,65 +596,65 @@ def _surface_engine(task, *, seed, warmup_frames=None):
     return provider, engine, tensor_surface, surface
 
 
-@torch.no_grad()
 def _constrained_step(state, engine, surface, *, cached_force=None, cached_grad=None, tolerance=1e-10):
-    q, p = state.q.clone(), state.p.clone()
-    mass = engine._masses[None, :, None]
-    dt = engine.dt
-    if cached_grad is not None:
-        g0 = cached_grad
-    else:
-        _, g0 = surface.evaluate_centroid(q.mean(dim=1))
-    if cached_force is None:
-        res0 = engine.potential.evaluate_tensor(q)
-        force = res0.forces
-        if not (torch.isfinite(res0.energy).all() & torch.isfinite(force).all()).item():
-            raise FloatingPointError("nonfinite GPU constrained parent PES force")
-    else:
-        force = cached_force
-    if not (torch.isfinite(q).all() & torch.isfinite(p).all() & torch.isfinite(g0).all()).item():
-        raise FloatingPointError("nonfinite GPU constrained parent state")
-    p = p + 0.5 * dt * force
-    q, p = engine._free(q, p)
-    free = q.clone()
-    direction = g0 / mass
-    lam = torch.zeros(q.shape[0], dtype=q.dtype, device=q.device)
-    for _ in range(50):
-        value, grad = surface.evaluate_centroid(q.mean(dim=1))
-        derivative = (direction * grad).sum(dim=(1, 2))
-        if not (torch.isfinite(value).all() & torch.isfinite(grad).all()
-                & torch.isfinite(derivative).all() & (torch.abs(derivative) > 1e-30).all()).item():
-            raise FloatingPointError("nonfinite GPU centroid RATTLE derivative or residual")
-        active = torch.abs(value) >= tolerance
-        if not bool(active.any().item()):
-            break
-        delta = torch.where(active, -value / derivative, torch.zeros_like(value))
-        lam = lam + delta
-        q = free + lam[:, None, None, None] * direction[:, None]
-    else:
-        raise RuntimeError("GPU centroid RATTLE failed to converge")
-    p = p + lam[:, None, None, None] / dt * g0[:, None]
-    res = engine.potential.evaluate_tensor(q)
-    force = res.forces
-    p = p + 0.5 * dt * force
-    _, gradient = surface.evaluate_centroid(q.mean(dim=1))
-    z = (gradient.square() / mass).sum(dim=(1, 2))
-    if not (torch.isfinite(res.energy).all() & torch.isfinite(force).all()
-            & torch.isfinite(gradient).all() & torch.isfinite(z).all()
-            & (z > 1e-30).all() & torch.isfinite(q).all() & torch.isfinite(p).all()).item():
-        raise FloatingPointError("nonfinite GPU constrained parent state")
-    velocity = (gradient * p.mean(dim=1) / mass).sum(dim=(1, 2))
-    p = p - (velocity / z)[:, None, None, None] * gradient[:, None]
-    if not torch.isfinite(p).all().item():
-        raise FloatingPointError("nonfinite GPU constrained parent momentum")
-    state.q.copy_(q)
-    state.p.copy_(p)
-    state.step += 1
-    state.time += dt
-    return state, force, gradient
+    import torch
+    with torch.no_grad():
+        q, p = state.q.clone(), state.p.clone()
+        mass = engine._masses[None, :, None]
+        dt = engine.dt
+        if cached_grad is not None:
+            g0 = cached_grad
+        else:
+            _, g0 = surface.evaluate_centroid(q.mean(dim=1))
+        if cached_force is None:
+            res0 = engine.potential.evaluate_tensor(q)
+            force = res0.forces
+            if not (torch.isfinite(res0.energy).all() & torch.isfinite(force).all()).item():
+                raise FloatingPointError("nonfinite GPU constrained parent PES force")
+        else:
+            force = cached_force
+        if not (torch.isfinite(q).all() & torch.isfinite(p).all() & torch.isfinite(g0).all()).item():
+            raise FloatingPointError("nonfinite GPU constrained parent state")
+        p = p + 0.5 * dt * force
+        q, p = engine._free(q, p)
+        free = q.clone()
+        direction = g0 / mass
+        lam = torch.zeros(q.shape[0], dtype=q.dtype, device=q.device)
+        for _ in range(50):
+            value, grad = surface.evaluate_centroid(q.mean(dim=1))
+            derivative = (direction * grad).sum(dim=(1, 2))
+            if not (torch.isfinite(value).all() & torch.isfinite(grad).all()
+                    & torch.isfinite(derivative).all() & (torch.abs(derivative) > 1e-30).all()).item():
+                raise FloatingPointError("nonfinite GPU centroid RATTLE derivative or residual")
+            active = torch.abs(value) >= tolerance
+            if not bool(active.any().item()):
+                break
+            delta = torch.where(active, -value / derivative, torch.zeros_like(value))
+            lam = lam + delta
+            q = free + lam[:, None, None, None] * direction[:, None]
+        else:
+            raise RuntimeError("GPU centroid RATTLE failed to converge")
+        p = p + lam[:, None, None, None] / dt * g0[:, None]
+        res = engine.potential.evaluate_tensor(q)
+        force = res.forces
+        p = p + 0.5 * dt * force
+        _, gradient = surface.evaluate_centroid(q.mean(dim=1))
+        z = (gradient.square() / mass).sum(dim=(1, 2))
+        if not (torch.isfinite(res.energy).all() & torch.isfinite(force).all()
+                & torch.isfinite(gradient).all() & torch.isfinite(z).all()
+                & (z > 1e-30).all() & torch.isfinite(q).all() & torch.isfinite(p).all()).item():
+            raise FloatingPointError("nonfinite GPU constrained parent state")
+        velocity = (gradient * p.mean(dim=1) / mass).sum(dim=(1, 2))
+        p = p - (velocity / z)[:, None, None, None] * gradient[:, None]
+        if not torch.isfinite(p).all().item():
+            raise FloatingPointError("nonfinite GPU constrained parent momentum")
+        state.q.copy_(q)
+        state.p.copy_(p)
+        state.step += 1
+        state.time += dt
+        return state, force, gradient
 
 
-@torch.no_grad()
 def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
                        cached_force=None, cached_grad=None, max_newton_iters=3,
                        refresh_momenta=None, return_batch=False, tolerance=1e-10):
@@ -654,6 +665,24 @@ def _constrained_block(state, engine, surface, steps, *, observe_offsets=(),
     non-convergence), and optional pre-planned Andersen momentum refreshes
     inside the block so zero per-collision host syncs occur.
     """
+    import torch
+    with torch.no_grad():
+        return _constrained_block_impl(
+            state, engine, surface, steps,
+            observe_offsets=observe_offsets,
+            cached_force=cached_force,
+            cached_grad=cached_grad,
+            max_newton_iters=max_newton_iters,
+            refresh_momenta=refresh_momenta,
+            return_batch=return_batch,
+            tolerance=tolerance,
+        )
+
+
+def _constrained_block_impl(state, engine, surface, steps, *, observe_offsets=(),
+                            cached_force=None, cached_grad=None, max_newton_iters=3,
+                            refresh_momenta=None, return_batch=False, tolerance=1e-10):
+    import torch
     q, p = state.q.clone(), state.p.clone()
     mass = engine._masses[None, :, None]
     dt = engine.dt
@@ -794,8 +823,10 @@ def _parent_identity(task):
 
 def parent_task(task):
     """GPU constrained parent chain used by the rate recrossing stage."""
+    import torch
+    from ..engine.torch_backend import TorchState
     from .rate_constraints import project_momenta, project_positions
-    from .rate_recrossing import _parent_thermostat
+    from .rate_options import _parent_thermostat
     config, system = task["config"], task["system"]
     options = task["options"]
     tol = float(options.get("constraint_tolerance", 1e-10))
@@ -892,7 +923,7 @@ def _safe_equal(a, b):
     if isinstance(a, dict) and isinstance(b, dict):
         return len(a) == len(b) and a.keys() == b.keys() and all(_safe_equal(a[k], b[k]) for k in a)
     if isinstance(a, (list, tuple)) and isinstance(b, (list, tuple)):
-        return type(a) is type(b) and len(a) == len(b) and all(_safe_equal(x, y) for x, y in zip(a, b))
+        return type(a) is type(b) and len(a) == len(b) and all(_safe_equal(x, y) for x, y in zip(a, b, strict=False))
     try:
         eq = (a == b)
         if isinstance(eq, np.ndarray):
@@ -927,7 +958,9 @@ def parent_task_batch(tasks):
     if len(tasks) == 1 or not _can_batch_parents(tasks):
         return [parent_task(t) for t in tasks]
 
-    from .rate_recrossing import _parent_thermostat
+    import torch
+    from ..engine.torch_backend import TorchState
+    from .rate_options import _parent_thermostat
     config, system = tasks[0]["config"], tasks[0]["system"]
     options = tasks[0]["options"]
     target = options["equilibration_steps"] + options["parent_samples"] * options["parent_interval_steps"]
@@ -1048,7 +1081,7 @@ def parent_task_batch(tasks):
                         tolerance=float(options.get("constraint_tolerance", 1e-10)),
                     )
                 except BaseException:
-                    for e, (r_s, g_s, d_s) in zip(group, saved_states):
+                    for e, (r_s, g_s, d_s) in zip(group, saved_states, strict=False):
                         e["rng"].bit_generator.state = r_s
                         e["gen"].set_state(g_s)
                         e["clock"].next_collision_step = d_s
@@ -1101,6 +1134,8 @@ def dispatch_parents(tasks, config, dispatch):
 
 def _child_batch(tasks):
     """Vectorize opposite-momentum child pairs on one device."""
+    import torch
+    from ..engine.torch_backend import TorchState
     if not tasks:
         return []
     config, system = tasks[0]["config"], tasks[0]["system"]
@@ -1143,7 +1178,7 @@ def _child_batch(tasks):
             # Evaluates initial PES once and caches endpoint forces on state for
             # the immediately following propagation block.
             initial_energy = engine.energy(state).detach().cpu().numpy()
-            for item, pair_energy in zip(pending, initial_energy.reshape(-1, 2)):
+            for item, pair_energy in zip(pending, initial_energy.reshape(-1, 2), strict=False):
                 item["initial_energy"] = pair_energy
 
             max_steps = max(len(item["numerator"]) for item in pending)
@@ -1153,7 +1188,7 @@ def _child_batch(tasks):
                 chunk = min(max_steps - done, _MAX_OBS_BLOCK_STEPS)
                 hits_buf = torch.empty((chunk, 2 * n_pairs), dtype=torch.bool, device=engine.device)
 
-                def _observe_children(local_step, q_now, _p_now, _phys_res, _tot_res):
+                def _observe_children(local_step, q_now, _p_now, _phys_res, _tot_res, *, hits_buf=hits_buf):
                     vals, vals_ok = surface._evaluate_value_centroid_with_valid(q_now.mean(dim=1))
                     hits_buf[local_step - 1] = vals > 0
                     return vals_ok.all() & torch.isfinite(vals).all()
@@ -1178,7 +1213,7 @@ def _child_batch(tasks):
 
             # Reuses the cached end-of-block PES evaluation (zero extra PES call).
             finals = engine.energy(state).detach().cpu().numpy().reshape(-1, 2)
-            for item, final_energy in zip(pending, finals):
+            for item, final_energy in zip(pending, finals, strict=False):
                 delta = np.abs(final_energy - item["initial_energy"])
                 item["energy_drift"] = float(np.max(delta / np.maximum(
                     np.abs(item["initial_energy"]), config["beads"] / config["beta"])))

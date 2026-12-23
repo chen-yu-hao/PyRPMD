@@ -9,302 +9,46 @@ regenerable view, never the authority for resuming a trajectory.
 
 from __future__ import annotations
 
-import atexit
-from concurrent.futures import ProcessPoolExecutor
 import copy
 import csv
 import json
 import multiprocessing as mp
 import pickle
-from collections.abc import Mapping
+from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
 
 from ..analysis.metadynamics import bias_fes
 from ..analysis.frozen_bias import frozen_bias_fes
-from ..bias import CompositeBias, FluxMetricBias, GridMetadynamicsBias, MetadynamicsBias, WallBias
-from ..checkpoint import load_checkpoint
-from ..cv import RPMDrateCoordinate, make_cvs
-from ..dynamics import Dynamics, State
-from ..io import write_report_json
-from ..warm_start import initial_ring
-from ..parallel import make_task_potential, root_call
+from ..cv.bias import CompositeBias, FluxMetricBias, GridMetadynamicsBias
+from ..core.checkpoint import load_checkpoint
+from ..cv.cv import RPMDrateCoordinate
+from ..engine.dynamics import Dynamics, State
+from ..core.io import write_report_json
+from ..workflows.warm_start import initial_ring
+from ..parallel import WorkerPoolSession, make_task_potential, open_worker_resources, root_call
 from ..parallel.execution import execution_plan
-from ..potentials import validate_periodic_spec
-from ..propagation import loop_options
-from ..units import parse_quantity
-from ..thermostats import NoseHooverChain, nhc_options
-from .common import (_atomic_npz, _fingerprint, _dimension, checked_integer,
-                     fingerprint_matches, resolve_cvs)
-from .sampling import (fes_sampler, legacy_metadynamics_sampling, middle_sampling_method,
-                       read_operator_checkpoint, validate_andersen_schedule, AndersenSchedule)
+from ..engine.propagation import loop_options
+from ..engine.thermostats import NoseHooverChain, nhc_options
+from .common import (_atomic_npz, _fingerprint, fingerprint_matches)
+from .sampling import (fes_sampler, legacy_metadynamics_sampling, read_operator_checkpoint, validate_andersen_schedule, AndersenSchedule)
 from ._walker_failures import walker_failure_path
 from .biased_sampling import (SamplingRuntime, run_biased_sampling, dispatch_replicas, dispatch_tasks,
                               failure_writer, sampling_failure_record, supersede_failure)
 from ..analysis.fes_result import FESResult, write_fes_result
 
 
-METADYNAMICS_FIELDS = {"cvs", "mode", "sigma", "sigma_au", "height", "height_au", "pace", "bias_factor", "walls", "walls_during_equilibration", "grid", "shared_walkers", "multiple_walkers", "block_steps", "freeze_after_steps", "freeze_equilibration_steps", "walkers_mode"}
-NATIVE_PATH_CONTRACT = 1
-
-
-def resolve_walls(config, system):
-    """Build scalar length-CV walls; bare bounds/kappa use atomic units."""
-    result = []
-    specs = config.get("cvs", [])
-    if isinstance(specs, dict):
-        specs = [dict(v, name=k) for k, v in specs.items()]
-    raw = config.get("metadynamics", {}).get("walls", [])
-    if not isinstance(raw, (list, tuple)):
-        raise ValueError("metadynamics.walls must be an array of tables")
-    for wall in raw:
-        if not isinstance(wall, Mapping) or set(wall) - {"cv", "lower", "upper", "kappa"}:
-            raise ValueError("wall accepts cv, lower, upper, kappa")
-        if not isinstance(wall.get("cv"), str) or "kappa" not in wall:
-            raise ValueError("wall requires a named cv and kappa")
-        cv = make_cvs(specs, system, [wall["cv"]])
-        if cv.units != ("bohr",):
-            raise ValueError("workflow walls currently require scalar length CVs")
-        result.append(WallBias(cv, parse_quantity(wall["kappa"], "spring"),
-                               **{k: parse_quantity(wall[k], "length") for k in ("lower", "upper") if k in wall}))
-    return CompositeBias(*result) if result else None
-
-
-def _grid_options(table, cv, scales, sigma):
-    if "grid" not in table:
-        return None
-    grid = table["grid"]
-    if not isinstance(grid, Mapping) or set(grid) - {"ranges", "ranges_au", "bins"}:
-        raise ValueError("metadynamics.grid must contain only ranges (or ranges_au) and bins")
-    if ("ranges" in grid) == ("ranges_au" in grid):
-        raise ValueError("metadynamics.grid requires exactly one of ranges and ranges_au")
-    bounds = grid.get("ranges_au", grid.get("ranges"))
-    if not isinstance(bounds, (list, tuple, np.ndarray)) or len(bounds) != cv.dimension:
-        raise ValueError("metadynamics.grid.ranges needs one [lower,upper] pair per CV")
-    ranges = []
-    for pair, unit, scale in zip(bounds, cv.units, scales):
-        if not isinstance(pair, (list, tuple, np.ndarray)) or len(pair) != 2:
-            raise ValueError("metadynamics.grid.ranges needs one [lower,upper] pair per CV")
-        ranges.append([parse_quantity(v, _dimension(unit)) *
-                       (scale if "ranges_au" not in grid and isinstance(v, (int, float, np.number)) else 1.0)
-                       for v in pair])
-    # All numerical and periodic-domain validation is shared with the API.
-    probe = GridMetadynamicsBias(cv, sigma, 1.0, 1.0, mode="standard",
-                                grid_ranges=ranges, grid_bins=grid.get("bins"))
-    return {"ranges": probe.grid_ranges.tolist(), "bins": probe.grid_bins.tolist()}
-
-def resolve_metadynamics(config, system):
-    """Validate algorithm options and convert widths/height to canonical units."""
-    if not np.any(system.mobile_mask):
-        raise ValueError("metadynamics requires at least one mobile atom")
-    validate_periodic_spec(config.get("potential", {}), system)
-    validate_andersen_schedule(config, "metadynamics")
-    table = config.get("metadynamics", {})
-    if not isinstance(table, Mapping):
-        raise ValueError("metadynamics must be a table")
-    extra = set(table) - METADYNAMICS_FIELDS
-    if extra:
-        raise ValueError("Unknown metadynamics fields: " + ", ".join(sorted(extra)))
-    if not isinstance(table.get("walls_during_equilibration", True), bool):
-        raise ValueError("metadynamics.walls_during_equilibration must be boolean")
-    cv, selected, scales = resolve_cvs(config, system, "metadynamics")
-    resolve_walls(config, system)
-    if not isinstance(table.get("multiple_walkers", False), bool):
-        raise ValueError("metadynamics.multiple_walkers must be boolean")
-    if table.get("multiple_walkers", False) and table.get("shared_walkers", False):
-        raise ValueError("metadynamics.shared_walkers and multiple_walkers are distinct modes; select only one")
-    if "block_steps" in table and not table.get("multiple_walkers", False):
-        raise ValueError("metadynamics.block_steps requires multiple_walkers=true")
-    if "sigma" in table and "sigma_au" in table:
-        raise ValueError("specify metadynamics.sigma or sigma_au, not both")
-    widths = table.get("sigma_au", table.get("sigma"))
-    if widths is None:
-        raise ValueError("metadynamics.sigma is required")
-    if cv.dimension == 1 and isinstance(widths, (str, int, float, np.number)):
-        widths = [widths]
-    if not isinstance(widths, (list, tuple, np.ndarray)) or len(widths) != cv.dimension:
-        raise ValueError("metadynamics.sigma needs one width per CV")
-    sigma = [parse_quantity(v, _dimension(unit)) *
-             (scale if "sigma_au" not in table and isinstance(v, (int, float, np.number)) else 1.0)
-             for v, unit, scale in zip(widths, cv.units, scales)]
-    if "height" in table and "height_au" in table:
-        raise ValueError("specify metadynamics.height or height_au, not both")
-    if "height" not in table and "height_au" not in table:
-        raise ValueError("metadynamics.height is required")
-    height = parse_quantity(table.get("height_au", table.get("height")), "energy")
-    options = {
-        "sigma": sigma,
-        "height": height,
-        "mode": table.get("mode", "well_tempered"),
-        "bias_factor": table.get("bias_factor"),
-        "pace": checked_integer(table.get("pace", 100), "metadynamics.pace"),
-    }
-    # Constructor validation is shared with the direct Python API.
-    bias = MetadynamicsBias(cv, sigma, height, config["beta"], mode=options["mode"],
-                            bias_factor=options["bias_factor"])
-    options["bias_factor"] = bias.bias_factor
-    options["grid"] = _grid_options(table, cv, scales, sigma)
-    if options["grid"] is not None:
-        initial_bias = _new_bias(cv, options, config["beta"])
-        initial_bias.physical_energy(cv.value(np.repeat(system.geometry[None], config["beads"], axis=0)))
-    if config.get("umbrella"):
-        raise ValueError("the metadynamics workflow does not combine an umbrella bias")
-    if config.get("dynamics", {}).get("loop_backend", "auto") == "native":
-        raise ValueError("history-dependent metadynamics bias requires loop_backend='auto' or 'python'")
-    analysis = config.get("analysis", {})
-    method = analysis.get("method", "bias_estimate")
-    if method not in ("bias_estimate", "reweighted_histogram"):
-        raise ValueError("metadynamics analysis.method must be bias_estimate or reweighted_histogram; evolving hills are not fixed-umbrella MBAR data")
-    measure = analysis.get("measure", "cv_density")
-    if measure not in ("cv_density", "equilibrium", "rate_flux"):
-        raise ValueError("metadynamics analysis.measure must be cv_density or rate_flux")
-    if measure == "rate_flux":
-        if method != "reweighted_histogram":
-            raise ValueError("rate_flux metadynamics requires frozen-bias reweighted_histogram, not a raw bias estimate")
-        if (cv.dimension != 1 or len(cv.cvs) != 1
-                or not isinstance(cv.cvs[0], RPMDrateCoordinate)):
-            raise ValueError("rate_flux metadynamics requires one centroid RPMDrate coordinate")
-        if any(system.pbc) or system.fixed_atoms:
-            raise ValueError("rate_flux metadynamics requires a nonperiodic system with all atoms mobile")
-        if table.get("walls") or table.get("shared_walkers") or table.get("multiple_walkers"):
-            raise ValueError("rate_flux metadynamics does not combine static walls or shared walkers")
-        FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
-    if config.get("replica_exchange", {}).get("enabled") or config.get("adaptive_umbrella", {}).get("enabled"):
-        raise ValueError("metadynamics does not combine replica exchange or adaptive umbrellas")
-    for key in ("bootstrap", "bootstrap_replicates", "bootstrap_samples"):
-        if checked_integer(analysis.get(key, 0), "analysis." + key, 0) != 0:
-            raise ValueError("metadynamics bootstrap is not implemented; frozen-bias replica spread is not a standard error")
-    sampling = config.get("sampling", {})
-    neq = checked_integer(sampling.get("equilibration_steps", 0), "sampling.equilibration_steps", 0)
-    nprod = checked_integer(sampling["production_steps"], "sampling.production_steps")
-    interval = checked_integer(sampling.get("sample_interval", sampling.get("interval_steps", 1)), "sampling.sample_interval")
-    freeze = (checked_integer(table["freeze_after_steps"], "metadynamics.freeze_after_steps")
-              if "freeze_after_steps" in table else None)
-    relax = checked_integer(table.get("freeze_equilibration_steps", 0), "metadynamics.freeze_equilibration_steps", 0)
-    if freeze is not None and (freeze % options["pace"] or freeze < options["pace"] or freeze > nprod):
-        raise ValueError("metadynamics.freeze_after_steps must be a multiple of pace within production_steps")
-    if relax and freeze is None:
-        raise ValueError("metadynamics.freeze_equilibration_steps requires freeze_after_steps")
-    if freeze is not None and (table.get("shared_walkers") or table.get("multiple_walkers")):
-        raise ValueError("frozen-bias metadynamics currently requires independent histories, not shared walkers")
-    if method == "reweighted_histogram":
-        if freeze is None or nprod // interval - (freeze + relax) // interval < 2:
-            raise ValueError("reweighted_histogram requires at least two saved frozen-bias samples after freeze_after_steps + freeze_equilibration_steps")
-    options.update(method=method, measure="rate_flux" if measure == "rate_flux" else "cv_density",
-                   freeze=freeze, freeze_equilibration_steps=relax)
-    checked_integer(sampling.get("andersen_interval", 10), "sampling.andersen_interval")
-    checked_integer(sampling.get("replicas", 1), "sampling.replicas")
-    checked_integer(config.get("output", {}).get("checkpoint_steps", 1000), "output.checkpoint_steps")
-    thermostat = sampling.get("thermostat", "andersen")
-    if not legacy_metadynamics_sampling(sampling):
-        fes_sampler(config)
-    if thermostat == "nose-hoover-chain":
-        nhc_options(sampling)
-    if thermostat == "pile-l" and legacy_metadynamics_sampling(sampling):
-        if loop_options(config)["integrator"] == "velocity-verlet":
-            raise ValueError("PILE-L requires Cayley or normal-mode dynamics")
-        middle_sampling_method(loop_options(config)["integrator"], sampling.get("integrator"))
-        gamma = parse_quantity(sampling.get("gamma_centroid", "0.01 fs^-1"), "frequency")
-        if gamma <= 0:
-            raise ValueError("sampling.gamma_centroid must be positive")
-    if not np.isfinite(sampling.get("dt_au", config["dt_au"])) or sampling.get("dt_au", config["dt_au"]) <= 0:
-        raise ValueError("metadynamics timestep must be positive and finite")
-    if min(nprod // interval, nprod // options["pace"]) < 1:
-        raise ValueError("production_steps must include at least one sample and one hill deposition")
-    bins = analysis.get("bins", 40)
-    if np.isscalar(bins):
-        bins = [bins] * cv.dimension
-    if len(bins) != cv.dimension:
-        raise ValueError("analysis.bins must contain one count per metadynamics CV")
-    options["bins"] = [checked_integer(b, "analysis.bins", 2) for b in bins]
-    options["max_grid_points"] = checked_integer(analysis.get("max_grid_points", 10_000_000), "analysis.max_grid_points")
-    if np.prod(options["bins"], dtype=float) > options["max_grid_points"]:
-        raise ValueError("metadynamics analysis grid exceeds analysis.max_grid_points")
-    options["ranges"] = None
-    if "ranges" in analysis:
-        bounds = analysis["ranges"]
-        if not isinstance(bounds, (list, tuple, np.ndarray)) or len(bounds) != cv.dimension:
-            raise ValueError("analysis.ranges must contain one pair per CV")
-        ranges = []
-        for pair, unit, period in zip(bounds, cv.units, cv.periods):
-            if len(pair) != 2:
-                raise ValueError("analysis.ranges entries must contain [lower,upper]")
-            lo, hi = [parse_quantity(v, _dimension(unit)) for v in pair]
-            if not hi > lo:
-                raise ValueError("analysis.ranges must be increasing")
-            if period is not None and not np.isclose(hi - lo, period, rtol=1e-10, atol=1e-12):
-                raise ValueError("a periodic metadynamics analysis range must span exactly one period")
-            ranges.append([lo, hi])
-        options["ranges"] = ranges
-    if options["grid"] is not None:
-        if options["ranges"] is None:
-            options["ranges"] = options["grid"]["ranges"]
-        else:
-            for bounds, domain, period in zip(options["ranges"], options["grid"]["ranges"], cv.periods):
-                if period is None and (bounds[0] < domain[0] or bounds[1] > domain[1]):
-                    raise ValueError("metadynamics analysis.ranges must lie inside the bias grid")
-    store_configurations = config.get("output", {}).get("store_configurations", False)
-    if not isinstance(store_configurations, bool):
-        raise ValueError("output.store_configurations must be boolean")
-    options["multiple_walkers"] = table.get("multiple_walkers", False)
-    options["block_steps"] = checked_integer(table.get("block_steps", options["pace"]), "metadynamics.block_steps")
-    options.update(store_configurations=store_configurations, neq=neq, nprod=nprod, interval=interval,
-                   min_count=checked_integer(analysis.get("min_count", 1), "analysis.min_count"))
-    if not isinstance(table.get("shared_walkers", False), bool):
-        raise ValueError("metadynamics.shared_walkers must be boolean")
-    from ..warm_start import initial_hills
-    options["initial_hills"] = initial_hills(config)
-    if options["initial_hills"] is not None:
-        if (table.get("shared_walkers") or options["multiple_walkers"]
-                or options["grid"] is not None):
-            raise ValueError("an imported initial bias requires independent direct metadynamics histories")
-        for hill in options["initial_hills"]:
-            if len(hill["center"]) != cv.dimension:
-                raise ValueError("initial bias hill dimension differs from the metadynamics CVs")
-    if table.get("shared_walkers", False):
-        from .shared_metadynamics import validate_shared
-        validate_shared(config, options)
-    mode = table.get("walkers_mode", "serial")
-    if mode not in ("serial", "mpi-sync", "async-files"):
-        raise ValueError(
-            "metadynamics.walkers_mode must be serial, mpi-sync or async-files")
-    if mode != "serial":
-        if table.get("shared_walkers") is not True:
-            raise ValueError(
-                "distributed metadynamics requires shared_walkers=true")
-        if table.get("multiple_walkers", False):
-            raise ValueError(
-                "distributed shared_walkers cannot combine multiple_walkers")
-        if table.get("grid") is not None:
-            raise ValueError(
-                "distributed shared metadynamics does not support a bias grid")
-        replicas = config.get("sampling", {}).get("replicas", 1)
-        if isinstance(replicas, bool) or not isinstance(replicas, int) or replicas < 2:
-            raise ValueError(
-                "distributed metadynamics requires sampling.replicas >= 2")
-    return cv, selected, options
-
-
-def validate_metadynamics(config, system):
-    """Read-only early validation for both input frontends and the workflow."""
-    resolve_metadynamics(config, system)
-
-
-def _new_bias(cv, options, beta, hills=None, grid_state=None):
-    common = dict(mode=options["mode"], bias_factor=options["bias_factor"], hills=hills)
-    if options.get("initial_hills"):
-        if options["grid"] is not None:
-            raise ValueError("an imported initial bias is not supported with grid metadynamics")
-        return MetadynamicsBias(cv, options["sigma"], options["height"], beta,
-                                initial_hills=options["initial_hills"], **common)
-    if options["grid"] is not None:
-        return GridMetadynamicsBias(cv, options["sigma"], options["height"], beta,
-                                    grid_ranges=options["grid"]["ranges"],
-                                    grid_bins=options["grid"]["bins"], grid_state=grid_state, **common)
-    if grid_state is not None:
-        raise ValueError("direct metadynamics checkpoint contains an unexpected grid")
-    return MetadynamicsBias(cv, options["sigma"], options["height"], beta, **common)
+from ._meta_config import (  # noqa: F401
+    METADYNAMICS_FIELDS,
+    NATIVE_PATH_CONTRACT,
+    _grid_options,
+    _new_bias,
+    resolve_metadynamics,
+    resolve_walls,
+    validate_metadynamics,
+    validate_shared,
+)
 
 
 class _MetadynamicsUpdate:
@@ -489,62 +233,39 @@ def _read_shared_checkpoint(config, system, output, cv, options):
             "elapsed": elapsed}
 
 
-_MW_WORKER_STATE = {}
-
-
-def _close_mw_worker():
-    blas_cm = _MW_WORKER_STATE.pop("blas_cm", None)
-    provider = _MW_WORKER_STATE.pop("provider", None)
-    _MW_WORKER_STATE.clear()
-    try:
-        if provider is not None and hasattr(provider, "close"):
-            provider.close()
-    finally:
-        if blas_cm is not None:
-            blas_cm.__exit__(None, None, None)
+_WORKER_STATE: dict[str, object] = {}
 
 
 def _init_mw_worker(config, system, output):
-    from multiprocessing.util import Finalize
-    from ..parallel.execution import _blas_thread_limit
-
-    _close_mw_worker()
-    blas_cm = _blas_thread_limit()
-    blas_cm.__enter__()
-    provider = None
-    try:
-        cv, _, options = resolve_metadynamics(config, system)
-        provider = make_task_potential(config["potential"], system)
-        thermostat = config["sampling"].get("thermostat", "andersen")
-        sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
-        walls = resolve_walls(config, system)
-        metric = (FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
-                  if options["measure"] == "rate_flux" else None)
-    except BaseException:
-        try:
-            if provider is not None and hasattr(provider, "close"):
-                provider.close()
-        finally:
-            blas_cm.__exit__(None, None, None)
-        raise
-    _MW_WORKER_STATE.update(
-        config=config,
-        system=system,
-        output=str(output),
-        blas_cm=blas_cm,
-        cv=cv,
-        options=options,
-        provider=provider,
-        thermostat=thermostat,
-        sampler=sampler,
-        walls=walls,
-        metric=metric,
-        dynamics_by_replica={},
-        chains_by_replica={},
-        global_hills=[],
+    cv, _, options = resolve_metadynamics(config, system)
+    thermostat = config["sampling"].get("thermostat", "andersen")
+    sampler = None if legacy_metadynamics_sampling(config["sampling"]) else fes_sampler(config)
+    walls = resolve_walls(config, system)
+    metric = (
+        FluxMetricBias(cv.cvs[0], system.masses, config["beta"])
+        if options["measure"] == "rate_flux"
+        else None
     )
-    Finalize(None, _close_mw_worker, exitpriority=10)
-    atexit.register(_close_mw_worker)
+    open_worker_resources(
+        config["potential"],
+        system,
+        reuse_potentials=False,
+        state_factory=lambda _provider: {
+            "config": config,
+            "system": system,
+            "output": str(output),
+            "cv": cv,
+            "options": options,
+            "thermostat": thermostat,
+            "sampler": sampler,
+            "walls": walls,
+            "metric": metric,
+            "dynamics_by_replica": {},
+            "chains_by_replica": {},
+            "global_hills": [],
+        },
+        state_holder=_WORKER_STATE,
+    )
 
 
 def _run_mw_walker_block(ws, payload):
@@ -676,7 +397,7 @@ def _run_mw_walker_block(ws, payload):
 
 
 def _run_mw_worker_entry(payload):
-    return _run_mw_walker_block(_MW_WORKER_STATE, payload)
+    return _run_mw_walker_block(_WORKER_STATE, payload)
 
 
 def _merge_walker_deltas(prev_streams, deltas, replicas, cv, config, system, options, checkpoint_path, stop):
@@ -748,7 +469,7 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
         return {"streams": [None] * replicas, "hills": [], "grid_state": None, "elapsed": 0}
 
     ensemble = root_call(prepare)
-    from ..parallel.execution import _can_reuse_potential, _optional_world
+    from ..parallel.execution import can_reuse_potential, optional_world as _optional_world
 
     total = options["neq"] + options["nprod"]
     plan = execution_plan(config.get("parallel", {}))
@@ -781,21 +502,22 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
         global_bias = _new_bias(cv, options, config["beta"], ensemble["hills"], ensemble["grid_state"])
         is_grid = isinstance(global_bias, GridMetadynamicsBias)
         checkpoint_path = _shared_checkpoint_path(output)
-        pool = None
+        pool_session = None
         local_ws = None
-        try:
+        with ExitStack() as run_stack:
             if use_pool:
-                pool = ProcessPoolExecutor(
-                    max_workers=min(replicas, plan.trajectory_workers),
-                    mp_context=mp.get_context("spawn"),
-                    initializer=_init_mw_worker,
-                    initargs=(config, system, str(output)),
+                pool_session = run_stack.enter_context(
+                    WorkerPoolSession(
+                        workers=min(replicas, plan.trajectory_workers),
+                        initializer=_init_mw_worker,
+                        initargs=(config, system, str(output)),
+                    )
                 )
             else:
                 provider = make_task_potential(config["potential"], system)
-                if not _can_reuse_potential(provider):
-                    if hasattr(provider, "close"):
-                        provider.close()
+                if hasattr(provider, "close"):
+                    run_stack.callback(provider.close)
+                if not can_reuse_potential(provider):
                     use_persistent = False
                 else:
                     thermostat = config["sampling"].get("thermostat", "andersen")
@@ -821,7 +543,7 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
                 # block if workers > replicas (never, max_workers <= replicas), or get
                 # different replicas, so track full hills cleanly: for pool send full
                 # hills list (small JSON-like dicts) when pool is used, delta in serial!
-                if pool is not None:
+                if pool_session is not None:
                     delta_hills = all_hills
                     reset_hills = True
                 else:
@@ -845,8 +567,8 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
                         walker, state_in, ensemble["elapsed"], rng_st, stats_st,
                         chain_st, op_st, delta_hills, grid_st, stop, reset_hills,
                     ))
-                if pool is not None:
-                    deltas = list(pool.map(_run_mw_worker_entry, payloads))
+                if pool_session is not None:
+                    deltas = list(pool_session.map(_run_mw_worker_entry, payloads))
                 else:
                     # Only apply delta_hills once to local_ws across all replicas in this block
                     deltas = []
@@ -876,11 +598,6 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
                     "grid_state": global_bias.grid_state() if is_grid else None,
                     "elapsed": stop,
                 }
-        finally:
-            if pool is not None:
-                pool.shutdown(wait=True, cancel_futures=True)
-            if local_ws is not None and hasattr(local_ws["provider"], "close"):
-                local_ws["provider"].close()
     if not use_persistent:
         while ensemble["elapsed"] < total:
             stop = min(total, ensemble["elapsed"] + options["block_steps"])
@@ -890,7 +607,7 @@ def _run_multiple_walkers(config, system, output, executor, return_data):
                       "grid_state": ensemble["grid_state"]} for walker in range(replicas)]
             streams = dispatch_tasks(_sample_replica, tasks, config, executor)
 
-            def synchronize():
+            def synchronize(*, streams=streams, stop=stop, ensemble=ensemble):
                 completed = sorted(list(streams), key=lambda stream: stream["replica"])
                 if [stream["replica"] for stream in completed] != list(range(replicas)):
                     raise ValueError("shared metadynamics scheduler returned inconsistent walker identities")
@@ -1223,7 +940,7 @@ def _analyze(streams, config, system, output, return_data):
     coverage = [float(np.mean(~mask)) for mask in data["mask_per_replica"]]
     common_coverage = float(np.mean(~data["mask"]))
     in_range = [float(count.sum() / len(values))
-                for count, values in zip(data["raw_count_per_replica"], observed)]
+                for count, values in zip(data["raw_count_per_replica"], observed, strict=False)]
     if options["ranges"] is not None and common_coverage < 0.5:
         warnings.append("Less than half of the requested FES grid has common sampled support; inspect CV coverage and increase exploration before interpreting the bias estimate.")
     if options["ranges"] is not None and min(in_range) < 0.5:
@@ -1242,7 +959,7 @@ def _analyze(streams, config, system, output, return_data):
         "fes_factor": data.get("fes_factor"), "measure": options["measure"], "energy_unit": "hartree",
         "dimension": cv.dimension, "units": cv.units, "replicas": len(streams),
         "thermostat": config["sampling"].get("thermostat", "andersen"),
-        "fixed_atoms": list(system.fixed_atoms), "pbc": list(system.pbc),
+        "pbc": list(system.pbc),
         "wall_ensemble": bool(config.get("metadynamics", {}).get("walls")),
         "hills_per_replica": [len(s["hills"]) for s in streams],
         "initial_bias_hills": len(options["initial_hills"] or ()),

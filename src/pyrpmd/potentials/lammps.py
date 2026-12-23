@@ -8,9 +8,9 @@ from pathlib import Path
 
 import numpy as np
 
-from ..constants import BOHR_ANGSTROM, EV_TO_AU, KCAL_MOL_TO_AU
-from ..geometry import validate_cell_pbc
-from ..io import file_sha256
+from ..core.constants import BOHR_ANGSTROM, EV_TO_AU, KCAL_MOL_TO_AU
+from ..core.geometry import validate_cell_pbc
+from ..core.io import file_sha256
 from .base import (
     BackendUnavailableError, PESResult, Potential, PotentialError,
     coordinates, validate_result,
@@ -139,9 +139,9 @@ class LAMMPSPotential(Potential):
         # With a one-rank world, None works for both MPI and MPI-stub builds.
         try:
             from mpi4py import MPI
-        except ImportError:
+        except ImportError as exc:
             if communicator is not None:
-                raise BackendUnavailableError("LAMMPS communicator requires mpi4py")
+                raise BackendUnavailableError("LAMMPS communicator requires mpi4py") from exc
         else:
             self._MPI = MPI
             if communicator is not None:
@@ -427,7 +427,7 @@ class LAMMPSPotential(Potential):
                 providers = [self, *self._replicas]
             else:
                 providers = [self] * len(x)
-            for provider, position in zip(providers, positions):
+            for provider, position in zip(providers, positions, strict=False):
                 energy, force, virial = provider._evaluate_frame(position)
                 energies.append(energy)
                 forces.append(force)
@@ -556,7 +556,7 @@ class LAMMPSPotential(Potential):
         # releases. change_box changes populated domains; omit remap because
         # the caller, not LAMMPS, scales the physical Cartesian coordinates.
         parts = ["change_box all"]
-        for axis, lower, length in zip("xyz", self._origin, np.diag(matrix)):
+        for axis, lower, length in zip("xyz", self._origin, np.diag(matrix), strict=False):
             parts.append(f"{axis} final {lower:.17g} {lower+length:.17g}")
         if self.engine.extract_setting("triclinic"):
             parts.extend([f"xy final {matrix[1, 0]:.17g}",

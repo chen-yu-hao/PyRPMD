@@ -1,7 +1,6 @@
 """Regression, performance-invariant, and UX tests for Domain D optimizations."""
 from __future__ import annotations
 
-from pathlib import Path
 import numpy as np
 import pytest
 
@@ -488,7 +487,7 @@ def test_adiabatic_electrode_warm_start_efficiency_and_concavity_safety():
     bath = ElectronReservoir(0.25, 0.0, 0.1, "test-ref")
     el = AdiabaticElectrodePotential(model, bath, electron_bounds=(-5.0, 5.0))
     q = np.random.default_rng(51).normal(scale=0.2, size=(4, 1, 3))
-    r0 = el.solve(q)
+    el.solve(q)
     # Warm-started MD-sized steps should use <= 4.5 model evaluations/eval!
     model.calls = 0
     for step in range(10):
@@ -886,7 +885,7 @@ def test_verifier_mash_invalid_state_yoshida_fallback_and_magnus4():
     masses = np.array([2000.0])
     q0 = np.repeat(np.array([[[-4.0, 0.0, 0.0]]]), 2, axis=0)
     p0 = np.repeat(np.array([[[15.0, 0.0, 0.0]]]), 2, axis=0)
-    nuc = State(q0, p0)
+    State(q0, p0)
 
     # (a) Invalid non-State input after cached step raises ValueError, NOT AttributeError
     for cls, nb in ((RPMASHDynamics, 2), (RPMASHBADynamics, 2), (MultistateMASHDynamics, 1)):
@@ -1033,7 +1032,7 @@ def test_review_nrpmd_torch_scalar_mash_markovian_and_electrode_threads(tmp_path
     import pickle
 
     # 1. NRPMDDynamics scalar loop with electronic_backend="torch" (2-tuple unpack regression)
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     model = _make_lvc(nstates=3, complex_coupling=True, seed=91)
     masses = np.array([5.0])
     q0 = np.random.default_rng(92).normal(scale=0.1, size=(3, 1, 3))

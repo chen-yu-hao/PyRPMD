@@ -228,7 +228,7 @@ def test_both_binding_bridges_preserve_explicit_open_checks(cabi_pes):
         cabi_pes._context, lambda: opened[0],
     )
     capsule = CapsuleBinding(
-        cabi_pes, cabi_pes._evaluate, cabi_pes._lock, 1,
+        "cabi-v1", cabi_pes._evaluate, 1, cabi_pes, cabi_pes._lock,
         context=cabi_pes._context, is_open=lambda: opened[0],
     )
     for bridge in (_atomic_binding(descriptor), descriptor_binding(capsule)):

@@ -141,14 +141,14 @@ class PMFDiagnosticTests(unittest.TestCase):
                 with self.subTest(status=status):
                     used_blocks = []
 
-                    def record_block(values, block, rng):
+                    def record_block(values, block, rng, used_blocks=used_blocks):
                         used_blocks.append(int(block))
                         return resample(values, block, rng)
 
                     with patch.dict(
                         analyze_run.__globals__,
                         {
-                            "statistical_inefficiency": lambda values: g,
+                            "statistical_inefficiency": lambda values, g=g: g,
                             "_block_resample": record_block,
                         },
                     ):

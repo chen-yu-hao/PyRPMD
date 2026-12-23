@@ -193,9 +193,9 @@ class ConnectivityClassifier:
             momentum = np.asarray(state.p).mean(axis=0)
             masses = [self.masses[f].sum() for f in components]
             centers = [np.sum(centroid[f] * self.masses[f, None], axis=0) / mass
-                       for f, mass in zip(components, masses)]
+                       for f, mass in zip(components, masses, strict=False)]
             velocities = [momentum[f].sum(axis=0) / mass
-                          for f, mass in zip(components, masses)]
+                          for f, mass in zip(components, masses, strict=False)]
         else:
             centers = [fragment_com(state.q, self.masses, f) for f in components]
             velocities = [fragment_velocity(state.p, self.masses, f) for f in components]
@@ -330,7 +330,7 @@ def resolve_pilot_outcomes(system, outcomes=None, *, separation_au, preset="pilo
             "Production dRPMD requires explicit outcomes.bond_cutoffs or an identity-aware outcomes.factory; automatic pilot classification is unvalidated"
         )
     if not cutoffs:
-        from pyrpmd.constants import BOHR_ANGSTROM
+        from pyrpmd.core.constants import BOHR_ANGSTROM
         from pyrpmd.workflows.prepare import _COVALENT_ANG
 
         symbols = tuple(_field(system, "symbols"))

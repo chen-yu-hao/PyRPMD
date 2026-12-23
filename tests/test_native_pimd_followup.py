@@ -1,7 +1,6 @@
 """Fused maps, streamed observations, and standard-input native PIMD."""
 from __future__ import annotations
 
-import copy
 import json
 from pathlib import Path
 
@@ -241,7 +240,7 @@ def test_compiled_periodic_provider_preflight_and_native_workflow(tmp_path):
     import ctypes
     import shutil
     import subprocess
-    from pyrpmd.potentials import make_potential, check_potential
+    from pyrpmd.potentials import make_potential
     compiler = shutil.which("cc")
     if compiler is None:
         pytest.skip("C compiler required")

@@ -13,34 +13,34 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
-from ..checkpoint import atomic_savez as _atomic_npz
-from ..input import rate_pmf_options, rate_pmf_stage
-from ..io import fingerprint as _fingerprint
+from ..config.input import rate_pmf_options, rate_pmf_stage
 from ..parallel import root_call, run_tasks
-from ..validation import checked_integer
 from .fes import sample_umbrellas
 from .rate_analysis import _aggregate
+from ..core.checkpoint import atomic_savez as _atomic_npz  # noqa: F401
+from ..core.io import fingerprint as _fingerprint  # noqa: F401
+from ..core.validation import checked_integer as checked_integer
 from .rate_constraints import (
-    _normal,
-    constrained_step,
-    project_momenta,
-    project_positions,
-    rate_coordinate,
+    _normal as _normal,
+    constrained_step as constrained_step,
+    project_momenta as project_momenta,
+    project_positions as project_positions,
+    rate_coordinate as rate_coordinate,
 )
 from .rate_options import (
-    _pmf_method,
-    _recrossing_dynamics,
+    _pmf_method as _pmf_method,
+    _recrossing_dynamics as _recrossing_dynamics,
     _recrossing_options,
-    _recrossing_spec,
+    _recrossing_spec as _recrossing_spec,
 )
 from .rate_pmf import (
-    FLUX_MEASURE,
-    _check_pmf_domain,
-    _histogram_endpoint_support,
+    FLUX_MEASURE as FLUX_MEASURE,
+    _check_pmf_domain as _check_pmf_domain,
+    _histogram_endpoint_support as _histogram_endpoint_support,
     _pmf_and_parent_tasks,
     _prepare,
-    _save_pmf_arrays,
-    _ui_rate_pmf,
+    _save_pmf_arrays as _save_pmf_arrays,
+    _ui_rate_pmf as _ui_rate_pmf,
 )
 from .rate_recrossing import _child_task, _child_tasks, _dispatch_children, _dispatch_parents, _parent_task
 from .sampling import validate_andersen_schedule
@@ -48,7 +48,7 @@ from .sampling import validate_andersen_schedule
 
 def _record_sampling_failure(output, directory, sampler, error):
     """Mark the rate PMF incomplete when any biased history failed."""
-    from ..io import write_report_json
+    from ..core.io import write_report_json
     from .biased_sampling import history_failures
 
     failures = history_failures(directory)
@@ -79,8 +79,7 @@ def _record_sampling_failure(output, directory, sampler, error):
     return failures
 
 
-def _parent_propagation(parents):
-    return [dict(p.get("propagation", {})) for p in parents]
+from .rate_analysis import _parent_propagation  # noqa: F401
 
 
 def run_rate(config, system, output, executor=None):
@@ -88,7 +87,7 @@ def run_rate(config, system, output, executor=None):
         from .auto_rate import run_auto_rate
 
         return run_auto_rate(config, system, output, executor=executor)
-    from ..input_subspace import normalize_rate_subspace
+    from ..config.input_subspace import normalize_rate_subspace
     from .rate_subspace import finish_rate
     from . import validate_bond_constraint_workflow
 
@@ -109,7 +108,7 @@ def run_rate(config, system, output, executor=None):
         sampling_config = copy.deepcopy(sampling_config)
         sampling_config.setdefault("output", {})["centroid_path"] = True
     if stage is not None:
-        from ..io import write_json
+        from ..core.io import write_json
         root_call(write_json, Path(output) / "input" / "pmf-resolved.json", sampling_config)
     sampled = None
     if pmf_options["source"] is None:
@@ -159,3 +158,7 @@ def run_rate(config, system, output, executor=None):
         children = _dispatch_children(tasks, config, dispatch, child_task=_child_task)
     result = root_call(_aggregate, children, pmf, config, str(output), options)
     return root_call(finish_rate, config, str(output), result)
+
+
+prepare_rate_pmf = _prepare
+recrossing_options = _recrossing_options

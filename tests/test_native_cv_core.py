@@ -1,7 +1,7 @@
-"""Shared native CV mathematics must retain both descriptor entry points.
+"""Shared native CV mathematics across tagged descriptor entry points.
 
 The Python integrator and dense analytic derivatives are independent references.
-The two APIs deliberately retain their different validation/transaction rules.
+Both `propagate` and `propagate_block` use the unified tagged descriptor ABI.
 """
 
 import numpy as np
@@ -136,8 +136,9 @@ def test_rate_ties_keep_first_path_and_bond_for_gradient_and_metric(api):
     np.testing.assert_allclose(result.values[0], selected_cv.value(q), rtol=1e-14, atol=1e-14)
 
 
+@pytest.mark.parametrize("api", ["propagate", "propagate_block"])
 @pytest.mark.parametrize("surface", [False, True])
-def test_unselected_coincident_rate_branch_keeps_each_api_validation_policy(surface):
+def test_unselected_coincident_rate_branch_keeps_unified_validation_policy(api, surface):
     masses = np.array([2.4, 1.7, 1.7, 3.2])
     reference = np.array([[0., 2., 0.], [-1., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
     q = np.array([[2., 2., 2.], [6., 2., 2.], [2., 2., 2.], [7., 3., 2.]])[None]
@@ -150,63 +151,56 @@ def test_unselected_coincident_rate_branch_keeps_each_api_validation_policy(surf
     )
     cv = rate.dividing_surface(.73) if surface else rate
     expected_cv = selected.dividing_surface(.73) if surface else selected
-    # The coincident forming bond belongs to the larger, unselected candidate.
+    # The coincident forming bond belongs to the larger, unselected candidate:
+    # the unified tagged ABI validates only the selected candidate's derivatives.
     values = [ref - np.linalg.norm(q[0, f[0]] - q[0, f[1]])
               + np.linalg.norm(q[0, b[0]] - q[0, b[1]])
               for ref, f, b in zip(rate.reference_difference, rate.forming, rate.breaking)]
     assert values[0] < values[1]
     dynamics = Dynamics(FreePotential(), masses, 6., 1, .01, loop_backend="native")
-    block_state = State(q, np.zeros_like(q), 9, .2)
-    result = dynamics.propagate_block(block_state, 3, cv=cv)
+    state = State(q, np.zeros_like(q), 9, .2)
+    result = _advance(dynamics, state, api, cv, None, steps=3)
     np.testing.assert_allclose(result.values, np.tile(expected_cv.value(q), (3, 1)),
                                rtol=2e-14, atol=2e-14)
-    np.testing.assert_array_equal(block_state.q, q)
-    fused_state = State(q, np.zeros_like(q), 9, .2)
+    np.testing.assert_array_equal(state.q, q)
+    # When the coincident bond IS on the selected candidate, both APIs reject cleanly.
+    coincident = RPMDrateCoordinate(
+        [[0], [1, 2, 3]], masses, reference, [[0, 2]], [[2, 3]], 12.,
+    )
+    bad_cv = coincident.dividing_surface(.73) if surface else coincident
+    bad_state = State(q, np.zeros_like(q), 9, .2)
     with pytest.raises(RuntimeError, match="distance|coincident"):
-        dynamics.propagate(fused_state, 3, observe=cv)
-    np.testing.assert_array_equal(fused_state.q, q)
-    np.testing.assert_array_equal(fused_state.p, np.zeros_like(q))
-    assert (fused_state.step, fused_state.time) == (9, .2)
+        _advance(dynamics, bad_state, api, bad_cv, None, steps=3)
+    np.testing.assert_array_equal(bad_state.q, q)
+    np.testing.assert_array_equal(bad_state.p, np.zeros_like(q))
+    assert (bad_state.step, bad_state.time) == (9, .2)
 
 
-def test_numeric_descriptor_general_primitive_keeps_linear_term_and_many_norms():
-    """The original numeric ABI permits more norms than a rate descriptor needs."""
+def test_run_block_tagged_descriptor_evaluates_flux_metric_and_rejects_numeric():
+    """`run_block` uses the unified tagged descriptor ABI for CVs and biases."""
+    from pyrpmd.cv.lowering import bias_descriptors, cv_descriptors
     from pyrpmd.potentials._builtin_native import resolve_native_binding
     from pyrpmd.propagation import _atomic_binding
 
-    weights = np.array([
-        [1., -1., 0., 0.], [0., 1., -1., 0.], [0., 0., 1., -1.],
-        [.2, .8, -.1, -.9], [.3, -.2, .4, -.5],
-    ])
-    factors = np.array([.3, -.2, 1.1, -.7, .4])
-    linear = np.array([[.1, .2, -.1], [.3, -.2, .1], [-.1, .2, .3], [.2, -.3, .1]])
+    rate = _rate()
+    cv = rate
+    bias = FluxMetricBias(rate, MASSES, 6.)
     q = (REFERENCE + 4.)[None]
-    descriptor = {"kind": 0, "primitive": {
-        "constant": 2.1, "linear": linear.ravel().tolist(),
-        "norms": [{"factor": factor, "weights": weight.tolist()}
-                  for factor, weight in zip(factors, weights)],
-    }}
-    value = 2.1 + np.sum(linear * q[0])
-    gradient = linear.copy()
-    hessian = np.zeros((4, 3, 4, 3))
-    for factor, weight in zip(factors, weights):
-        displacement = weight @ q[0]
-        radius = np.linalg.norm(displacement)
-        unit = displacement / radius
-        value += factor * radius
-        gradient += factor * weight[:, None] * unit
-        hessian += factor * np.einsum("a,b,cd->acbd", weight, weight,
-                                      (np.eye(3) - np.outer(unit, unit)) / radius)
+    value, gradient, hessian = cv.centroid_value_gradient_hessian(q[0])
     direction = gradient / MASSES[:, None]
     metric = np.sum(gradient * direction)
     expected_force = np.einsum("acbd,bd->ac", hessian, direction) / (6. * metric)
+
     dynamics = Dynamics(FreePotential(), MASSES, 6., 1, 1e-10)
     binding = _atomic_binding(resolve_native_binding(dynamics.potential, len(MASSES)))
     positions, momenta = q.copy(), np.zeros_like(q)
     energies, values = np.empty(1), np.empty((1, 1))
-    spec = {"observers": [descriptor], "biases": [
-        {"kind": 1, "cvs": [descriptor], "beta": 6.},
-    ], "fragments": [], "time": 0.}
+    spec = {
+        "observers": cv_descriptors(cv, len(MASSES)),
+        "biases": bias_descriptors(bias, len(MASSES), MASSES, 6.),
+        "fragments": [],
+        "time": 0.,
+    }
     with binding.acquire() as capsule, dynamics.integrator._lock:
         dynamics.integrator._native.run_block(
             dynamics.integrator._context, capsule, positions, momenta,
@@ -214,6 +208,19 @@ def test_numeric_descriptor_general_primitive_keeps_linear_term_and_many_norms()
         )
     np.testing.assert_array_equal(positions, q)
     np.testing.assert_allclose(momenta[0] / dynamics.dt, expected_force, rtol=2e-12, atol=5e-14)
-    np.testing.assert_allclose(values[0, 0], value, rtol=2e-14, atol=2e-14)
+    np.testing.assert_allclose(values[0, 0], float(value), rtol=2e-14, atol=2e-14)
     expected_energy = -np.log(np.sqrt(metric / (2. * np.pi * 6.))) / 6.
     np.testing.assert_allclose(energies[0], expected_energy, rtol=2e-14, atol=2e-14)
+
+    legacy_spec = {
+        "observers": [{"kind": 0, "primitive": {"constant": 0., "linear": [0.] * 12, "norms": []}}],
+        "biases": [],
+        "fragments": [],
+        "time": 0.,
+    }
+    with binding.acquire() as capsule, dynamics.integrator._lock:
+        with pytest.raises((TypeError, ValueError)):
+            dynamics.integrator._native.run_block(
+                dynamics.integrator._context, capsule, positions, momenta,
+                1, 1, energies, None, values, legacy_spec,
+            )

@@ -28,7 +28,7 @@ def spectral_dephasing(times, *, epsilon=.3, lam=.15, gamma=1., beta=1., scale=1
     """
     values = []
     for time in times:
-        def integrand(omega):
+        def integrand(omega, time=time):
             if omega == 0:
                 return 2*lam*time*time/(np.pi*beta*gamma)
             spectral = 2*lam*gamma*omega/(omega*omega+gamma*gamma)

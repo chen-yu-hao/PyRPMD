@@ -23,6 +23,8 @@ from typing import Any
 import numpy as np
 from threadpoolctl import threadpool_limits
 
+from ..core.errors import PyRPMDError
+
 
 def _int(value, name, minimum=1):
     if (
@@ -34,105 +36,7 @@ def _int(value, name, minimum=1):
     return int(value)
 
 
-@dataclass(frozen=True)
-class ExecutionPlan:
-    backend: str
-    mode: str
-    trajectory_workers: int
-    bead_workers: int
-    threads: int
-    devices: tuple
-    trajectories_per_gpu: int
-    trajectory_groups: int
-    scheduling: str = "static"
-    coordinator_ranks: int = 0
-    pes_ranks: int = 1
-
-
-def execution_plan(config=None):
-    c = dict(config or {})
-    if "reuse_potentials" in c and not isinstance(c["reuse_potentials"], (bool, np.bool_)):
-        raise ValueError("parallel.reuse_potentials must be a boolean")
-    backend = c.get("backend", "serial")
-    mode = c.get("mode", c.get("pes_mode", "serial"))
-    # Older user inputs used the backend names for PES execution modes.
-    if backend in ("bead", "gpu"):
-        mode, backend = backend, "process"
-    if backend not in ("serial", "process", "mpi") or mode not in (
-        "serial",
-        "bead",
-        "gpu",
-    ):
-        raise ValueError(
-            "parallel backend must be serial/process/mpi and mode serial/bead/gpu"
-        )
-    workers = _int(
-        c.get("trajectory_workers", c.get("trajectory_groups", 1)), "trajectory_workers"
-    )
-    beads = _int(c.get("bead_workers", 1), "bead_workers")
-    batch_size = _int(c.get("trajectory_batch_size", 1), "trajectory_batch_size")
-    from ..trajectory_batch import MAX_TRAJECTORY_BATCH_SIZE
-    if batch_size > MAX_TRAJECTORY_BATCH_SIZE:
-        raise ValueError(f"trajectory_batch_size must be <= {MAX_TRAJECTORY_BATCH_SIZE}")
-    if batch_size > 1 and beads != 1:
-        raise ValueError("trajectory batching requires parallel.bead_workers=1")
-    threads = _int(c.get("threads_per_rank", c.get("threads", 1)), "threads_per_rank")
-    groups = _int(c.get("trajectory_groups", workers), "trajectory_groups")
-    pes_ranks = _int(c.get("pes_ranks", 1), "pes_ranks")
-    if pes_ranks > 1 and (backend != "mpi" or mode == "gpu"):
-        raise ValueError(
-            "pes_ranks>1 requires backend='mpi' with serial/bead task mode"
-        )
-    scheduling = c.get("scheduling", "static")
-    if scheduling not in ("static", "dynamic"):
-        raise ValueError("parallel.scheduling must be static or dynamic")
-    default_coordinators = int(scheduling == "dynamic" and backend == "mpi")
-    coordinators = _int(c.get("coordinator_ranks", default_coordinators),
-                        "coordinator_ranks", 0)
-    if scheduling == "dynamic":
-        if backend == "mpi":
-            if coordinators != 1:
-                raise ValueError("Dynamic MPI scheduling requires coordinator_ranks=1")
-        elif coordinators != 0 or mode != "serial" or beads != 1:
-            raise ValueError(
-                "Dynamic local scheduling requires mode='serial', bead_workers=1 "
-                "and coordinator_ranks=0; use static or MPI scheduling for GPU/bead pools"
-            )
-    elif coordinators != 0:
-        raise ValueError("Static scheduling requires coordinator_ranks=0")
-    raw_devices = c.get("devices", c.get("gpus", [0] if mode == "gpu" else []))
-    if isinstance(raw_devices, (str, int)):
-        raw_devices = [raw_devices]
-    devices = tuple(
-        str(x) if str(x).startswith("cuda:") else f"cuda:{x}" for x in raw_devices
-    )
-    if any(not device[5:].isdigit() for device in devices):
-        raise ValueError("GPU devices must be nonnegative integer IDs or cuda:<ID>")
-    if len(set(devices)) != len(devices):
-        raise ValueError("GPU device list contains duplicates")
-    per_gpu = _int(c.get("trajectories_per_gpu", 1), "trajectories_per_gpu")
-    if mode == "gpu":
-        if not devices:
-            raise ValueError("GPU mode requires at least one device")
-        if beads != 1:
-            raise ValueError(
-                "GPU batching uses bead_workers=1; frames are batched within each GPU provider"
-            )
-        expected = len(devices) * per_gpu
-        if "trajectory_workers" in c and workers != expected and backend != "mpi":
-            raise ValueError(
-                "trajectory_workers must equal len(devices)*trajectories_per_gpu in GPU mode"
-            )
-        if backend != "mpi":
-            workers = expected
-    if backend != "mpi" and workers > 1:
-        backend = "process"
-    if beads > 1:
-        mode = "bead" if mode != "gpu" else mode
-    return ExecutionPlan(
-        backend, mode, workers, beads, threads, devices, per_gpu, groups,
-        scheduling, coordinators, pes_ranks,
-    )
+from ..core.execution_plan import ExecutionPlan, execution_plan
 
 
 def _optional_world():
@@ -169,6 +73,77 @@ def broadcast(value, root=0):
     return value if world is None else world.bcast(value, root=root)
 
 
+class RootCallError(PyRPMDError, RuntimeError):
+    """Structured exception preserving the original root exception type."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        root_exception_type: type[BaseException] = RuntimeError,
+        root_exception_message: str = "",
+    ):
+        super().__init__(message)
+        self.root_exception_type = root_exception_type
+        self.root_exception_message = root_exception_message
+
+
+_ROOT_ERROR_CLASSES: dict[type[BaseException], type[RootCallError]] = {}
+
+
+def _root_error_class(exc_type: type[BaseException]) -> type[RootCallError]:
+    cached = _ROOT_ERROR_CLASSES.get(exc_type)
+    if cached is not None:
+        return cached
+    if exc_type is RuntimeError or exc_type is RootCallError or not isinstance(exc_type, type):
+        return RootCallError
+    for bases in ((exc_type, RootCallError), (RootCallError, exc_type)):
+        try:
+            cls = type(
+                f"Root{exc_type.__name__}",
+                bases,
+                {"__str__": lambda self: self._formatted_message},
+            )
+            _ROOT_ERROR_CLASSES[exc_type] = cls
+            return cls
+        except TypeError:
+            continue
+    return RootCallError
+
+
+def _make_root_error(error_payload) -> BaseException:
+    if isinstance(error_payload, tuple) and len(error_payload) == 3:
+        exc_type, summary, raw_message = error_payload
+    else:
+        exc_type, summary, raw_message = RuntimeError, str(error_payload), str(error_payload)
+    formatted = f"Root stage failed: {summary}"
+    if not isinstance(exc_type, type) or not issubclass(exc_type, BaseException):
+        exc_type = RuntimeError
+    cls = _root_error_class(exc_type)
+    if cls is RootCallError:
+        return RootCallError(
+            formatted,
+            root_exception_type=exc_type,
+            root_exception_message=raw_message,
+        )
+    try:
+        exc = cls(formatted)
+    except Exception:
+        try:
+            exc = cls.__new__(cls)
+        except Exception:
+            return RootCallError(
+                formatted,
+                root_exception_type=exc_type,
+                root_exception_message=raw_message,
+            )
+        BaseException.__init__(exc, formatted)
+    exc._formatted_message = formatted
+    exc.root_exception_type = exc_type
+    exc.root_exception_message = raw_message
+    return exc
+
+
 def root_call(function, *args, **kwargs):
     """Run analysis/I/O on root and broadcast its value or its exception."""
     payload = None
@@ -176,10 +151,17 @@ def root_call(function, *args, **kwargs):
         try:
             payload = (function(*args, **kwargs), None)
         except Exception as exc:
-            payload = (None, _result_error(exc))
+            exc_type = type(exc)
+            serializable_type = (
+                exc_type
+                if getattr(exc_type, "__module__", None) not in (None, "<locals>")
+                and "<locals>" not in getattr(exc_type, "__qualname__", "")
+                else RuntimeError
+            )
+            payload = (None, (serializable_type, _result_error(exc), str(exc)))
     value, error = broadcast(payload)
     if error is not None:
-        raise RuntimeError("Root stage failed: " + error)
+        raise _make_root_error(error)
     return value
 
 
@@ -468,8 +450,14 @@ class _Context:
     engine_comm: Any = None
 
 
+_CONTEXT_VAR: ContextVar[Any] = ContextVar("pyrpmd_parallel_context", default=None)
 _CONTEXT = None
 _TASK_POTENTIAL_TRANSFORM = ContextVar("pyrpmd_task_potential_transform", default=None)
+
+
+def _current_context():
+    ctx = _CONTEXT_VAR.get()
+    return ctx if ctx is not None else _CONTEXT
 
 
 @contextmanager
@@ -492,23 +480,26 @@ def _task_potential_transform(transform):
 @contextmanager
 def _context(plan, slot, comm=None, engine_comm=None):
     global _CONTEXT
+    ctx = _Context(plan, slot, comm, engine_comm=engine_comm)
+    token = _CONTEXT_VAR.set(ctx)
     previous = _CONTEXT
-    _CONTEXT = _Context(plan, slot, comm, engine_comm=engine_comm)
+    _CONTEXT = ctx
     try:
-        with _CONTEXT.cleanup:
-            yield _CONTEXT
+        with ctx.cleanup:
+            yield ctx
     finally:
         errors = []
         try:
             # A task can fail before its own finally block or omit close().
             # Finish these collectives before the group service receives finish.
-            for provider in tuple(_CONTEXT.providers):
+            for provider in tuple(ctx.providers):
                 if not provider.closed:
                     try:
                         provider.close()
                     except Exception as exc:
                         errors.append(_result_error(exc))
         finally:
+            _CONTEXT_VAR.reset(token)
             _CONTEXT = previous
         if errors:
             raise RuntimeError("MPI PES cleanup failed: " + "; ".join(errors))
@@ -523,7 +514,7 @@ def _potential_cache_token(value):
     isotopes, geometries, charges or atom orderings.
     """
     from pathlib import Path
-    from pyrpmd.system import System
+    from pyrpmd.core.system import System
 
     if type(value) is System:
         return ("System", _potential_cache_token(vars(value)))
@@ -569,7 +560,7 @@ def task_potential(spec, system, *, reuse=True):
     """
     if not isinstance(reuse, (bool, np.bool_)):
         raise ValueError("reuse_potentials must be a boolean")
-    context = _CONTEXT
+    context = _current_context()
     key = None
     if reuse and context is not None and isinstance(spec, dict):
         try:
@@ -620,8 +611,9 @@ def task_potential(spec, system, *, reuse=True):
 def make_task_potential(spec, system):
     """Construct the appropriate PES inside a task dispatched by run_tasks."""
     from pyrpmd.potentials import make_potential
+    from pyrpmd.potentials.registry import get_provider_spec
 
-    context = _CONTEXT
+    context = _current_context()
     if context is None:
         return make_potential(spec, system)
     plan = context.plan
@@ -632,7 +624,8 @@ def make_task_potential(spec, system):
         ]
         spec["device"] = device
         # Device choice is process-local. It does not modify visible device IDs.
-        kind = spec.get("provider", spec.get("type"))
+        kind = spec.get("provider", spec.get("type", "builtin")) if isinstance(spec, dict) else None
+        provider_spec = get_provider_spec(kind) if isinstance(kind, str) else None
         if kind in ("cabi", "native"):
             # C ABI providers receive runtime options through the opaque params
             # mapping. The scheduler's placement must be authoritative for
@@ -640,20 +633,7 @@ def make_task_potential(spec, system):
             params = dict(spec.get("params", {}))
             params["device"] = device
             spec["params"] = params
-        if kind not in (
-            "torch",
-            "jaxpip",
-            "jax-dlpack",
-            "python",
-            "ase",
-            "deepmd",
-            "mace",
-            "nequip",
-            "fairchem",
-            "mace-batched", "nequip-batched", "fairchem-batched", "deepmd-batched", "metatomic",
-            "openmm",
-            "cabi", "native",
-        ):
+        if provider_spec is None or not provider_spec.supports_gpu:
             raise ValueError(
                 "GPU execution requires a provider with an actual GPU implementation"
             )
@@ -945,3 +925,14 @@ class TaskExecutor:
 
     def map(self, function, tasks):
         return run_tasks(function, tasks, self.config)
+
+
+# Public aliases for internal/subpackage consumers.
+blas_thread_limit = _blas_thread_limit
+execution_context = _context
+optional_world = _optional_world
+process_dynamic_init = _process_dynamic_init
+
+potential_cache_token = _potential_cache_token
+can_reuse_potential = _can_reuse_potential
+task_potential_transform = _task_potential_transform

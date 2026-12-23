@@ -1,7 +1,6 @@
 """Independent measure, force, invariance, model identity and IBI checks."""
 
 import copy
-import json
 
 import numpy as np
 import pytest

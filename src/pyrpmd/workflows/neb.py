@@ -131,7 +131,6 @@ def climbing_image_neb(
     false and the last evaluated path is returned for inspection.
     """
     # Import locally so prepare can call this routine without a module cycle.
-    from .prepare import _potential_values
 
     nimages = _count(images, "images", 3)
     max_steps = _count(max_steps, "max_steps", 1)
@@ -163,7 +162,7 @@ def climbing_image_neb(
         ):
             raise ValueError("initial_path endpoints must match reactant and product")
     from ..potentials import as_potential
-    from .prepare import _potential_batch
+    from ._pes_helpers import _potential_batch
 
     wrapped = as_potential(provider)
     path[0], path[-1] = start, end

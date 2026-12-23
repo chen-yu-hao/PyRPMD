@@ -89,7 +89,7 @@ def reference_contract(point):
     if not isinstance(info.get("version"), str) or not isinstance(info.get("settings"), dict):
         raise ValueError("missing PySCF version/settings provenance")
     settings = PySCFSettings(**info["settings"])
-    from ..system import System
+    from ..core.system import System
     system = System(point.symbols, np.ones(len(point.symbols)), point.positions,
                     charge=settings.charge, multiplicity=settings.spin + 1)
     electrons = int(system.atomic_numbers.sum()) - settings.charge

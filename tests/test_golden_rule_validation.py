@@ -49,6 +49,6 @@ def test_validation_cli_writes_strict_atomic_report(tmp_path, capsys):
                     "--relative-tolerance", "0.2", "--skip-classical-limit", "--output", str(target)])
     report = json.loads(target.read_text())
     assert report["schema"] == "PyRPMD.golden-rule-validation.v1"
-    assert report["provenance"]["source_sha256"]["src/pyrpmd/golden_rule.py"]
+    assert report["provenance"]["source_sha256"]["src/pyrpmd/nonadiabatic/golden_rule.py"]
     assert report["classical_limit_case"] is None
     assert json.loads(capsys.readouterr().out)["cases"][0]["modes"] == 1

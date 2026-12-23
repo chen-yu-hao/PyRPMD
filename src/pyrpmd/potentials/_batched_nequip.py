@@ -10,7 +10,7 @@ from pathlib import Path
 from ._batched_ml_base import _TensorBatchPotential
 from .base import BackendUnavailableError, PotentialError
 from .python import BOHR_ANGSTROM, EV_HARTREE
-from ..validation import positive_number
+from ..core.validation import positive_number
 
 
 class NequIPBatchedPotential(_TensorBatchPotential):
@@ -228,7 +228,7 @@ class NequIPBatchedPotential(_TensorBatchPotential):
             raise ValueError("NequIP compiled artifact must include model_dtype metadata; recompile it")
 
     def _evaluate_tensor(self, q):
-        from ..torch_backend import TensorPESResult
+        from .base import make_tensor_pes_result
         if self._aoti:
             self._check_aoti_runtime()
         torch = self.torch
@@ -277,7 +277,7 @@ class NequIPBatchedPotential(_TensorBatchPotential):
                 if not isinstance(stress, torch.Tensor) or stress.shape != (batch, 3, 3):
                     raise PotentialError("NequIP model does not provide the requested virial/stress")
                 virial = -stress.detach() * torch.linalg.det(cell).abs() * self.energy_factor
-        return TensorPESResult(energy, forces, virial)
+        return make_tensor_pes_result(energy, forces, virial)
 
     def close(self):
         super().close()

@@ -1,7 +1,7 @@
 """Optional ASE and PyTorch adapters. Imports occur only when requested."""
 
 import numpy as np
-from ..geometry import validate_cell_pbc
+from ..core.geometry import validate_cell_pbc
 from .base import (
     Potential,
     PESResult,
@@ -123,8 +123,6 @@ class ASEPotential(Potential):
 
     def bind_system(self, system):
         """Bind canonical-AU cell and boundary flags without wrapping positions."""
-        from ..geometry import validate_cell
-
         def get(key, default=None):
             return system.get(key, default) if isinstance(system, dict) else getattr(system, key, default)
 

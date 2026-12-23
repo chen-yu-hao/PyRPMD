@@ -7,17 +7,17 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
-from ..warm_start import initial_ring
+from ..workflows.warm_start import initial_ring
 
-from ..checkpoint import save_metadata_npz
-from ..dynamics import Dynamics, State
-from ..io import write_report_json
+from ..core.checkpoint import save_metadata_npz
+from ..engine.dynamics import Dynamics, State
+from ..core.io import write_report_json
 from ..parallel import make_task_potential, root_call
 from ..potentials import validate_periodic_spec
-from ..propagation import loop_options
-from ..steered import SteeredBias, SteeredMD, crooks, jarzynski
-from ..units import DIMS, parse_quantity
-from ..validation import checked_integer, finite_real
+from ..engine.propagation import loop_options
+from ..sampling.steered import SteeredBias, SteeredMD, crooks, jarzynski
+from ..core.units import DIMS, parse_quantity
+from ..core.validation import checked_integer, finite_real
 from .biased_sampling import dispatch_tasks
 from .common import _dimension, _fingerprint, resolve_cvs
 
@@ -57,7 +57,7 @@ def _point(values, cv, scales, atomic, name):
     if not isinstance(values, (list, tuple, np.ndarray)) or len(values) != cv.dimension:
         raise ValueError(f"steered.{name} requires one value per CV")
     result = []
-    for value, unit, scale in zip(values, cv.units, scales):
+    for value, unit, scale in zip(values, cv.units, scales, strict=False):
         number = parse_quantity(value, _dimension(unit))
         result.append(number * (scale if not atomic and not isinstance(value, str) else 1.0))
     return result
@@ -78,7 +78,7 @@ def _stiffness(raw, cv, scales, atomic):
     result = np.empty(matrix.shape)
     for i, j in np.ndindex(matrix.shape):
         dimension = tuple(e - a - b for e, a, b in
-                          zip(DIMS["energy"], _dimension(cv.units[i]), _dimension(cv.units[j])))
+                          zip(DIMS["energy"], _dimension(cv.units[i]), _dimension(cv.units[j]), strict=False))
         value = matrix[i, j]
         result[i, j] = parse_quantity(value, dimension) / (
             scales[i] * scales[j] if not atomic and not isinstance(value, str) else 1.0)

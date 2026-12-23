@@ -1,6 +1,5 @@
 """Public materials fixed-atom, NPT and streamed-workflow contracts."""
 
-import copy
 import json
 from pathlib import Path
 
@@ -16,7 +15,7 @@ from pyrpmd.system import System
 from pyrpmd.trajectory import materialize_stream
 from pyrpmd.units import parse_quantity
 from pyrpmd.workflows.materials import (
-    STREAM_CHECKPOINT_KIND, _read_stream, _sample_replica, quantum_observables,
+    STREAM_CHECKPOINT_KIND, _sample_replica, quantum_observables,
     resolve_materials, run_materials, reanalyze_diffusion,
 )
 

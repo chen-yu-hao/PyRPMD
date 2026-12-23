@@ -12,39 +12,46 @@ temperature ladder input/output is kelvin.
 
 from __future__ import annotations
 
-import atexit
-from concurrent.futures import ProcessPoolExecutor
+from collections.abc import Mapping
+from contextlib import ExitStack
 import copy
 import json
 import multiprocessing as mp
 import pickle
-from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 
 from ..analysis.mbar import solve_mbar
-from ..bias import UmbrellaBias
-from ..checkpoint import CheckpointError, atomic_savez, load_checkpoint
-from ..constants import KB_AU
-from ..dynamics import Dynamics, State
-from ..parallel import root_call, run_tasks, task_potential
+from ..cv.bias import UmbrellaBias
+from ..core.checkpoint import CheckpointError, atomic_savez, load_checkpoint
+from ..core.constants import KB_AU
+from ..engine.dynamics import Dynamics, State
+from ..parallel import (
+    WorkerPoolSession,
+    open_worker_resources,
+    optional_world,
+    root_call,
+    run_tasks,
+    task_potential,
+)
 from ..parallel.execution import execution_plan
 from ..potentials.base import PESResult, evaluate_checked, validate_result
 from ..potentials.contraction import SplitPotential
-from ..propagation import _original_methods
-from ..replica_exchange import (
-    _static,
+from ..engine.propagation import original_methods as _original_methods
+from ..sampling.replica_exchange import (
+    static_replicas as _static,
     exchange_pairs,
     metropolis_accept,
     round_trip_statistics,
     state_space_diffusion,
     temperature_momentum_scale,
 )
-from ..sampling_block import _SAMPLING_STEP_METHODS, propagate_sampling_block
-from ..units import parse_quantity, time_steps
-from ..validation import checked_integer, finite_real
+from ..engine.sampling_block import propagate_sampling_block
+from ..engine.dynamics import SAMPLING_STEP_METHODS as _SAMPLING_STEP_METHODS
+from ..core.units import parse_quantity, time_steps
+from ..core.validation import checked_integer, finite_real
 from .biased_sampling import _copy_propagation_stats, _copy_rng_state
 from .common import _fingerprint, fes_method, write_json
 from .sampling import middle_sampling_method
@@ -770,7 +777,7 @@ class _ScaledPotential:
                 fast.energy + self.scale * slow.energy,
                 fast.forces + self.scale * slow.forces,
                 np.maximum(fast.status, slow.status),
-                tuple(a if a else b for a, b in zip(fast.messages, slow.messages)),
+                tuple(a if a else b for a, b in zip(fast.messages, slow.messages, strict=False)),
                 virial,
             )
         return self.provider.evaluate(q)
@@ -843,7 +850,7 @@ def evaluate_thermodynamic_states(provider, q, config, system, options, biases, 
     reduced = np.empty(options.nstates, dtype=float)
     estimators = np.empty((options.nstates, len(ESTIMATOR_NAMES)), dtype=float)
     for index, (beta, scale, bias) in enumerate(zip(
-            options.betas, options.lambdas, biases)):
+            options.betas, options.lambdas, biases, strict=False)):
         if bias is None:
             bias_energy = 0.0
             bias_force = np.zeros_like(q)
@@ -890,7 +897,7 @@ def evaluate_thermodynamic_states(provider, q, config, system, options, biases, 
 
 
 def _dynamics(config, system, provider, beta, rng, options):
-    from ..propagation import loop_options
+    from ..engine.propagation import loop_options
 
     kwargs = dict(
         seed=rng,
@@ -1129,55 +1136,29 @@ def _propagate_replica(task):
 
 
 _ORIGINAL_PROPAGATE_REPLICA = _propagate_replica
-_TEMPERING_WORKER_STATE = {}
-
-
-def _close_tempering_worker():
-    blas_cm = _TEMPERING_WORKER_STATE.pop("blas_cm", None)
-    cm = _TEMPERING_WORKER_STATE.pop("provider_cm", None)
-    _TEMPERING_WORKER_STATE.clear()
-    try:
-        if cm is not None:
-            cm.__exit__(None, None, None)
-    finally:
-        if blas_cm is not None:
-            blas_cm.__exit__(None, None, None)
+_WORKER_STATE: dict[str, object] = {}
 
 
 def _init_tempering_worker(config, system):
-    from multiprocessing.util import Finalize
-    from ..parallel.execution import _blas_thread_limit
-
-    _close_tempering_worker()
-    blas_cm = _blas_thread_limit()
-    blas_cm.__enter__()
-    try:
-        options = resolve_tempering(config, system)
-        cm = task_potential(
-            config["potential"], system,
-            reuse=config.get("parallel", {}).get("reuse_potentials", True),
-        )
-        provider = cm.__enter__()
-        _static(provider)
-    except BaseException:
-        blas_cm.__exit__(None, None, None)
-        raise
-    _TEMPERING_WORKER_STATE.update(
-        config=config,
-        system=system,
-        options=options,
-        blas_cm=blas_cm,
-        provider_cm=cm,
-        provider=provider,
-        dynamics_by_slot={},
+    options = resolve_tempering(config, system)
+    open_worker_resources(
+        config["potential"],
+        system,
+        reuse_potentials=config.get("parallel", {}).get("reuse_potentials", True),
+        on_provider=_static,
+        state_factory=lambda _provider: {
+            "config": config,
+            "system": system,
+            "options": options,
+            "dynamics_by_slot": {},
+        },
+        state_holder=_WORKER_STATE,
     )
-    Finalize(None, _close_tempering_worker, exitpriority=10)
-    atexit.register(_close_tempering_worker)
 
 
 def _run_tempering_worker_chunk(payload):
     walker, slot, q, p, elapsed, stop, rng_state, stats, bias_states, need_exchange_u = payload
-    ws = _TEMPERING_WORKER_STATE
+    ws = _WORKER_STATE
     config, system, options, provider = ws["config"], ws["system"], ws["options"], ws["provider"]
     base_biases, cv, method_options = _slot_biases(config, system, options, bias_states)
     active_base_bias = base_biases[slot]
@@ -1766,38 +1747,39 @@ def _run_tempering_fast(config, system, output, options, plan):
         and not mp.current_process().daemon
     )
 
-    pool = None
-    provider_cm = None
+    pool_session = None
     provider = None
     dynamics_by_slot = {}
-    try:
+    with ExitStack() as run_stack:
         if use_pool:
-            pool = ProcessPoolExecutor(
-                max_workers=min(r, plan.trajectory_workers),
-                mp_context=mp.get_context("spawn"),
-                initializer=_init_tempering_worker,
-                initargs=(config, system),
+            pool_session = run_stack.enter_context(
+                WorkerPoolSession(
+                    workers=min(r, plan.trajectory_workers),
+                    initializer=_init_tempering_worker,
+                    initargs=(config, system),
+                )
             )
         else:
-            provider_cm = task_potential(
-                config["potential"], system,
-                reuse=config.get("parallel", {}).get("reuse_potentials", True),
+            provider = run_stack.enter_context(
+                task_potential(
+                    config["potential"], system,
+                    reuse=config.get("parallel", {}).get("reuse_potentials", True),
+                )
             )
-            provider = provider_cm.__enter__()
             _static(provider)
 
         try:
             while elapsed < options.total:
                 stop = _next_boundary(elapsed, options)
                 due = _exchange_due(stop, options)
-                if pool is not None:
+                if pool_session is not None:
                     payloads = [
                         (walker, int(slots[walker]), q[walker], momenta[walker],
                          elapsed, stop, rngs[walker], copy.deepcopy(propagations[walker]),
                          bias_states, due)
                         for walker in range(r)
                     ]
-                    stages = list(pool.map(_run_tempering_worker_chunk, payloads))
+                    stages = list(pool_session.map(_run_tempering_worker_chunk, payloads))
                 else:
                     base_biases, cv, method_options = _slot_biases(
                         config, system, options, bias_states
@@ -1885,17 +1867,10 @@ def _run_tempering_fast(config, system, output, options, plan):
             if saved_elapsed_ref[0] != elapsed:
                 flush()
             raise
-    finally:
-        if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
-        if provider_cm is not None:
-            provider_cm.__exit__(None, None, None)
 
 
 def run_tempering(config, system, output, *, return_data=False):
     """Run or resume the validated tempering ensemble."""
-    from ..parallel.execution import _optional_world
-
     options = resolve_tempering(config, system)
     status = root_call(_prepare_checkpoint, config, system, Path(output), options)
     if status["staged"]:
@@ -1903,7 +1878,7 @@ def run_tempering(config, system, output, *, return_data=False):
             _recover_staged, config, system, Path(output), options, status["staged"]
         )
     plan = execution_plan(config.get("parallel", {}))
-    world = _optional_world()
+    world = optional_world()
     use_fast = (
         not status["complete"]
         and _propagate_replica is _ORIGINAL_PROPAGATE_REPLICA

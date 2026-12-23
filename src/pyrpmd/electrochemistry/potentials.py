@@ -9,7 +9,7 @@ from dataclasses import dataclass
 import threading
 import numpy as np
 
-from ..geometry import validate_cell_pbc
+from ..core.geometry import validate_cell_pbc
 from ..potentials.base import Potential, PESResult, PotentialError, coordinates, validate_result
 from ..potentials.python import import_object
 from .reservoir import ElectronReservoir, _finite_real, _electron_bounds
@@ -68,10 +68,11 @@ def evaluate_electronic(model, q, electron_numbers):
 
 
 class _ElectrodeWrapper(Potential):
-    def __init__(self, model):
+    def __init__(self, model, *, owns_model: bool = False):
         if not callable(getattr(model, "evaluate", None)):
             raise TypeError("electrode model must implement evaluate(q, electron_numbers)")
         self.model = model
+        self.owns_model = bool(owns_model)
         # Do not advertise an upstream native binding for a different Hamiltonian.
         source = dict(getattr(model, "metadata", {}) or {})
         self.metadata = {
@@ -92,6 +93,9 @@ class _ElectrodeWrapper(Potential):
             bind(system)
 
     def close(self):
+        if not self.owns_model:
+            return
+        self.owns_model = False
         close = getattr(self.model, "close", None)
         if callable(close):
             close()
@@ -104,8 +108,8 @@ class FixedElectronNumberPotential(_ElectrodeWrapper):
     inside an active PES evaluation cache or a deterministic propagation block.
     """
 
-    def __init__(self, model, electron_number):
-        super().__init__(model)
+    def __init__(self, model, electron_number, *, owns_model: bool = False):
+        super().__init__(model, owns_model=owns_model)
         self.electron_number = electron_number
         self.metadata["electrode_approximation"] = "fixed_electron_number"
 
@@ -145,9 +149,9 @@ class AdiabaticElectrodePotential(_ElectrodeWrapper):
 
     def __init__(
         self, model, reservoir, *, electron_bounds, number_tolerance=1e-10,
-        chemical_potential_tolerance_au=1e-9, max_iterations=100,
+        chemical_potential_tolerance_au=1e-9, max_iterations=100, owns_model: bool = False,
     ):
-        super().__init__(model)
+        super().__init__(model, owns_model=owns_model)
         if not isinstance(reservoir, ElectronReservoir):
             raise TypeError("reservoir must be an ElectronReservoir")
         self.reservoir = reservoir
@@ -378,7 +382,7 @@ def build_adiabatic_electrode(*, model, reservoir, electron_bounds, **solver_opt
     bath = ElectronReservoir(**reservoir)
     provider = import_object(model["factory"])(**model.get("params", {}))
     try:
-        return AdiabaticElectrodePotential(provider, bath, electron_bounds=electron_bounds, **solver_options)
+        return AdiabaticElectrodePotential(provider, bath, electron_bounds=electron_bounds, owns_model=True, **solver_options)
     except BaseException:
         close = getattr(provider, "close", None)
         if callable(close):

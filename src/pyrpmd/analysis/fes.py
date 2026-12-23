@@ -20,21 +20,25 @@ from .fes_statistics import (
     statistical_inefficiency,
 )
 from .mbar import (
-    MBARResult,
+    MBARResult as MBARResult,
     UmbrellaReweighting,
-    _identical_rows,
-    _reweighting_signature,
+    _identical_rows as _identical_rows,
+    _reweighting_signature as _reweighting_signature,
     solve_mbar,
 )
 from .rate_pmf import (
     _rate_bootstrap_statistics,
-    _rate_bracket,
-    _rate_draw_statistics,
-    _rate_support,
-    _rate_value,
+    _rate_bracket as _rate_bracket,
+    _rate_draw_statistics as _rate_draw_statistics,
+    _rate_support as _rate_support,
+    _rate_value as _rate_value,
     mbar_rate_pmf as _mbar_rate_pmf,
 )
-from .umbrella import _histogram, umbrella_integration, umbrella_reduced_potentials
+from .umbrella import (
+    _histogram,
+    umbrella_integration,
+    umbrella_reduced_potentials as umbrella_reduced_potentials,
+)
 from .mbar_problem import umbrella_problem
 
 
@@ -107,7 +111,7 @@ def reconstruct_fes(
         if len(supplied) != len(arrays):
             raise ValueError("correlation_observables stream count must match samples")
         extra = []
-        for index, (value, sample) in enumerate(zip(supplied, arrays)):
+        for index, (value, sample) in enumerate(zip(supplied, arrays, strict=False)):
             value = np.asarray(value)
             if (value.dtype.kind not in "fiu" or value.ndim != 2
                     or value.shape[0] != len(sample) or value.shape[1] < 1
@@ -344,60 +348,36 @@ def reconstruct_fes(
     return result
 
 
-from .rate_support import (  # noqa: E402
-    DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA as _DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA,
-    DEFAULT_MIN_ENDPOINT_ESS as _DEFAULT_MIN_ENDPOINT_ESS,
-    DEFAULT_MIN_WEIGHT_ESS as _DEFAULT_MIN_WEIGHT_ESS,
-)
-
-
 def mbar_rate_pmf(
     samples,
     centers,
     stiffness,
     beta,
     *,
-    xi_star=None,
-    reference=0.0,
-    bins=100,
-    ranges=None,
-    search_range=None,
-    bootstrap=40,
-    seed=0,
-    min_count=5,
-    overlap_threshold=1e-6,
-    measure="rate_flux",
-    compare_ui=False,
-    ui_points=401,
-    solver_options=None,
-    bootstrap_workers=None,
-    bootstrap_workers_source="default",
-    bootstrap_total_cores=None,
-    bootstrap_executor=None,
-    require_block_support=False,
-    min_weight_ess=_DEFAULT_MIN_WEIGHT_ESS,
-    min_endpoint_ess=_DEFAULT_MIN_ENDPOINT_ESS,
-    max_center_displacement_sigma=_DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA,
+    config=None,
+    **options,
 ):
     # Resolve these hooks at call time: downstream diagnostics instrument the
     # historical analysis.fes entry points. No shared module state is changed.
+    solve_fn = options.pop("_solve_mbar", solve_mbar)
+    resample_fn = options.pop("_resample", _block_resample)
+    ui_fn = options.pop("_integrate_ui", umbrella_integration)
     return _mbar_rate_pmf(
-        samples, centers, stiffness, beta,
-        xi_star=xi_star, reference=reference, bins=bins, ranges=ranges,
-        search_range=search_range, bootstrap=bootstrap, seed=seed,
-        min_count=min_count, overlap_threshold=overlap_threshold,
-        measure=measure, compare_ui=compare_ui, ui_points=ui_points,
-        solver_options=solver_options, bootstrap_workers=bootstrap_workers,
-        bootstrap_workers_source=bootstrap_workers_source,
-        bootstrap_total_cores=bootstrap_total_cores,
-        bootstrap_executor=bootstrap_executor,
-        require_block_support=require_block_support,
-        min_weight_ess=min_weight_ess,
-        min_endpoint_ess=min_endpoint_ess,
-        max_center_displacement_sigma=max_center_displacement_sigma,
-        _solve_mbar=solve_mbar,
-        _resample=_block_resample, _integrate_ui=umbrella_integration,
+        samples,
+        centers,
+        stiffness,
+        beta,
+        config=config,
+        _solve_mbar=solve_fn,
+        _resample=resample_fn,
+        _integrate_ui=ui_fn,
+        **options,
     )
 
 
 mbar_rate_pmf.__doc__ = _mbar_rate_pmf.__doc__
+
+block_resample = _block_resample
+bootstrap_block_plan = _bootstrap_block_plan
+rate_bootstrap_statistics = _rate_bootstrap_statistics
+histogram = _histogram

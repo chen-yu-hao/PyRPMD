@@ -1,6 +1,5 @@
 """Preflight input, path-resolution, and resource contracts for JAX DLPack & Torch rate."""
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np

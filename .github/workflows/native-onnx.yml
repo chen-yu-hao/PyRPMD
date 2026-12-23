@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: native-onnx-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
   cpu:
@@ -24,8 +24,10 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       PYRPMD_REQUIRE_ONNX_TESTS: '1'
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.11'
       - name: Install Python and native dependencies
@@ -60,7 +62,7 @@ jobs:
           python -m pip freeze > export-environment.txt
       - name: Real JaxPIP linear and neural-network export roundtrips
         run: python tests/onnx/jaxpip_roundtrip.py --output build/onnx/jaxpip-validation
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: native-onnx-cpu-validation

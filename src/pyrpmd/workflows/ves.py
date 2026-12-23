@@ -14,17 +14,17 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
-from ..warm_start import initial_ring
+from ..workflows.warm_start import initial_ring
 
 from ..analysis.fes_result import FESResult, estimate_fes_uncertainty, write_fes_result
 from ..analysis.frozen_bias import frozen_bias_fes
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..dynamics import Dynamics, State
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..engine.dynamics import Dynamics, State
 from ..parallel import make_task_potential, root_call
-from ..propagation import loop_options
-from ..units import DIMS, parse_quantity
-from ..validation import checked_integer, finite_positive
-from ..ves import VESBias
+from ..engine.propagation import loop_options
+from ..core.units import DIMS, parse_quantity
+from ..core.validation import checked_integer, finite_positive
+from ..sampling.ves import VESBias
 from .biased_sampling import SamplingRuntime, dispatch_replicas, run_biased_sampling
 from .common import _dimension, _fingerprint, fes_method, resolve_cvs
 from .sampling import checkpoint_cv_config, fes_sampler, validate_andersen_schedule
@@ -59,7 +59,7 @@ def _ranges(raw, cv, scales, atomic, label):
     if not isinstance(raw, (list, tuple, np.ndarray)) or len(raw) != cv.dimension:
         raise ValueError(f"{label} needs one [lower, upper] pair per CV")
     result = []
-    for pair, unit, scale in zip(raw, cv.units, scales):
+    for pair, unit, scale in zip(raw, cv.units, scales, strict=False):
         if not isinstance(pair, (list, tuple, np.ndarray)) or len(pair) != 2:
             raise ValueError(f"{label} entries must be [lower, upper]")
         values = [_quantity(value, _dimension(unit), label) *
@@ -107,8 +107,8 @@ def resolve_ves(config, system):
     if not isinstance(raw, (list, tuple, np.ndarray)) or len(raw) != cv.dimension:
         raise ValueError("ves.wall_stiffness needs one value per CV")
     wall = []
-    for value, unit, scale in zip(raw, cv.units, scales):
-        dimension = tuple(e - 2*c for e, c in zip(DIMS["energy"], _dimension(unit)))
+    for value, unit, scale in zip(raw, cv.units, scales, strict=False):
+        dimension = tuple(e - 2*c for e, c in zip(DIMS["energy"], _dimension(unit), strict=False))
         converted = _quantity(value, dimension, "ves.wall_stiffness")
         wall.append(converted / (scale**2 if not atomic and not isinstance(value, str) else 1.0))
     learning_rate, _ = _alias(table, "learning_rate")
@@ -425,12 +425,12 @@ def _sample_replica(task):
 
 
 def _bias_estimate(streams, biases, cv, options):
-    edges = [np.linspace(lo, hi, n + 1) for (lo, hi), n in zip(options["analysis_ranges"], options["bins"])]
+    edges = [np.linspace(lo, hi, n + 1) for (lo, hi), n in zip(options["analysis_ranges"], options["bins"], strict=False)]
     grid = np.stack(np.meshgrid(*[(edge[1:] + edge[:-1]) * 0.5 for edge in edges], indexing="ij"), axis=-1)
     counts = np.asarray([np.histogramdd(stream["samples"], bins=edges)[0].astype(np.int64) for stream in streams])
     raw = np.empty((len(biases),) + grid.shape[:-1])
     points = grid.reshape(-1, cv.dimension)
-    for bias, surface in zip(biases, raw):
+    for bias, surface in zip(biases, raw, strict=False):
         # A legal million-point grid and 255-term expansion must not allocate
         # grid-by-basis intermediates of several gigabytes during analysis.
         chunk = max(1, 65536 // bias.basis.size)

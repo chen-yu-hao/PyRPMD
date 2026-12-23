@@ -224,8 +224,10 @@ def test_nonfinite_input_and_metadata_sizing(model):
         q = data()
         q[0, 0, 0] = np.inf
         rc, message, e, f, status = _raw_evaluate(pes, q)
-        assert rc != 0 and b"nonfinite" in message
-        assert np.isnan(e).all() and np.isnan(f).all()
+        assert rc == 0 and message == b""
+        assert status[0] == 3 and not status[1:].any()
+        assert np.isnan(e[0]) and np.isnan(f[0]).all()
+        assert np.isfinite(e[1:]).all() and np.isfinite(f[1:]).all()
         needed = cabi.I64()
         buf = C.create_string_buffer(b"zzzz", 5)
         rc = pes._metadata(pes._context, C.addressof(buf), 5, C.byref(needed), None)

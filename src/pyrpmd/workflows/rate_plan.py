@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from ..constants import ATOMIC_TIME_S
-from ..input import rate_pmf_options
+from ..core.constants import ATOMIC_TIME_S
+from ..config.input import rate_pmf_options
 
 
 def rate_pmf_plan(config):

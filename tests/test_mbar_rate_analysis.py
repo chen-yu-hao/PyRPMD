@@ -87,7 +87,7 @@ class UIComparisonFailureTests(unittest.TestCase):
             with self.subTest(phase=phase):
                 calls = 0
 
-                def fail_ui(*args, **kwargs):
+                def fail_ui(*args, phase=phase, **kwargs):
                     nonlocal calls
                     calls += 1
                     if phase == "bootstrap" and calls == 1:

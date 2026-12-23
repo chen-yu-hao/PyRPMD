@@ -14,8 +14,8 @@ from pathlib import Path
 
 import numpy as np
 
-from ..constants import BOHR_M, KCAL_MOL_TO_AU
-from ..geometry import validate_cell_pbc
+from ..core.constants import BOHR_M, KCAL_MOL_TO_AU
+from ..core.geometry import validate_cell_pbc
 from .base import (
     BackendUnavailableError, PESResult, Potential, PotentialError,
     coordinates, validate_result,

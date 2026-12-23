@@ -7,25 +7,23 @@ import numpy as np
 import pytest
 from scipy.special import logsumexp as scipy_logsumexp
 
-from pyrpmd.abf import ABFBias, ExtendedABF, MeanForceEstimator, _centroid_geometry, _dual, _interpolate
-from pyrpmd.bias import GridMetadynamicsBias, MetadynamicsBias, UmbrellaBias
+from pyrpmd.abf import ABFBias, ExtendedABF, _dual, _interpolate
+from pyrpmd.bias import GridMetadynamicsBias, MetadynamicsBias
 from pyrpmd.checkpoint import load_checkpoint
 from pyrpmd.committor import CommittorSampler
 from pyrpmd.constants import KB_AU
-from pyrpmd.cv import Cartesian, CVStack, Distance
+from pyrpmd.cv import Cartesian, CVStack
 from pyrpmd.dynamics import Dynamics, State, native_capabilities
 from pyrpmd.finite_temperature_string import RestrainedStringSampler, finite_temperature_string
-from pyrpmd.opes import OPESBias, _logsumexp
+from pyrpmd.opes import _logsumexp
 from pyrpmd.potentials.base import PESResult
 from pyrpmd.potentials.builtin import DoubleWellPotential, HarmonicPotential
-from pyrpmd.pptis import ReplicaExchangePPTIS
 from pyrpmd.retis import ReplicaExchangeTIS
 from pyrpmd.shared_metadynamics import AsynchronousMetadynamicsBias
 from pyrpmd.steered import SteeredBias, SteeredMD
 from pyrpmd.system import System
-from pyrpmd.transition_interface import TransitionInterfaceSampler
-from pyrpmd.ves import LegendreBasis, VESBias
-from pyrpmd.walker_exchange import AsyncWalkerStore, make_record
+from pyrpmd.ves import LegendreBasis
+from pyrpmd.walker_exchange import make_record
 from pyrpmd.workflows.abf import run_abf
 from pyrpmd.workflows.fes import run_fes
 from pyrpmd.workflows.metadynamics import run_metadynamics
@@ -270,7 +268,7 @@ def test_opes_numpy_logsumexp_edge_cases_and_fsal_parity(tmp_path, monkeypatch):
         cfg2 = dict(cfg, potential=pot2)
         orig_step = FESSampler.step
         with monkeypatch.context() as patch:
-            patch.setattr(FESSampler, "step", lambda self, *a, **kw: orig_step(self, *a, **kw))
+            patch.setattr(FESSampler, "step", lambda self, *a, _orig=orig_step, **kw: _orig(self, *a, **kw))
             ref = run_opes(cfg2, sys1, tmp_path / f"ref_{mode}", return_data=True)
         np.testing.assert_array_equal(fast["streams"][0]["samples"], ref["streams"][0]["samples"])
         np.testing.assert_array_equal(fast["streams"][0]["sample_energies"], ref["streams"][0]["sample_energies"])
@@ -371,7 +369,7 @@ def test_abf_eabf_geometry_dual_interpolate_and_fsal_parity(tmp_path, monkeypatc
         cfg2 = dict(cfg, potential=pot2)
         orig_step = FESSampler.step
         with monkeypatch.context() as patch:
-            patch.setattr(FESSampler, "step", lambda self, *a, **kw: orig_step(self, *a, **kw))
+            patch.setattr(FESSampler, "step", lambda self, *a, _orig=orig_step, **kw: _orig(self, *a, **kw))
             ref = run_abf(cfg2, sys1, tmp_path / f"ref_{tag}", return_data=True)
         np.testing.assert_array_equal(fast["streams"][0]["samples"], ref["streams"][0]["samples"])
 
@@ -597,7 +595,7 @@ def test_tempering_gamma_unit_string_and_fast_vs_process_parity(tmp_path):
         for sub in ("checkpoints", "samples", "results"):
             (root / sub).mkdir(parents=True)
     res_s = run_tempering(cfg_nat, sys1, d_ser, return_data=True)
-    res_p = run_tempering(
+    run_tempering(
         dict(cfg_nat, parallel={"backend": "process", "trajectory_workers": 2}),
         sys1, d_proc, return_data=True,
     )

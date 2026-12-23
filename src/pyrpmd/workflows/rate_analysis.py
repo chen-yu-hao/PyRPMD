@@ -8,11 +8,15 @@ from pathlib import Path
 import numpy as np
 
 from ..analysis.recrossing import summarize_recrossing
-from ..constants import ATOMIC_TIME_S
-from ..checkpoint import atomic_savez as _atomic_npz
-from ..io import write_report_json as write_json
-from ..propagation import combine_propagation_stats
+from ..core.constants import ATOMIC_TIME_S
+from ..core.checkpoint import atomic_savez as _atomic_npz
+from ..core.io import write_report_json as write_json
+from ..engine.propagation import combine_propagation_stats
 from .rate_options import _recrossing_dynamics
+
+
+def _parent_propagation(parents):
+    return [dict(p.get("propagation", {})) for p in parents]
 
 
 def _pmf_propagation_streams(pmf):

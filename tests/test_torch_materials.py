@@ -183,7 +183,7 @@ def test_tensor_quantum_estimators_match_action_derivative_and_numpy():
         expected, radii = quantum_observables(State(q[i], p[i]), potential, sys.masses, 2.0)
         np.testing.assert_allclose(values[i], expected, atol=2e-14)
         np.testing.assert_allclose(result["radii_gyration_squared"][i].numpy(), radii, atol=1e-15)
-        def action(beta):
+        def action(beta, i=i):
             spring = 4 * np.sum(sys.masses[None, :, None] * (q[i] - np.roll(q[i], 1, axis=0))**2) / (2 * beta)
             return 12 * np.log(beta) + spring + beta * .7 * np.sum(q[i]**2) / 8
         derivative = (action(2 + 1e-5) - action(2 - 1e-5)) / 2e-5
@@ -228,7 +228,6 @@ def test_semantically_invalid_but_integrity_valid_checkpoint_is_rejected(tmp_pat
 
 def test_runtime_mismatch_rejected_before_advancing_or_rewriting(tmp_path, monkeypatch):
     cfg = config()
-    original = TorchDynamics.propagate
     def fail(*args):
         raise RuntimeError("initial interruption")
     with monkeypatch.context() as patch:

@@ -21,22 +21,22 @@ from pathlib import Path
 import numpy as np
 
 from ..analysis.fes import (
-    _block_resample,
-    _histogram,
+    block_resample as _block_resample,
+    histogram as _histogram,
     solve_mbar,
 )
 from ..analysis.mbar_problem import umbrella_problem
 from ..analysis.recrossing import summarize_recrossing
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..constants import ATOMIC_TIME_S
-from ..cv import Cartesian
-from ..cv_periodic import FractionalCoordinate, LinearProjection
-from ..dynamics import Dynamics, State
-from ..parallel import root_call, run_tasks, task_potential
-from ..propagation import PropagationError, combine_propagation_stats, loop_options
-from ..momentum_refresh import plan_refresh
-from ..trajectory_batch import map_trajectory_tasks, task_provider, trajectory_batch_size
-from ..units import parse_quantity, unit_factor
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..core.constants import ATOMIC_TIME_S
+from ..cv.cv import Cartesian
+from ..cv.cv_periodic import FractionalCoordinate, LinearProjection
+from ..engine.dynamics import Dynamics, State
+from ..parallel import root_call, task_potential
+from ..engine.propagation import PropagationError, combine_propagation_stats, loop_options
+from ..engine.momentum_refresh import plan_refresh
+from ..engine.trajectory_batch import map_trajectory_tasks, task_provider, trajectory_batch_size
+from ..core.units import parse_quantity, unit_factor
 from .fes import resolve_umbrellas, run_fes
 from .sampling import AndersenSchedule
 from .common import _dimension, _fingerprint, checked_integer, jsonable, write_json
@@ -82,6 +82,21 @@ class SiteSurface:
     def centroid_value_gradient(self, q):
         value, gradient = _centroid_value_gradient(self.cv, q)
         return value - self.value, gradient
+
+    def native_descriptor(self, natoms: int) -> dict:
+        from ..cv.lowering import NotNative, check_unmodified_native, cv_descriptor
+
+        check_unmodified_native(
+            self,
+            SiteSurface,
+            _ORIG_SITE_SURFACE_METHODS,
+            "site surface",
+        )
+        inner = dict(cv_descriptor(self.cv, natoms))
+        if inner.get("estimator") != "centroid":
+            raise NotNative("site surface requires a centroid CV")
+        inner["constant"] = float(inner.get("constant", 0.0)) - float(self.value)
+        return inner
 
 
 _ORIG_SITE_SURFACE_METHODS = {
@@ -221,7 +236,7 @@ def _setup(config, system):
     if config.get("dynamics", {}).get("loop_backend") == "native":
         if not config.get("native", config.get("dynamics", {}).get("native", True)):
             raise ValueError("site_rate with loop_backend='native' requires native=True")
-        from ..block_propagation import NotNative, cv_descriptor
+        from ..cv.lowering import NotNative, cv_descriptor
         try:
             cv_descriptor(SiteSurface(cv, float(surface)), system.natoms)
         except NotNative as exc:
@@ -437,7 +452,7 @@ def _estimate_pmf(sampled, config, system, output):
     draw_records = []
     arrays = [np.asarray(stream["samples"]) for stream in sampled["streams"]]
     blocks = np.maximum(1, np.ceil(data["statistical_inefficiency"]).astype(int))
-    independent_blocks = [len(values) / block for values, block in zip(arrays, blocks)]
+    independent_blocks = [len(values) / block for values, block in zip(arrays, blocks, strict=False)]
     if estimate["ready"] and count:
         centers = np.asarray([stream["center"] for stream in sampled["streams"]])
         stiffness = np.asarray([stream["stiffness"] for stream in sampled["streams"]])
@@ -453,7 +468,7 @@ def _estimate_pmf(sampled, config, system, output):
             # the common bias matrix avoids rebuilding every umbrella energy.
             indices = np.concatenate([
                 _block_resample(np.arange(n), block, rng) + offset
-                for n, block, offset in zip(sizes, blocks, offsets[:-1])
+                for n, block, offset in zip(sizes, blocks, offsets[:-1], strict=False)
             ])
             record = {"draw": draw, "valid": False, "reason": None}
             mbar = solve_mbar(reduced[:, indices], sizes, overlap_threshold=float(analysis.get("overlap_threshold", 1e-6)),

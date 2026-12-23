@@ -8,7 +8,7 @@ import pytest
 from benchmarks.h3.drpmd import H3ExchangeClassifier
 from pyrpmd.dynamics import Dynamics, State, native_capabilities
 from pyrpmd.workflows import drpmd
-from test_native_propagation import CompiledPotential, native_library
+from test_native_propagation import CompiledPotential, native_library  # noqa: F401
 
 
 pytestmark = pytest.mark.skipif(
@@ -71,7 +71,7 @@ def assert_same_outputs(a, b, *, exact=True):
 @pytest.mark.parametrize("check", [1, 5])
 @pytest.mark.parametrize("product", [False, True])
 def test_native_checks_match_python_callbacks_with_larger_blocks(
-    native_library, tmp_path, kind, check, product,
+    native_library, tmp_path, kind, check, product,  # noqa: F811
 ):
     outcome = classifier(kind)
     native_blocks, callback_blocks = [], []
@@ -99,7 +99,7 @@ def test_native_checks_match_python_callbacks_with_larger_blocks(
 @pytest.mark.parametrize("kind", ["connectivity", "h3"])
 @pytest.mark.parametrize("interrupt_step", [7, 15])
 def test_native_outcome_restart_keeps_candidate_and_exact_stop(
-    native_library, tmp_path, kind, interrupt_step,
+    native_library, tmp_path, kind, interrupt_step,  # noqa: F811
 ):
     outcome = classifier(kind)
     expected = run(tmp_path / "full", native_library, outcome)
@@ -127,7 +127,7 @@ def test_native_outcome_restart_keeps_candidate_and_exact_stop(
     assert run(tmp_path / "resumed", native_library, outcome, resume=True) == actual
 
 
-def test_checkpoint_is_written_once_per_distinct_terminal_state(native_library, tmp_path):
+def test_checkpoint_is_written_once_per_distinct_terminal_state(native_library, tmp_path):  # noqa: F811
     save = drpmd._atomic_npz
     checkpoints = []
 
@@ -141,7 +141,7 @@ def test_checkpoint_is_written_once_per_distinct_terminal_state(native_library, 
     assert checkpoints == [(7, "unresolved"), (14, "unresolved"), (15, "product")]
 
 
-def test_native_channel_labels_preserve_full_python_strings(native_library, tmp_path):
+def test_native_channel_labels_preserve_full_python_strings(native_library, tmp_path):  # noqa: F811
     outcome = classifier("connectivity")
     label = chr(0) + "产物通道"
     signature = next(iter(outcome.channels))
@@ -153,7 +153,7 @@ def test_native_channel_labels_preserve_full_python_strings(native_library, tmp_
     assert_same_outputs(tmp_path / "native", tmp_path / "callback")
 
 
-def test_python_classifier_state_edits_invalidate_force_reuse(native_library, tmp_path):
+def test_python_classifier_state_edits_invalidate_force_reuse(native_library, tmp_path):  # noqa: F811
     def editing_classifier():
         calls = []
 
@@ -174,7 +174,7 @@ def test_python_classifier_state_edits_invalidate_force_reuse(native_library, tm
     assert_same_outputs(tmp_path / "native", tmp_path / "python", exact=False)
 
 
-def test_native_failure_retains_candidate_only_from_accepted_checks(native_library, tmp_path):
+def test_native_failure_retains_candidate_only_from_accepted_checks(native_library, tmp_path):  # noqa: F811
     from pyrpmd.block_propagation import propagate_block
 
     pes = CompiledPotential(native_library)

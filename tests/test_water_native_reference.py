@@ -29,7 +29,7 @@ def checkpoint(directory, manifest):
 
 
 def test_native_velocity_verlet_matches_pyrpmd_normal_mode_bab_for_one_bead():
-    mm = pytest.importorskip("openmm")
+    pytest.importorskip("openmm")
     from benchmarks.water.campaign import Config as PyConfig, create_dynamics
     from pyrpmd.dynamics import State
     config = small_config()

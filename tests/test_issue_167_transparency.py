@@ -19,10 +19,10 @@ def test_fractional_cv_lowering_preserves_affine_origin_for_both_native_abis():
     cv = FractionalCoordinate(0, 0, system.cell, system.pbc, system.masses, origin=0.13)
     expected = np.asarray(cv._affine_gradient()).reshape(-1)
 
-    direct = cv_descriptor(cv, system.natoms)["primitive"]
+    direct = cv_descriptor(cv, system.natoms)
     tagged = block_cv_descriptor(cv, system.natoms)
 
-    np.testing.assert_allclose(direct["linear"], expected)
+    np.testing.assert_allclose(direct["weights"], expected)
     assert direct["constant"] == -0.13
     np.testing.assert_allclose(tagged["weights"], expected)
     assert tagged["constant"] == -0.13

@@ -3,6 +3,7 @@
  */
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#include "py_compat.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -16,62 +17,33 @@
 
 namespace {
 
-struct Buffer {
-    Py_buffer view{};
-    bool held = false;
-    Buffer(PyObject* object, bool writable = false) {
-        int flags = PyBUF_FORMAT | PyBUF_ND | PyBUF_C_CONTIGUOUS;
-        if (writable) flags |= PyBUF_WRITABLE;
-        if (PyObject_GetBuffer(object, &view, flags) < 0)
-            throw std::invalid_argument("contiguous buffer required");
-        held = true;
-    }
-    ~Buffer() {
-        if (held) PyBuffer_Release(&view);
-    }
-    Buffer(const Buffer&) = delete;
-    const double* data() const { return static_cast<const double*>(view.buf); }
-    double* output() { return static_cast<double*>(view.buf); }
+using pyrpmd_native::Buffer;
+using pyrpmd_native::NonfiniteError;
+using pyrpmd_native::ReleaseGIL;
 
-    bool is_real64() const {
-        return view.format && std::strcmp(view.format, "d") == 0 && view.itemsize == 8;
+bool check_real_or_complex(const Buffer& buf, std::initializer_list<Py_ssize_t> shape) {
+    const bool real = buf.is_real64();
+    if (!real && !buf.is_complex128()) {
+        throw std::invalid_argument("float64/complex128 buffer shape or dtype mismatch");
     }
-    bool is_complex128() const {
-        return view.format && std::strcmp(view.format, "Zd") == 0 && view.itemsize == 16;
-    }
-    void check_shape(const std::vector<Py_ssize_t>& shape) const {
-        if (view.ndim != static_cast<int>(shape.size()))
-            throw std::invalid_argument("electronic buffer shape mismatch");
-        for (size_t i = 0; i < shape.size(); ++i)
-            if (view.shape[i] != shape[i] || shape[i] < 1)
-                throw std::invalid_argument("electronic buffer shape mismatch");
-    }
-    void check(const std::vector<Py_ssize_t>& shape, bool complex) const {
-        if (complex ? !is_complex128() : !is_real64())
-            throw std::invalid_argument("float64/complex128 buffer shape or dtype mismatch");
-        check_shape(shape);
-    }
-    bool check_real_or_complex(const std::vector<Py_ssize_t>& shape) const {
-        const bool real = is_real64();
-        if (!real && !is_complex128())
-            throw std::invalid_argument("float64/complex128 buffer shape or dtype mismatch");
-        check_shape(shape);
-        return real;
-    }
-    bool finite() const {
-        const Py_ssize_t n = view.len / static_cast<Py_ssize_t>(sizeof(double));
-        const double* p = data();
-        for (Py_ssize_t i = 0; i < n; ++i)
-            if (!std::isfinite(p[i])) return false;
-        return true;
-    }
-};
+    buf.check_shape(shape, "electronic buffer shape mismatch");
+    return real;
+}
 
-inline bool overlaps(const Buffer& a, const Buffer& b) {
-    const auto x = reinterpret_cast<std::uintptr_t>(a.view.buf);
-    const auto y = reinterpret_cast<std::uintptr_t>(b.view.buf);
-    return x < y + static_cast<std::uintptr_t>(b.view.len)
-        && y < x + static_cast<std::uintptr_t>(a.view.len);
+void check_elec(const Buffer& buf, std::initializer_list<Py_ssize_t> shape, bool complex) {
+    if (complex ? !buf.is_complex128() : !buf.is_real64()) {
+        throw std::invalid_argument("float64/complex128 buffer shape or dtype mismatch");
+    }
+    buf.check_shape(shape, "electronic buffer shape mismatch");
+}
+
+bool buf_finite(const Buffer& buf) {
+    const Py_ssize_t n = buf.size_doubles();
+    const double* p = buf.data();
+    for (Py_ssize_t i = 0; i < n; ++i) {
+        if (!std::isfinite(p[i])) return false;
+    }
+    return true;
 }
 
 inline void sinc_exp_phase(double phase, bool use_table,
@@ -114,7 +86,7 @@ inline bool build_half_phase_table(const double* E, Py_ssize_t s, double half_t,
     return use_table;
 }
 
-static int frame_real_u_real_g(
+int frame_real_u_real_g(
     Py_ssize_t s, Py_ssize_t d, double duration, double gamma,
     const double* E, const double* U, const double* Z, const double* G,
     double* out_z, double* out_p, double* work) {
@@ -212,7 +184,7 @@ static int frame_real_u_real_g(
     return bad;
 }
 
-static int frame_general(
+int frame_general(
     Py_ssize_t s, Py_ssize_t d, double duration, double gamma,
     bool real_u, bool real_g,
     const double* E, const double* U, const double* Z, const double* G,
@@ -332,8 +304,9 @@ static int frame_general(
                 const double wr = -0.5 * d_re[i * s + j] + (i == j ? half_gd : 0.0);
                 const double wi = 0.5 * d_im[i * s + j];
                 const double* g_ptr = G + 2 * (i * s + j) * d;
-                for (Py_ssize_t a = 0; a < d; ++a)
+                for (Py_ssize_t a = 0; a < d; ++a) {
                     out_p[a] += wr * g_ptr[2 * a] + wi * g_ptr[2 * a + 1];
+                }
             }
         }
     }
@@ -368,40 +341,51 @@ PyObject* mapping_flow(PyObject*, PyObject* args) {
     int nt;
     int check_finite = 1;
     if (!PyArg_ParseTuple(args, "OOOOddOOi|i",
-                          &eo, &uo, &zo, &go, &duration, &gamma, &outzo, &outpo, &nt, &check_finite))
+                          &eo, &uo, &zo, &go, &duration, &gamma, &outzo, &outpo, &nt, &check_finite)) {
         return nullptr;
+    }
     try {
-        if (!std::isfinite(duration) || !std::isfinite(gamma) || nt < 1)
+        if (!std::isfinite(duration) || !std::isfinite(gamma) || nt < 1) {
             throw std::invalid_argument("finite duration/gamma and positive threads required");
-        Buffer e(eo), u(uo), z(zo), g(go), oz(outzo, true), op(outpo, true);
-        if (e.view.ndim != 2 || g.view.ndim != 4)
-            throw std::invalid_argument("expected batched eigensystem and gradients");
-        const Py_ssize_t batch = e.view.shape[0], s = e.view.shape[1], d = g.view.shape[3];
-        e.check({batch, s}, false);
-        const bool real_u = u.check_real_or_complex({batch, s, s});
-        z.check({batch, s}, true);
-        const bool real_g = g.check_real_or_complex({batch, s, s, d});
-        oz.check({batch, s}, true);
-        op.check({batch, d}, false);
-        if (check_finite) {
-            if (!e.finite() || !u.finite() || !z.finite() || !g.finite())
-                throw std::invalid_argument("nonfinite electronic input");
         }
-        for (const Buffer* output : {&oz, &op})
-            for (const Buffer* input : {&e, &u, &z, &g})
-                if (overlaps(*output, *input))
+        Buffer e(eo), u(uo), z(zo), g(go), oz(outzo, true), op(outpo, true);
+        if (e.view.ndim != 2 || g.view.ndim != 4) {
+            throw std::invalid_argument("expected batched eigensystem and gradients");
+        }
+        const Py_ssize_t batch = e.view.shape[0], s = e.view.shape[1], d = g.view.shape[3];
+        check_elec(e, {batch, s}, false);
+        const bool real_u = check_real_or_complex(u, {batch, s, s});
+        check_elec(z, {batch, s}, true);
+        const bool real_g = check_real_or_complex(g, {batch, s, s, d});
+        check_elec(oz, {batch, s}, true);
+        check_elec(op, {batch, d}, false);
+        if (check_finite) {
+            if (!buf_finite(e) || !buf_finite(u) || !buf_finite(z) || !buf_finite(g)) {
+                throw std::invalid_argument("nonfinite electronic input");
+            }
+        }
+        for (const Buffer* output : {&oz, &op}) {
+            for (const Buffer* input : {&e, &u, &z, &g}) {
+                if (pyrpmd_native::overlaps(*output, *input)) {
                     throw std::invalid_argument("electronic input/output buffers must not alias");
-        if (overlaps(oz, op))
+                }
+            }
+        }
+        if (pyrpmd_native::overlaps(oz, op)) {
             throw std::invalid_argument("electronic output buffers must not alias");
+        }
 
-        const size_t ss = static_cast<size_t>(s) * static_cast<size_t>(s);
-        const size_t total_work = static_cast<size_t>(batch) * ss * (static_cast<size_t>(s) + static_cast<size_t>(d));
+        const size_t ss = pyrpmd_native::checked_mul_size(static_cast<size_t>(s), static_cast<size_t>(s));
+        const size_t total_work = pyrpmd_native::checked_mul_size(
+            static_cast<size_t>(batch),
+            pyrpmd_native::checked_mul_size(ss, static_cast<size_t>(s) + static_cast<size_t>(d)));
         nt = static_cast<int>(std::min<Py_ssize_t>(nt, batch));
-        #ifndef _OPENMP
+#ifndef _OPENMP
+        (void)total_work;
         nt = 1;
-        #else
+#else
         if (batch < 4 || total_work < 4096) nt = 1;
-        #endif
+#endif
 
         const bool fast_real = real_u && real_g;
         const size_t width = (fast_real ? 3 : 8) * ss + 6 * static_cast<size_t>(s);
@@ -410,9 +394,7 @@ PyObject* mapping_flow(PyObject*, PyObject* args) {
         std::vector<double> heap_work;
         double* work_ptr = stack_work;
         if (nt > 1 || width > kStackDoubles) {
-            if (width > std::numeric_limits<size_t>::max() / static_cast<size_t>(nt))
-                throw std::bad_alloc();
-            heap_work.resize(width * static_cast<size_t>(nt));
+            heap_work.resize(pyrpmd_native::checked_mul_size(width, static_cast<size_t>(nt)));
             work_ptr = heap_work.data();
         }
 
@@ -422,62 +404,77 @@ PyObject* mapping_flow(PyObject*, PyObject* args) {
         const double* u_base = u.data();
         const double* z_base = z.data();
         const double* g_base = g.data();
-        double* oz_base = oz.output();
-        double* op_base = op.output();
+        double* oz_base = oz.doubles();
+        double* op_base = op.doubles();
 
         int bad = 0;
-        Py_BEGIN_ALLOW_THREADS
-        if (fast_real) {
-            #pragma omp parallel for num_threads(nt) schedule(static) reduction(|:bad) if(nt > 1)
-            for (Py_ssize_t b = 0; b < batch; ++b) {
-                int thread = 0;
-                #ifdef _OPENMP
-                if (nt > 1) thread = omp_get_thread_num();
-                #endif
-                bad |= frame_real_u_real_g(
-                    s, d, duration, gamma,
-                    e_base + b * s,
-                    u_base + static_cast<size_t>(b) * u_stride,
-                    z_base + 2 * b * s,
-                    g_base + static_cast<size_t>(b) * g_stride,
-                    oz_base + 2 * b * s,
-                    op_base + b * d,
-                    work_ptr + width * static_cast<size_t>(thread));
-            }
-        } else {
-            #pragma omp parallel for num_threads(nt) schedule(static) reduction(|:bad) if(nt > 1)
-            for (Py_ssize_t b = 0; b < batch; ++b) {
-                int thread = 0;
-                #ifdef _OPENMP
-                if (nt > 1) thread = omp_get_thread_num();
-                #endif
-                bad |= frame_general(
-                    s, d, duration, gamma, real_u, real_g,
-                    e_base + b * s,
-                    u_base + static_cast<size_t>(b) * u_stride,
-                    z_base + 2 * b * s,
-                    g_base + static_cast<size_t>(b) * g_stride,
-                    oz_base + 2 * b * s,
-                    op_base + b * d,
-                    work_ptr + width * static_cast<size_t>(thread));
+        {
+            ReleaseGIL release;
+            if (fast_real) {
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nt) schedule(static) reduction(|:bad) if(nt > 1)
+#endif
+                for (Py_ssize_t b = 0; b < batch; ++b) {
+                    int thread = 0;
+#ifdef _OPENMP
+                    if (nt > 1) thread = omp_get_thread_num();
+#endif
+                    bad |= frame_real_u_real_g(
+                        s, d, duration, gamma,
+                        e_base + b * s,
+                        u_base + static_cast<size_t>(b) * u_stride,
+                        z_base + 2 * b * s,
+                        g_base + static_cast<size_t>(b) * g_stride,
+                        oz_base + 2 * b * s,
+                        op_base + b * d,
+                        work_ptr + width * static_cast<size_t>(thread));
+                }
+            } else {
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(nt) schedule(static) reduction(|:bad) if(nt > 1)
+#endif
+                for (Py_ssize_t b = 0; b < batch; ++b) {
+                    int thread = 0;
+#ifdef _OPENMP
+                    if (nt > 1) thread = omp_get_thread_num();
+#endif
+                    bad |= frame_general(
+                        s, d, duration, gamma, real_u, real_g,
+                        e_base + b * s,
+                        u_base + static_cast<size_t>(b) * u_stride,
+                        z_base + 2 * b * s,
+                        g_base + static_cast<size_t>(b) * g_stride,
+                        oz_base + 2 * b * s,
+                        op_base + b * d,
+                        work_ptr + width * static_cast<size_t>(thread));
+                }
             }
         }
-        Py_END_ALLOW_THREADS
-        if (bad) throw std::runtime_error("electronic flow produced nonfinite output");
+        if (bad) throw NonfiniteError("electronic flow produced nonfinite output");
         Py_RETURN_NONE;
-    } catch (const std::bad_alloc&) {
-        return PyErr_NoMemory();
-    } catch (const std::exception& error) {
-        if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError, error.what());
-        return nullptr;
+    } catch (...) {
+        return pyrpmd_native::translate_exception(PyExc_ValueError);
     }
+}
+
+PyObject* has_openmp(PyObject*, PyObject*) {
+#ifdef _OPENMP
+    Py_RETURN_TRUE;
+#else
+    Py_RETURN_FALSE;
+#endif
 }
 
 PyMethodDef methods[] = {
     {"mapping_flow", mapping_flow, METH_VARARGS, "Batched exact mapping flow and nuclear impulse."},
+    {"has_openmp", has_openmp, METH_NOARGS, "Whether this build supports OpenMP."},
     {nullptr, nullptr, 0, nullptr}
 };
-PyModuleDef module = {PyModuleDef_HEAD_INIT, "_electronic", "Exact electronic mapping contractions", -1, methods, nullptr, nullptr, nullptr, nullptr};
+
+PyModuleDef module = {
+    PyModuleDef_HEAD_INIT, "_electronic", "Exact electronic mapping contractions", -1,
+    methods, nullptr, nullptr, nullptr, nullptr
+};
 
 } // namespace
 

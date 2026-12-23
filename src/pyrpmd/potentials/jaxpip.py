@@ -14,12 +14,13 @@ checked fit manifest then supplies the two files and the model settings.
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.metadata
 from pathlib import Path
 
 import numpy as np
 
-from ..constants import BOHR_ANGSTROM, EV_TO_AU
+from ..core.constants import BOHR_ANGSTROM, EV_TO_AU
 from .base import BackendUnavailableError, Potential, PotentialError
 from .jax_dlpack import JAXDLPackPotential, _load_jax_runtime, _normalize_device_request
 
@@ -64,6 +65,32 @@ def _load_jaxpip_model(*, basis, checkpoint, kind, device):
     if jnp.dtype(model.dtype) != jnp.float64:
         raise ValueError("JaxPIP production requires float64 model parameters")
     return jax, jnp, model, canonical_device, jax_device
+
+
+def load_jaxpip_fit(directory):
+    """Validate and load a JaxPIP fit bundle without importing pesgen."""
+    import json
+    from ..core.io import compact_json, file_sha256
+
+    root = Path(directory).resolve()
+    manifest_path = root / "model.json"
+    raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+    data = raw.get("data", {})
+    digest = hashlib.sha256(compact_json(data).encode()).hexdigest()
+    if raw.get("sha256") != digest or data.get("schema") != "pyrpmd.jaxpip-fit/1":
+        raise ValueError(f"invalid schema/checksum: {manifest_path}")
+    for name, expected_digest in data["artifacts"].items():
+        if not isinstance(name, str) or Path(name).is_absolute():
+            raise ValueError("manifest members must be relative paths")
+        member_path = (root / name).resolve()
+        if not member_path.is_relative_to(root) or member_path == root:
+            raise ValueError("manifest member escapes its directory")
+        if file_sha256(member_path) != expected_digest:
+            raise ValueError(f"fitted artifact checksum mismatch: {name}")
+    required = {data["basis"], "model.eqx", "probe.npy", "metrics.json"}
+    if not required.issubset(data["artifacts"]):
+        raise ValueError("missing fitted model artifacts")
+    return data
 
 
 class JaxPIPPotential(Potential):
@@ -133,8 +160,7 @@ class JaxPIPPotential(Potential):
         directory = spec.get("model_directory", spec.get("directory"))
         if directory is not None:
             directory = Path(directory).resolve()
-            from ..pesgen.jaxpip_fit import load_fit
-            manifest = load_fit(directory)
+            manifest = load_jaxpip_fit(directory)
             if (not manifest.get("within_requested_test_bounds", False)
                     and not spec.get("allow_unvalidated", False)):
                 raise ValueError(

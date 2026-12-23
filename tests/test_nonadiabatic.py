@@ -74,7 +74,7 @@ def test_mint_matches_independent_ode_including_momentum(gap):
     initial = s.copy()
     r = pot.evaluate(s.q)
     def rhs(t, y):
-        p,x,z = y[:3], y[3:5],y[5:]
+        _p,x,z = y[:3], y[3:5],y[5:]
         g = r.gradients[0]
         force = -.5*(np.einsum('i,ijac,j->ac',x,g,x)+np.einsum('i,ijac,j->ac',z,g,z)-np.einsum('iiac->ac',g))
         return np.concatenate((force.ravel(),r.matrix[0]@z,-r.matrix[0]@x))

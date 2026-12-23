@@ -22,7 +22,7 @@ The matrix does not certify free-threaded CPython, PyPy, Linux ARM, Intel macOS,
 separately. A wheel provides the native core; it does not bundle external PES models.
 
 Each wheel is installed in cibuildwheel's isolated test environment. The test imports
-both native extensions, compares all three compiled integrators against NumPy over
+all five native extensions, compares all three compiled integrators against NumPy over
 multiple steps, checks Linux OpenMP, and runs `init`, `validate`, `run`, `analyze` and
 `resume` using the installed quickstart. A missing extension or unexpected source-tree
 import fails the build. Existing `tests.yml` also runs the full CPU/MPI matrix on

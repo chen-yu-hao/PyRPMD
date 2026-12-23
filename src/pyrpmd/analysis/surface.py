@@ -14,8 +14,9 @@ import math
 import numpy as np
 from scipy.special import logsumexp
 
-from ..constants import ATOMIC_TIME_S
-from ..validation import positive_integer
+from ..core.constants import ATOMIC_TIME_S
+from ..core.errors import PyRPMDError
+from ..core.validation import positive_integer
 from .fes import (
     UmbrellaReweighting,
     _block_resample,
@@ -36,8 +37,8 @@ def surface_normalization(options, system):
     This assumes dilute, equivalent partners; finite-size/coverage dependence
     of the PES or PMF is not corrected by changing units.
     """
-    from ..constants import BOHR_M
-    from ..units import parse_quantity
+    from ..core.constants import BOHR_M
+    from ..core.units import parse_quantity
     from collections.abc import Mapping
 
     allowed = {"reaction_order", "area", "reference_adsorbates", "site_count", "coverage", "path_multiplicity"}
@@ -107,7 +108,7 @@ def normalize_surface_rates(result, normalization):
     return output
 
 
-class _UnsupportedPMF(ValueError):
+class _UnsupportedPMF(PyRPMDError, ValueError):
     """The requested basin/surface is not continuously supported by the PMF."""
 
 
@@ -182,7 +183,7 @@ def _basin_statistics(grid, free_energy, beta, mass_metric, basin, dividing_surf
         _bracket(grid, point, invalid, name)
         for point, name in zip(
             [*limits, dividing_surface],
-            ["basin_lower", "basin_upper", "dividing_surface"],
+            ["basin_lower", "basin_upper", "dividing_surface"], strict=False,
         )
     ]
     start = min(bracket[0] for bracket in brackets)
@@ -423,7 +424,7 @@ def surface_rate_pmf(
             indices = np.concatenate(
                 [
                     _block_resample(np.arange(n), block, rng) + start
-                    for n, block, start in zip(counts, blocks, offsets[:-1])
+                    for n, block, start in zip(counts, blocks, offsets[:-1], strict=False)
                 ]
             )
             record = {"draw": draw, "valid": False, "reason": None}
@@ -628,3 +629,6 @@ def surface_rate_quality(pmf, statistics, rate, error, energy_error_kbt, *, targ
         "physical_convergence_established": False,
         "dynamics": dynamics,
     }
+
+basin_statistics = _basin_statistics
+UnsupportedPMF = _UnsupportedPMF

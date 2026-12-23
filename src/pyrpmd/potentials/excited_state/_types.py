@@ -9,33 +9,16 @@ and restartable electronic contexts.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections import Counter
 from dataclasses import dataclass, field
 from enum import IntEnum
-import base64
 import copy
-import hashlib
-import json
-import os
 from pathlib import Path
-import re
-import shutil
-import tempfile
-import threading
-import time
-import uuid
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 import numpy as np
 
-from ._util import canonical_json, finite_positive, immutable_array, positive_integer, sha256_text
-from .tracking import (
-    StateTrackingError,
-    TrackingDiagnostics,
-    align_states,
-    path_derivative_couplings,
-    time_derivative_coupling,
-)
+from ...core.errors import PyRPMDError
+from ._util import immutable_array
 
 
 class ExcitedStateStatus(IntEnum):
@@ -57,7 +40,7 @@ class ExcitedStateStatus(IntEnum):
     TIMEOUT = 13
 
 
-class BackendFailure(RuntimeError):
+class BackendFailure(PyRPMDError, RuntimeError):
     """A diagnosed backend failure that maps to one provider status code."""
 
     def __init__(self, status: ExcitedStateStatus | int, message: str):
@@ -219,4 +202,5 @@ class ExcitedStateBackend(ABC):
         raise TypeError(f"{type(self).__name__} does not support context serialization")
 
     def close(self) -> None:
-        pass
+        """Release any backend resources."""
+        return None

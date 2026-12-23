@@ -9,10 +9,10 @@ import pytest
 torch = pytest.importorskip("torch")
 
 from pyrpmd.bias import CompositeBias, FluxMetricBias, UmbrellaBias
-from pyrpmd.cv import CVStack, Cartesian, Distance, RPMDrateCoordinate
+from pyrpmd.cv import CVStack, RPMDrateCoordinate
 from pyrpmd.potentials.optional import TorchPotential
 from pyrpmd.system import System
-from pyrpmd.torch_backend import TensorPESResult, TorchDynamics, TorchPES, TorchState
+from pyrpmd.torch_backend import TorchDynamics, TorchPES, TorchState
 from pyrpmd.torch_rate import (
     TorchBiasStack,
     TorchCVStack,

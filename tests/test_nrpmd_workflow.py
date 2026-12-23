@@ -1,7 +1,4 @@
 """NRPMD collisions preserve electronic state, weights and chain provenance."""
-import copy
-import json
-from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np

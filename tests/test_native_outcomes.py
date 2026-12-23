@@ -15,7 +15,7 @@ from pyrpmd.dynamics import Dynamics, State, native_capabilities
 from pyrpmd.potentials import HarmonicPotential
 from pyrpmd.potentials.python import import_object
 from pyrpmd.workflows.drpmd import ConnectivityClassifier
-from test_native_propagation import CompiledPotential, native_library, state, coordinate
+from test_native_propagation import CompiledPotential, native_library, state, coordinate  # noqa: F401, state, coordinate
 
 
 pytestmark = pytest.mark.skipif(not native_capabilities()["available"], reason="native build required")
@@ -62,7 +62,7 @@ def _label(classifier, current):
 @pytest.mark.parametrize("kind", ["connectivity", "h3"])
 @pytest.mark.parametrize("pair", [(0, 1), (0, 2), (1, 2)])
 @pytest.mark.parametrize("beads", [1, 3, 16])
-def test_native_classifier_matches_python_membership(native_library, kind, pair, beads):
+def test_native_classifier_matches_python_membership(native_library, kind, pair, beads):  # noqa: F811
     classifier = _h3() if kind == "h3" else _connectivity()
     current = _separated(pair, classifier.masses, beads=beads)
     if beads > 1:
@@ -88,7 +88,7 @@ def test_native_classifier_matches_python_membership(native_library, kind, pair,
     (1., 11., 0.),
     (1., 11., -1.),
 ])
-def test_native_classifier_thresholds_preserve_python_decisions(native_library, kind, bond, separation, outward):
+def test_native_classifier_thresholds_preserve_python_decisions(native_library, kind, bond, separation, outward):  # noqa: F811
     classifier = _h3() if kind == "h3" else _connectivity()
     current = _separated(masses=classifier.masses, bond=bond, separation=separation, outward=outward)
     expected = _label(classifier, current)
@@ -105,7 +105,7 @@ def test_native_classifier_thresholds_preserve_python_decisions(native_library, 
 
 
 @pytest.mark.parametrize("kind", ["connectivity", "h3"])
-def test_connected_complex_and_three_fragments(native_library, kind):
+def test_connected_complex_and_three_fragments(native_library, kind):  # noqa: F811
     classifier = _h3() if kind == "h3" else _connectivity()
     dyn = Dynamics(CompiledPotential(native_library), classifier.masses, 100., 1, 0.)
     for coordinates in ([[0., 0., 0.], [0.5, 0., 0.], [0., 0.5, 0.]],
@@ -119,7 +119,7 @@ def test_connected_complex_and_three_fragments(native_library, kind):
             assert expected == ("product", "dissociation")
 
 
-def test_native_persistence_exact_cadence_and_early_stop(native_library):
+def test_native_persistence_exact_cadence_and_early_stop(native_library):  # noqa: F811
     classifier = _h3()
     current = _separated(pair=(0, 1))
     dyn = Dynamics(CompiledPotential(native_library), classifier.masses, 100., 1, 0.)
@@ -132,7 +132,7 @@ def test_native_persistence_exact_cadence_and_early_stop(native_library):
     np.testing.assert_array_equal(got.steps, np.arange(1, 16))
 
 
-def test_persistence_crosses_arbitrary_blocks_and_resets_on_unresolved(native_library):
+def test_persistence_crosses_arbitrary_blocks_and_resets_on_unresolved(native_library):  # noqa: F811
     classifier = _h3()
     current = _separated()
     dyn = Dynamics(CompiledPotential(native_library), classifier.masses, 100., 1, 0.)
@@ -153,7 +153,7 @@ def test_persistence_crosses_arbitrary_blocks_and_resets_on_unresolved(native_li
 
 
 @pytest.mark.parametrize("cache", [False, True])
-def test_force_reuse_exact_call_counts_and_same_trajectory(native_library, cache):
+def test_force_reuse_exact_call_counts_and_same_trajectory(native_library, cache):  # noqa: F811
     pes = CompiledPotential(native_library)
     dyn = Dynamics(pes, [1800.] * 3, 220., 8, .2)
     original = state()
@@ -168,7 +168,7 @@ def test_force_reuse_exact_call_counts_and_same_trajectory(native_library, cache
     np.testing.assert_array_equal(got.energies, ref.energies)
 
 
-def test_force_cache_invalidates_between_blocks_and_after_python_edit(native_library):
+def test_force_cache_invalidates_between_blocks_and_after_python_edit(native_library):  # noqa: F811
     pes = CompiledPotential(native_library)
     dyn = Dynamics(pes, [1800.] * 3, 220., 8, .2)
     current = state()
@@ -184,7 +184,7 @@ def test_force_cache_invalidates_between_blocks_and_after_python_edit(native_lib
 
 
 @pytest.mark.parametrize("kind", ["bias", "fragments", "constraint"])
-def test_force_cache_reuses_pure_bias_and_constraint_but_not_fragment_projection(native_library, kind):
+def test_force_cache_reuses_pure_bias_and_constraint_but_not_fragment_projection(native_library, kind):  # noqa: F811
     from pyrpmd.workflows.rate import project_positions, project_momenta
 
     pes = CompiledPotential(native_library)
@@ -214,7 +214,7 @@ def test_force_cache_reuses_pure_bias_and_constraint_but_not_fragment_projection
 
 
 @pytest.mark.parametrize("nonfinite", [0, 1])
-def test_cached_force_failure_retains_valid_prefix_and_does_not_retry(native_library, nonfinite):
+def test_cached_force_failure_retains_valid_prefix_and_does_not_retry(native_library, nonfinite):  # noqa: F811
     pes = CompiledPotential(native_library)
     dyn = Dynamics(pes, [1800.] * 3, 220., 8, .2)
     original = state()
@@ -233,7 +233,7 @@ def test_cached_force_failure_retains_valid_prefix_and_does_not_retry(native_lib
 @pytest.mark.parametrize("backend", ["native", "python"])
 @pytest.mark.parametrize("steps", [1, 7])
 @pytest.mark.parametrize("observe", [False, True])
-def test_previous_state_is_exact_without_full_history(native_library, backend, steps, observe):
+def test_previous_state_is_exact_without_full_history(native_library, backend, steps, observe):  # noqa: F811
     dyn = Dynamics(CompiledPotential(native_library), [1800.] * 3, 220., 8, .2)
     initial = state()
     initial.time = .123456789
@@ -249,7 +249,7 @@ def test_previous_state_is_exact_without_full_history(native_library, backend, s
     assert not np.shares_memory(got.previous_q, initial.q)
 
 
-def test_outcomes_reject_unsupported_backend_before_mutation(native_library):
+def test_outcomes_reject_unsupported_backend_before_mutation(native_library):  # noqa: F811
     classifier = _h3()
     current = _separated()
     original = current.copy()
@@ -270,7 +270,7 @@ def test_outcomes_reject_unsupported_backend_before_mutation(native_library):
         native.propagate_block(current, 20, outcome=_options(classifier), backend="python")
 
 
-def test_native_outcome_failure_keeps_only_accepted_candidate_checks(native_library):
+def test_native_outcome_failure_keeps_only_accepted_candidate_checks(native_library):  # noqa: F811
     classifier = _h3()
     pes = CompiledPotential(native_library)
     dyn = Dynamics(pes, classifier.masses, 100., 1, 0.)
@@ -285,7 +285,7 @@ def test_native_outcome_failure_keeps_only_accepted_candidate_checks(native_libr
                            "resolved": None, "checks": 2, "pending_check": False}
 
 
-def test_nonaxis_boundary_yields_python_check_without_advancing_persistence(native_library):
+def test_nonaxis_boundary_yields_python_check_without_advancing_persistence(native_library):  # noqa: F811
     classifier = _h3()
     bond = np.array([.06960505283532678, -.4097014693788604, -.059652509543542676])
     classifier.bond_cutoff = float(np.linalg.norm(bond))
@@ -306,7 +306,7 @@ def test_nonaxis_boundary_yields_python_check_without_advancing_persistence(nati
     assert got.previous_step == 1
 
 
-def test_native_early_stop_matches_python_boundary_state_at_nonzero_dt(native_library):
+def test_native_early_stop_matches_python_boundary_state_at_nonzero_dt(native_library):  # noqa: F811
     classifier = _h3()
     pes = CompiledPotential(native_library)
     dyn = Dynamics(pes, classifier.masses, 100., 3, .001)
@@ -329,7 +329,7 @@ def test_native_early_stop_matches_python_boundary_state_at_nonzero_dt(native_li
     {"kind": "custom"}, {"masses": [1., 1.]}, {"masses": [1., 0., 1.]},
     {"bond_cutoff": 12.}, {"channel_labels": ["unexpected"]},
 ])
-def test_invalid_native_descriptor_is_rejected_before_state_mutation(native_library, change):
+def test_invalid_native_descriptor_is_rejected_before_state_mutation(native_library, change):  # noqa: F811
     classifier = _h3()
     current = _separated()
     original = current.copy()
@@ -348,7 +348,7 @@ def test_invalid_native_descriptor_is_rejected_before_state_mutation(native_libr
     {"candidate": ("product", "missing"), "candidate_since": 0},
     {"candidate": None, "candidate_since": 0}, {"start_step": 2**63 - 1},
 ])
-def test_invalid_outcome_state_does_not_mutate(native_library, change):
+def test_invalid_outcome_state_does_not_mutate(native_library, change):  # noqa: F811
     classifier = _h3()
     current = _separated()
     original = current.copy()

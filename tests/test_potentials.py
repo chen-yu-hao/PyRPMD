@@ -1,4 +1,3 @@
-import json
 import os
 import shutil
 import socket
@@ -9,7 +8,21 @@ import threading
 import unittest
 from pathlib import Path
 import numpy as np
-from pyrpmd.potentials import *
+from pyrpmd.potentials import (
+    BackendUnavailableError,
+    CABIPotential,
+    DoubleWellPotential,
+    HarmonicPotential,
+    MorsePairPotential,
+    PESResult,
+    PotentialError,
+    PythonPotential,
+    RPMDratePotential,
+    build_object,
+    check_potential,
+    make_potential,
+    validate_result,
+)
 from pyrpmd.potentials.optional import TorchPotential
 from pyrpmd.potentials.socket import IPIPotential
 
@@ -298,7 +311,7 @@ class ASETests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         try:
-            from ase.calculators.lj import LennardJones
+            from ase.calculators.lj import LennardJones  # noqa: F401
         except ImportError as exc:
             raise unittest.SkipTest("optional ASE runtime not installed") from exc
 

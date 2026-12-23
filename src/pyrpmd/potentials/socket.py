@@ -16,7 +16,7 @@ import time
 import numpy as np
 
 from .base import Potential, PESResult, PotentialError, coordinates, validate_result
-from ..geometry import validate_cell_pbc
+from ..core.geometry import validate_cell_pbc
 
 
 def _remaining(deadline):

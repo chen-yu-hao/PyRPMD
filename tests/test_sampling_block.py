@@ -1,6 +1,5 @@
 """Focused E0/E1 and fallback checks for the NP2 sampling block."""
 
-import copy
 
 import numpy as np
 import pytest

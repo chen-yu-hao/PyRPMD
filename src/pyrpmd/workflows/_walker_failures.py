@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from ..io import write_report_json
+from ..core.io import write_report_json
 from .biased_sampling import SamplingRuntime, sampling_failure_record
 
 
@@ -37,8 +37,8 @@ def record_async_checkpoint_failure(output, method, walker, dynamics, cv, error,
     """Publication failures refer to the durable pending-record checkpoint."""
     import json
 
-    from ..checkpoint import load_checkpoint
-    from ..dynamics import State
+    from ..core.checkpoint import load_checkpoint
+    from ..engine.dynamics import State
 
     try:
         if not Path(checkpoint).exists():

@@ -89,7 +89,7 @@ class ParallelTests(unittest.TestCase):
 
     def test_persistent_bead_chunks_match_serial(self):
         q = np.random.default_rng(7).normal(size=(5, 2, 3))
-        expected = HarmonicPotential(k=0.3).evaluate(q)
+        HarmonicPotential(k=0.3).evaluate(q)
         p = ProcessBeadPotential({"provider": "harmonic", "k": 0.3}, None, 3)
         try:
             for x in (q, q + 1):
@@ -114,7 +114,7 @@ class ParallelTests(unittest.TestCase):
                 def __init__(self, device):
                     self.metadata = {"execution_device": device}
 
-            def factory(spec, system):
+            def factory(spec, system, devices=devices):
                 devices.append(spec["device"])
                 return Provider(spec["device"])
 

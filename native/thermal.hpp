@@ -48,13 +48,22 @@ inline void require(bool b,const char* s){if(!b)throw std::invalid_argument(s);}
 inline bool finite(const Vec& v){return std::all_of(v.begin(),v.end(),[](double x){return std::isfinite(x);});}
 inline Mat identity(){return {1,0,0,0,1,0,0,0,1};}
 inline Mat transpose(const Mat& a){Mat b{};for(int i=0;i<3;++i)for(int j=0;j<3;++j)b[3*i+j]=a[3*j+i];return b;}
-inline Mat product(const Mat&a,const Mat&b){Mat c{};for(int i=0;i<3;++i)for(int j=0;j<3;++j)for(int k=0;k<3;++k)c[3*i+j]+=a[3*i+k]*b[3*k+j];return c;}
-inline double det(const Mat& a){return a[0]*(a[4]*a[8]-a[5]*a[7])-a[1]*(a[3]*a[8]-a[5]*a[6])+a[2]*(a[3]*a[7]-a[4]*a[6]);}
-inline Mat inverse(const Mat&a){double d=det(a);require(std::isfinite(d)&&d>0,"cell must have finite positive determinant");Mat b{
+inline Mat product(const Mat&a,const Mat&b){
+    Mat c{};for(int i=0;i<3;++i)for(int j=0;j<3;++j)for(int k=0;k<3;++k)c[3*i+j]+=a[3*i+k]*b[3*k+j];return c;
+}
+inline double det(const Mat& a){
+    return a[0]*(a[4]*a[8]-a[5]*a[7])-a[1]*(a[3]*a[8]-a[5]*a[6])+a[2]*(a[3]*a[7]-a[4]*a[6]);
+}
+inline Mat inverse(const Mat&a) {
+    double d=det(a);
+    require(std::isfinite(d)&&d>0,"cell must have finite positive determinant");
+    Mat b{
     a[4]*a[8]-a[5]*a[7],a[2]*a[7]-a[1]*a[8],a[1]*a[5]-a[2]*a[4],
     a[5]*a[6]-a[3]*a[8],a[0]*a[8]-a[2]*a[6],a[2]*a[3]-a[0]*a[5],
     a[3]*a[7]-a[4]*a[6],a[1]*a[6]-a[0]*a[7],a[0]*a[4]-a[1]*a[3]};for(double&x:b)x/=d;return b;}
-inline double norm(const Mat&a){double n=0;for(int i=0;i<3;++i)n=std::max(n,std::abs(a[3*i])+std::abs(a[3*i+1])+std::abs(a[3*i+2]));return n;}
+inline double norm(const Mat&a){
+    double n=0;for(int i=0;i<3;++i)n=std::max(n,std::abs(a[3*i])+std::abs(a[3*i+1])+std::abs(a[3*i+2]));return n;
+}
 // Scaling/Taylor/squaring remains well-defined for repeated eigenvalues and
 // nilpotent shear matrices. No diagonalization or inverse of the strain rate.
 inline void matrix_functions(Mat a,Mat& ep,Mat& em,Mat& sh){
@@ -62,9 +71,13 @@ inline void matrix_functions(Mat a,Mat& ep,Mat& em,Mat& sh){
     int scale=n>.25?static_cast<int>(std::ceil(std::log2(n/.25))):0;
     double divisor=std::ldexp(1.,scale);for(double&x:a)x/=divisor;
     ep=em=sh=identity();Mat term=identity(),a2=product(a,a),st=identity();
-    for(int k=1;k<=22;++k){term=product(term,a);for(int j=0;j<9;++j){term[j]/=k;ep[j]+=term[j];em[j]+=(k%2?-1.:1.)*term[j];}}
+    for(int k=1;k<=22;++k){
+        term=product(term,a);for(int j=0;j<9;++j){term[j]/=k;ep[j]+=term[j];em[j]+=(k%2?-1.:1.)*term[j];}
+    }
     for(int k=1;k<=12;++k){st=product(st,a2);double z=(2.*k)*(2.*k+1.);for(int j=0;j<9;++j){st[j]/=z;sh[j]+=st[j];}}
-    for(int k=0;k<scale;++k){Mat ch{};for(int j=0;j<9;++j)ch[j]=.5*(ep[j]+em[j]);sh=product(sh,ch);ep=product(ep,ep);em=product(em,em);}
+    for(int k=0;k<scale;++k){
+        Mat ch{};for(int j=0;j<9;++j)ch[j]=.5*(ep[j]+em[j]);sh=product(sh,ch);ep=product(ep,ep);em=product(em,em);
+    }
     for(double x:ep)require(std::isfinite(x),"cell exponential overflow");
 }
 
@@ -124,9 +137,13 @@ private:
     double reference_volume;
     bool normal_thermostat() const {
         auto t=c.thermostat;
-        return t==Thermostat::PileL||t==Thermostat::PileG||t==Thermostat::NMGLE||t==Thermostat::NMGLEG||t==Thermostat::Piglet||t==Thermostat::TRPMD;
+        return t==Thermostat::PileL||t==Thermostat::PileG||t==Thermostat::NMGLE||t==Thermostat::NMGLEG
+                ||t==Thermostat::Piglet||t==Thermostat::TRPMD;
     }
-    bool gle()const{return c.thermostat==Thermostat::GLE||c.thermostat==Thermostat::NMGLE||c.thermostat==Thermostat::NMGLEG||c.thermostat==Thermostat::Piglet;}
+    bool gle()const{
+        return c.thermostat==Thermostat::GLE||c.thermostat==Thermostat::NMGLE||c.thermostat==Thermostat::NMGLEG
+                ||c.thermostat==Thermostat::Piglet;
+    }
     bool active(size_t j)const{return !c.fixed[j/3];}
     size_t max_threads()const{
 #ifdef _OPENMP
@@ -167,7 +184,8 @@ private:
         require(s.rng_counter<UINT64_MAX,"Philox event counter overflow");
         return pyrpmd::philox::Stream(s.rng_seed,s.step,s.rng_counter++);
     }
-    double random_normal(const pyrpmd::philox::Stream& stream,size_t bead,size_t dof,uint32_t purpose,uint32_t component=0){
+    double random_normal(const pyrpmd::philox::Stream& stream,size_t bead,size_t dof,uint32_t purpose,
+            uint32_t component=0){
         if(!c.philox)return g();
         return stream.normal(static_cast<uint32_t>(bead),static_cast<uint32_t>(dof),purpose,component);
     }
@@ -185,7 +203,12 @@ private:
                     centroid_q[j]+=s.q[i]/c.beads;centroid_p[j]+=s.p[i]/c.beads;centroid_f[j]+=s.force[i]/c.beads;
                 }
             });
-        }else for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j){size_t i=k*d+j;centroid_q[j]+=s.q[i]/c.beads;centroid_p[j]+=s.p[i]/c.beads;centroid_f[j]+=s.force[i]/c.beads;}
+        }else for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j){
+            size_t i=k*d+j;
+            centroid_q[j]+=s.q[i]/c.beads;
+            centroid_p[j]+=s.p[i]/c.beads;
+            centroid_f[j]+=s.force[i]/c.beads;
+        }
     }
     void position_means(){
         std::fill(centroid_q.begin(),centroid_q.end(),0.);
@@ -200,7 +223,8 @@ private:
         }else for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j)
             centroid_q[j]+=s.q[k*d+j]/c.beads;
     }
-    template<size_t Lanes> void tile_fft_lanes(double* PYRPMD_THERMAL_RESTRICT real,double* PYRPMD_THERMAL_RESTRICT imag,size_t width,bool inverse){
+    template<size_t Lanes> void tile_fft_lanes(double* PYRPMD_THERMAL_RESTRICT real,
+            double* PYRPMD_THERMAL_RESTRICT imag,size_t width,bool inverse){
         // A complete tile has a compile-time SIMD width. Keep the original
         // butterfly expressions (including FMA association) in every lane.
         if constexpr(Lanes!=0)width=Lanes;
@@ -271,7 +295,9 @@ private:
         if(c.beads==1){std::copy(v.begin(),v.end(),out.begin());return;}
         double sc=std::sqrt(1./c.beads),pair=std::sqrt(2./c.beads);
         ensure_parallel_scratch();
-        if(fft.radix2&&c.beads>=8&&d>=24){parallel_for((d+7)/8,[&](size_t block){modes_tile(v,out,block*8,false);});return;}
+        if(fft.radix2&&c.beads>=8&&d>=24){
+            parallel_for((d+7)/8,[&](size_t block){modes_tile(v,out,block*8,false);});return;
+        }
         parallel_for(d,[&](size_t j){
 #ifdef _OPENMP
             const size_t tid=static_cast<size_t>(omp_get_thread_num());
@@ -291,7 +317,9 @@ private:
         if(c.beads==1){std::copy(v.begin(),v.end(),out.begin());return;}
         double sc=std::sqrt(double(c.beads)),pair=std::sqrt(c.beads/2.);
         ensure_parallel_scratch();
-        if(fft.radix2&&c.beads>=8&&d>=24){parallel_for((d+7)/8,[&](size_t block){modes_tile(v,out,block*8,true);});return;}
+        if(fft.radix2&&c.beads>=8&&d>=24){
+            parallel_for((d+7)/8,[&](size_t block){modes_tile(v,out,block*8,true);});return;
+        }
         parallel_for(d,[&](size_t j){
 #ifdef _OPENMP
             const size_t tid=static_cast<size_t>(omp_get_thread_num());
@@ -302,7 +330,9 @@ private:
             double* imag=parallel_xi.data()+tid*c.beads;
             double* work=parallel_tmp.data()+2*tid*c.beads;
             std::fill(real,real+c.beads,0.);std::fill(imag,imag+c.beads,0.);real[0]=sc*v[j];
-            for(size_t k=1;k<=(c.beads-1)/2;++k){real[k]=real[c.beads-k]=pair*v[(2*k-1)*d+j];imag[k]=-pair*v[2*k*d+j];imag[c.beads-k]=-imag[k];}
+            for(size_t k=1;k<=(c.beads-1)/2;++k){
+                real[k]=real[c.beads-k]=pair*v[(2*k-1)*d+j];imag[k]=-pair*v[2*k*d+j];imag[c.beads-k]=-imag[k];
+            }
             if(c.beads%2==0)real[c.beads/2]=sc*v[(c.beads-1)*d+j];
             fft.transform(real,imag,work,true);
             for(size_t k=0;k<c.beads;++k)out[k*d+j]=real[k];
@@ -331,6 +361,68 @@ private:
     // Keep q and p in the SAME real, orthonormal basis across C-O-C/A-O-A.
     // Normal-mode baths need four transforms instead of ten, with the same map.
     // RNG draw ordering is shared with the unfused reference implementation.
+    void tile_qp_to_modes(size_t first, size_t width, double* real, double* imag,
+                          double* qm, double* pm) {
+        const size_t n = c.beads;
+        const double sc = std::sqrt(1. / n), pair = std::sqrt(2. / n);
+        for (size_t k = 0; k < n; ++k) {
+            for (size_t j = 0; j < width; ++j) {
+                real[k * 8 + j] = s.q[k * d + first + j];
+                imag[k * 8 + j] = s.p[k * d + first + j];
+            }
+        }
+        tile_fft(real, imag, width, false);
+        for (size_t j = 0; j < width; ++j) {
+            qm[j] = sc * real[j];
+            pm[j] = sc * imag[j];
+        }
+        for (size_t k = 1; k <= (n - 1) / 2; ++k) {
+            for (size_t j = 0; j < width; ++j) {
+                qm[(2 * k - 1) * 8 + j] = pair * (.5 * (real[k * 8 + j] + real[(n - k) * 8 + j]));
+                qm[2 * k * 8 + j] = -pair * (.5 * (imag[k * 8 + j] - imag[(n - k) * 8 + j]));
+                pm[(2 * k - 1) * 8 + j] = pair * (.5 * (imag[k * 8 + j] + imag[(n - k) * 8 + j]));
+                pm[2 * k * 8 + j] = -pair * (.5 * (real[(n - k) * 8 + j] - real[k * 8 + j]));
+            }
+        }
+        if (n % 2 == 0) {
+            for (size_t j = 0; j < width; ++j) {
+                qm[(n - 1) * 8 + j] = sc * real[(n / 2) * 8 + j];
+                pm[(n - 1) * 8 + j] = sc * imag[(n / 2) * 8 + j];
+            }
+        }
+    }
+    void tile_modes_to_qp(size_t first, size_t width, double* real, double* imag,
+                          const double* qm, const double* pm) {
+        const size_t n = c.beads;
+        const double isc = std::sqrt(double(n)), ipair = std::sqrt(n / 2.);
+        for (size_t j = 0; j < width; ++j) {
+            real[j] = isc * qm[j];
+            imag[j] = isc * pm[j];
+        }
+        for (size_t k = 1; k <= (n - 1) / 2; ++k) {
+            for (size_t j = 0; j < width; ++j) {
+                const double qr = ipair * qm[(2 * k - 1) * 8 + j], qi = -ipair * qm[2 * k * 8 + j];
+                const double pr = ipair * pm[(2 * k - 1) * 8 + j], pi = -ipair * pm[2 * k * 8 + j];
+                real[k * 8 + j] = qr - pi;
+                imag[k * 8 + j] = qi + pr;
+                real[(n - k) * 8 + j] = qr + pi;
+                imag[(n - k) * 8 + j] = -qi + pr;
+            }
+        }
+        if (n % 2 == 0) {
+            for (size_t j = 0; j < width; ++j) {
+                real[(n / 2) * 8 + j] = isc * qm[(n - 1) * 8 + j];
+                imag[(n / 2) * 8 + j] = isc * pm[(n - 1) * 8 + j];
+            }
+        }
+        tile_fft(real, imag, width, true);
+        for (size_t k = 0; k < n; ++k) {
+            for (size_t j = 0; j < width; ++j) {
+                s.q[k * d + first + j] = real[k * 8 + j] / n;
+                s.p[k * d + first + j] = imag[k * 8 + j] / n;
+            }
+        }
+    }
     void philox_middle_tile(size_t first){
 #ifdef _OPENMP
         const size_t tid=static_cast<size_t>(omp_get_thread_num());
@@ -342,25 +434,16 @@ private:
         double* imag=parallel_xi.data()+tid*n*8;
         double* qm=parallel_tmp.data()+tid*2*n*8;
         double* pm=qm+n*8;
-        const double sc=std::sqrt(1./n),pair=std::sqrt(2./n);
         // The optional v1 stream also fixes this packed two-real-FFT rounding
         // path. Legacy mt19937 keeps its original four separate transforms.
-        for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){real[k*8+j]=s.q[k*d+first+j];imag[k*8+j]=s.p[k*d+first+j];}
-        tile_fft(real,imag,width,false);
-        for(size_t j=0;j<width;++j){qm[j]=sc*real[j];pm[j]=sc*imag[j];}
-        for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
-            qm[(2*k-1)*8+j]=pair*(.5*(real[k*8+j]+real[(n-k)*8+j]));
-            qm[2*k*8+j]=-pair*(.5*(imag[k*8+j]-imag[(n-k)*8+j]));
-            pm[(2*k-1)*8+j]=pair*(.5*(imag[k*8+j]+imag[(n-k)*8+j]));
-            pm[2*k*8+j]=-pair*(.5*(real[(n-k)*8+j]-real[k*8+j]));
-        }
-        if(n%2==0)for(size_t j=0;j<width;++j){qm[(n-1)*8+j]=sc*real[(n/2)*8+j];pm[(n-1)*8+j]=sc*imag[(n/2)*8+j];}
+        tile_qp_to_modes(first, width, real, imag, qm, pm);
         for(size_t k=0;k<n;++k){
             double draws[8];
             const double rate=k==0?(c.thermostat==Thermostat::TRPMD?0.:c.gamma0):2*c.pile_scale*omega[k];
             if(rate!=0.)for(size_t j=0;j<width;j+=2){
-                const auto pair=pile_streams[k].normal_pair(static_cast<uint32_t>(k),static_cast<uint32_t>((first+j)/2),10);
-                draws[j]=pair[0];if(j+1<width)draws[j+1]=pair[1];
+                const auto draw_pair=pile_streams[k].normal_pair(
+                    static_cast<uint32_t>(k), static_cast<uint32_t>((first+j)/2), 10);
+                draws[j]=draw_pair[0];if(j+1<width)draws[j+1]=draw_pair[1];
             }
             for(size_t j=0;j<width;++j)if(active(first+j)){
                 const size_t i=k*8+j;const double m=c.masses[(first+j)/3];
@@ -371,17 +454,7 @@ private:
                 qm[i]=ah[k]*x+bh[k]*p/m;pm[i]=ah[k]*p-ch[k]*m*x;
             }
         }
-        const double isc=std::sqrt(double(n)),ipair=std::sqrt(n/2.);
-        for(size_t j=0;j<width;++j){real[j]=isc*qm[j];imag[j]=isc*pm[j];}
-        for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
-            const double qr=ipair*qm[(2*k-1)*8+j],qi=-ipair*qm[2*k*8+j];
-            const double pr=ipair*pm[(2*k-1)*8+j],pi=-ipair*pm[2*k*8+j];
-            real[k*8+j]=qr-pi;imag[k*8+j]=qi+pr;
-            real[(n-k)*8+j]=qr+pi;imag[(n-k)*8+j]=-qi+pr;
-        }
-        if(n%2==0)for(size_t j=0;j<width;++j){real[(n/2)*8+j]=isc*qm[(n-1)*8+j];imag[(n/2)*8+j]=isc*pm[(n-1)*8+j];}
-        tile_fft(real,imag,width,true);
-        for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){s.q[k*d+first+j]=real[k*8+j]/n;s.p[k*d+first+j]=imag[k*8+j]/n;}
+        tile_modes_to_qp(first, width, real, imag, qm, pm);
     }
     template<bool HasFixed> void legacy_middle_map(
             double* PYRPMD_THERMAL_RESTRICT qm,double* PYRPMD_THERMAL_RESTRICT pm,
@@ -487,115 +560,87 @@ private:
         });
         if(mobile!=c.atoms)for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j)if(!active(j))s.p[k*d+j]=0.;
     }
-    void free_ring_tiles(bool half,bool internal_only){
-        const Vec& aa=half?ah:a;const Vec& bb=half?bh:b;const Vec& cl=half?ch:cc;
-        const size_t n=c.beads,begin=internal_only?1:0;
-        const double sc=std::sqrt(1./n),pair=std::sqrt(2./n);
-        const double isc=std::sqrt(double(n)),ipair=std::sqrt(n/2.);
+    void free_ring_tiles(bool half, bool internal_only) {
+        const Vec& aa = half ? ah : a;
+        const Vec& bb = half ? bh : b;
+        const Vec& cl = half ? ch : cc;
+        const size_t n = c.beads, begin = internal_only ? 1 : 0;
         ensure_parallel_scratch();
-        parallel_for((d+7)/8,[&](size_t block){
-            const size_t first=block*8,width=std::min(size_t(8),d-first);
+        parallel_for((d + 7) / 8, [&](size_t block) {
+            const size_t first = block * 8, width = std::min(size_t(8), d - first);
 #ifdef _OPENMP
-            const size_t tid=static_cast<size_t>(omp_get_thread_num());
+            const size_t tid = static_cast<size_t>(omp_get_thread_num());
 #else
-            const size_t tid=0;
+            const size_t tid = 0;
 #endif
-            double* real=parallel_xr.data()+tid*n*8;
-            double* imag=parallel_xi.data()+tid*n*8;
-            double* qm=parallel_tmp.data()+tid*2*n*8;
-            double* pm=qm+n*8;
-            for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){real[k*8+j]=s.q[k*d+first+j];imag[k*8+j]=s.p[k*d+first+j];}
-            tile_fft(real,imag,width,false);
-            for(size_t j=0;j<width;++j){qm[j]=sc*real[j];pm[j]=sc*imag[j];}
-            for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
-                qm[(2*k-1)*8+j]=pair*(.5*(real[k*8+j]+real[(n-k)*8+j]));
-                qm[2*k*8+j]=-pair*(.5*(imag[k*8+j]-imag[(n-k)*8+j]));
-                pm[(2*k-1)*8+j]=pair*(.5*(imag[k*8+j]+imag[(n-k)*8+j]));
-                pm[2*k*8+j]=-pair*(.5*(real[(n-k)*8+j]-real[k*8+j]));
-            }
-            if(n%2==0)for(size_t j=0;j<width;++j){qm[(n-1)*8+j]=sc*real[(n/2)*8+j];pm[(n-1)*8+j]=sc*imag[(n/2)*8+j];}
+            double* real = parallel_xr.data() + tid * n * 8;
+            double* imag = parallel_xi.data() + tid * n * 8;
+            double* qm = parallel_tmp.data() + tid * 2 * n * 8;
+            double* pm = qm + n * 8;
+            tile_qp_to_modes(first, width, real, imag, qm, pm);
             double masses[8];
-            for(size_t j=0;j<width;++j)masses[j]=c.masses[(first+j)/3];
-            for(size_t k=begin;k<n;++k)for(size_t j=0;j<width;++j){
-                if(mobile!=c.atoms&&!active(first+j))continue;
-                const size_t i=k*8+j;const double m=masses[j],xk=qm[i],pk=pm[i];
-                qm[i]=aa[k]*xk+bb[k]*pk/m;pm[i]=aa[k]*pk-cl[k]*m*xk;
+            for (size_t j = 0; j < width; ++j) masses[j] = c.masses[(first + j) / 3];
+            for (size_t k = begin; k < n; ++k) {
+                for (size_t j = 0; j < width; ++j) {
+                    if (mobile != c.atoms && !active(first + j)) continue;
+                    const size_t i = k * 8 + j;
+                    const double m = masses[j], xk = qm[i], pk = pm[i];
+                    qm[i] = aa[k] * xk + bb[k] * pk / m;
+                    pm[i] = aa[k] * pk - cl[k] * m * xk;
+                }
             }
-            for(size_t j=0;j<width;++j){real[j]=isc*qm[j];imag[j]=isc*pm[j];}
-            for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
-                const double qr=ipair*qm[(2*k-1)*8+j],qi=-ipair*qm[2*k*8+j];
-                const double pr=ipair*pm[(2*k-1)*8+j],pi=-ipair*pm[2*k*8+j];
-                real[k*8+j]=qr-pi;imag[k*8+j]=qi+pr;
-                real[(n-k)*8+j]=qr+pi;imag[(n-k)*8+j]=-qi+pr;
-            }
-            if(n%2==0)for(size_t j=0;j<width;++j){real[(n/2)*8+j]=isc*qm[(n-1)*8+j];imag[(n/2)*8+j]=isc*pm[(n-1)*8+j];}
-            tile_fft(real,imag,width,true);
-            for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){s.q[k*d+first+j]=real[k*8+j]/n;s.p[k*d+first+j]=imag[k*8+j]/n;}
+            tile_modes_to_qp(first, width, real, imag, qm, pm);
         });
         pin();
     }
-    void bzp_drift_and_free_tiles(){
+    void bzp_drift_and_free_tiles() {
         // Exact commutation: BZP cell_drift(dt) acts only on k=0 centroid while
         // free_ring(false,true) acts only on internal modes k>=1. Fuse both
         // into one L1-tiled packed two-real FFT pass with zero global qn/pn traffic.
-        const double x=c.dt*s.cell_p[0]/baro_mass;
-        require(std::abs(x)<50,"unstable BZP cell; reduce timestep");
-        const double sinhc=std::abs(x)<1.e-5?1+x*x/6+x*x*x*x/120:std::sinh(x)/x;
-        const double ep=std::exp(x),em=std::exp(-x),sh=c.dt*sinhc;
-        const size_t n=c.beads;
-        const double sc=std::sqrt(1./n),pair=std::sqrt(2./n);
-        const double isc=std::sqrt(double(n)),ipair=std::sqrt(n/2.);
+        const double x = c.dt * s.cell_p[0] / baro_mass;
+        require(std::abs(x) < 50, "unstable BZP cell; reduce timestep");
+        const double sinhc = std::abs(x) < 1.e-5 ? 1 + x * x / 6 + x * x * x * x / 120 : std::sinh(x) / x;
+        const double ep = std::exp(x), em = std::exp(-x), sh = c.dt * sinhc;
+        const size_t n = c.beads;
         ensure_parallel_scratch();
-        parallel_for((d+7)/8,[&](size_t block){
-            const size_t first=block*8,width=std::min(size_t(8),d-first);
+        parallel_for((d + 7) / 8, [&](size_t block) {
+            const size_t first = block * 8, width = std::min(size_t(8), d - first);
 #ifdef _OPENMP
-            const size_t tid=static_cast<size_t>(omp_get_thread_num());
+            const size_t tid = static_cast<size_t>(omp_get_thread_num());
 #else
-            const size_t tid=0;
+            const size_t tid = 0;
 #endif
-            double* real=parallel_xr.data()+tid*n*8;
-            double* imag=parallel_xi.data()+tid*n*8;
-            double* qm=parallel_tmp.data()+tid*2*n*8;
-            double* pm=qm+n*8;
-            for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){real[k*8+j]=s.q[k*d+first+j];imag[k*8+j]=s.p[k*d+first+j];}
-            tile_fft(real,imag,width,false);
-            for(size_t j=0;j<width;++j){qm[j]=sc*real[j];pm[j]=sc*imag[j];}
-            for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
-                qm[(2*k-1)*8+j]=pair*(.5*(real[k*8+j]+real[(n-k)*8+j]));
-                qm[2*k*8+j]=-pair*(.5*(imag[k*8+j]-imag[(n-k)*8+j]));
-                pm[(2*k-1)*8+j]=pair*(.5*(imag[k*8+j]+imag[(n-k)*8+j]));
-                pm[2*k*8+j]=-pair*(.5*(real[(n-k)*8+j]-real[k*8+j]));
-            }
-            if(n%2==0)for(size_t j=0;j<width;++j){qm[(n-1)*8+j]=sc*real[(n/2)*8+j];pm[(n-1)*8+j]=sc*imag[(n/2)*8+j];}
+            double* real = parallel_xr.data() + tid * n * 8;
+            double* imag = parallel_xi.data() + tid * n * 8;
+            double* qm = parallel_tmp.data() + tid * 2 * n * 8;
+            double* pm = qm + n * 8;
+            tile_qp_to_modes(first, width, real, imag, qm, pm);
             double masses[8];
-            for(size_t j=0;j<width;++j){
-                masses[j]=c.masses[(first+j)/3];
-                const double q0=qm[j],p0=pm[j];
-                qm[j]=ep*q0+sh*p0/masses[j];
-                pm[j]=em*p0;
+            for (size_t j = 0; j < width; ++j) {
+                masses[j] = c.masses[(first + j) / 3];
+                const double q0 = qm[j], p0 = pm[j];
+                qm[j] = ep * q0 + sh * p0 / masses[j];
+                pm[j] = em * p0;
             }
-            for(size_t k=1;k<n;++k)for(size_t j=0;j<width;++j){
-                const size_t i=k*8+j;const double m=masses[j],xk=qm[i],pk=pm[i];
-                qm[i]=a[k]*xk+b[k]*pk/m;pm[i]=a[k]*pk-cc[k]*m*xk;
+            for (size_t k = 1; k < n; ++k) {
+                for (size_t j = 0; j < width; ++j) {
+                    const size_t i = k * 8 + j;
+                    const double m = masses[j], xk = qm[i], pk = pm[i];
+                    qm[i] = a[k] * xk + b[k] * pk / m;
+                    pm[i] = a[k] * pk - cc[k] * m * xk;
+                }
             }
-            for(size_t j=0;j<width;++j){real[j]=isc*qm[j];imag[j]=isc*pm[j];}
-            for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
-                const double qr=ipair*qm[(2*k-1)*8+j],qi=-ipair*qm[2*k*8+j];
-                const double pr=ipair*pm[(2*k-1)*8+j],pi=-ipair*pm[2*k*8+j];
-                real[k*8+j]=qr-pi;imag[k*8+j]=qi+pr;
-                real[(n-k)*8+j]=qr+pi;imag[(n-k)*8+j]=-qi+pr;
-            }
-            if(n%2==0)for(size_t j=0;j<width;++j){real[(n/2)*8+j]=isc*qm[(n-1)*8+j];imag[(n/2)*8+j]=isc*pm[(n-1)*8+j];}
-            tile_fft(real,imag,width,true);
-            for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){s.q[k*d+first+j]=real[k*8+j]/n;s.p[k*d+first+j]=imag[k*8+j]/n;}
+            tile_modes_to_qp(first, width, real, imag, qm, pm);
         });
-        for(double& v:s.cell)v*=ep;
-        require(det(s.cell)>0&&std::isfinite(det(s.cell)),"invalid propagated cell");
+        for (double& v : s.cell) v *= ep;
+        require(det(s.cell) > 0 && std::isfinite(det(s.cell)), "invalid propagated cell");
     }
     Vec fixed_q;
     void refresh(){
         if(c.potential==0){
-            std::fill(s.energy.begin(),s.energy.end(),0.);std::fill(s.force.begin(),s.force.end(),0.);std::fill(s.virial.begin(),s.virial.end(),0.);
+            std::fill(s.energy.begin(),s.energy.end(),0.);
+            std::fill(s.force.begin(),s.force.end(),0.);
+            std::fill(s.virial.begin(),s.virial.end(),0.);
         }else if(c.potential==1){
             const double k=c.parameters[0];
             parallel_for(c.beads,[&](size_t b0){
@@ -641,33 +686,49 @@ private:
             });
         }else{
             double nan=std::numeric_limits<double>::quiet_NaN();
-            std::fill(s.energy.begin(),s.energy.end(),nan);std::fill(s.force.begin(),s.force.end(),nan);std::fill(s.virial.begin(),s.virial.end(),nan);
+            std::fill(s.energy.begin(),s.energy.end(),nan);
+            std::fill(s.force.begin(),s.force.end(),nan);
+            std::fill(s.virial.begin(),s.virial.end(),nan);
             if(c.potential==6){
                 c.python_force(s.q,s.cell,s.energy,s.force,s.virial);
             }else if(c.potential==3){
                 char message[512]{};
                 auto fn=reinterpret_cast<pyrpmd_thermal_evaluate_v1>(c.address);
-                int32_t rc=fn(reinterpret_cast<void*>(c.context),static_cast<int64_t>(c.beads),static_cast<int64_t>(c.atoms),s.q.data(),s.cell.data(),c.pbc.data(),s.energy.data(),s.force.data(),s.virial.data(),message,512);
+                int32_t rc=fn(reinterpret_cast<void*>(c.context),static_cast<int64_t>(c.beads),
+                        static_cast<int64_t>(c.atoms),s.q.data(),s.cell.data(),c.pbc.data(),s.energy.data(),
+                                s.force.data(),s.virial.data(),message,512);
                 message[511]=0;if(rc)throw std::runtime_error(std::string("native thermal PES failed: ")+message);
             }else{
                 std::fill(status.begin(),status.end(),-1);
                 if(c.potential==4){
-                    using F=pyrpmd_rc_v1(*)(pyrpmd_pes_context_v1*,const pyrpmd_pes_input_v1*,pyrpmd_pes_output_v1*,pyrpmd_error_v1*);
-                    pyrpmd_pes_input_v1 in{1,sizeof(pyrpmd_pes_input_v1),1,1,static_cast<int64_t>(c.beads),static_cast<int64_t>(c.atoms),s.q.data(),static_cast<int64_t>(l)};
-                    pyrpmd_pes_output_v1 out{1,sizeof(pyrpmd_pes_output_v1),s.energy.data(),static_cast<int64_t>(c.beads),s.force.data(),static_cast<int64_t>(l),status.data(),static_cast<int64_t>(c.beads),nullptr,0,0};
+                    using F=pyrpmd_rc_v1(*)(pyrpmd_pes_context_v1*,const pyrpmd_pes_input_v1*,pyrpmd_pes_output_v1*,
+                            pyrpmd_error_v1*);
+                    pyrpmd_pes_input_v1 in{
+                        1, sizeof(pyrpmd_pes_input_v1), 1, 1,
+                        static_cast<int64_t>(c.beads), static_cast<int64_t>(c.atoms),
+                        s.q.data(), static_cast<int64_t>(l)};
+                    pyrpmd_pes_output_v1 out{
+                        1, sizeof(pyrpmd_pes_output_v1),
+                        s.energy.data(), static_cast<int64_t>(c.beads),
+                        s.force.data(), static_cast<int64_t>(l),
+                        status.data(), static_cast<int64_t>(c.beads), nullptr, 0, 0};
                     char message[512]{};pyrpmd_error_v1 err{message,512,0};
-                    int32_t rc=reinterpret_cast<F>(c.address)(reinterpret_cast<pyrpmd_pes_context_v1*>(c.context),&in,&out,&err);message[511]=0;
+                    int32_t rc=reinterpret_cast<F>(c.address)(reinterpret_cast<pyrpmd_pes_context_v1*>(c.context),&in,
+                            &out,&err);
+                    message[511]=0;
                     if(rc)throw std::runtime_error(std::string("native C ABI PES failed: ")+message);
                 }else{
                     using F=void(*)(int32_t,const double*,double*,double*,int32_t*);
-                    reinterpret_cast<F>(c.address)(static_cast<int32_t>(c.beads),s.q.data(),s.energy.data(),s.force.data(),status.data());
+                    reinterpret_cast<F>(c.address)(static_cast<int32_t>(c.beads),s.q.data(),s.energy.data(),
+                            s.force.data(),status.data());
                 }
                 for(int32_t rc:status)require(rc==0,"native PES returned a failed bead");
                 // Nonperiodic v1 supplies no virial. This path cannot be used for NPT.
                 std::fill(s.virial.begin(),s.virial.end(),0.);
             }
         }
-        require(finite(s.energy)&&finite(s.force)&&finite(s.virial),"native PES left missing/nonfinite energy, force or virial");
+        require(finite(s.energy)&&finite(s.force)&&finite(s.virial),
+                "native PES left missing/nonfinite energy, force or virial");
         ++s.evaluations;s.force_valid=true;
     }
     void kick(double h){
@@ -678,7 +739,11 @@ private:
         size_t dof=0;double k=0;
         if(c.philox&&l>=omp_cutoff){
             dof=3*mobile*((end-begin)/d);
-            k=fixed_sum(end-begin,[&](size_t offset){const size_t i=begin+offset;return active(i%d)?p[i]*p[i]/(2*c.masses[(i%d)/3]):0.;});
+            k=fixed_sum(end-begin,
+                    [&](size_t offset) {
+                        const size_t i=begin+offset;
+                        return active(i%d)?p[i]*p[i]/(2*c.masses[(i%d)/3]):0.;
+                    });
         }else for(size_t i=begin;i<end;++i)if(active(i%d)){++dof;k+=p[i]*p[i]/(2*c.masses[(i%d)/3]);}
         if(!dof)return;
         const auto epoch=begin_random();
@@ -686,7 +751,9 @@ private:
             // Exact zero-energy limit of the CIR kinetic-energy transition:
             // K' = theta*(1-exp(-h/tau))*chi_square(dof)/2, not a full redraw.
             double variance=theta*(-std::expm1(-h/c.tau));
-            for(size_t i=begin;i<end;++i)if(active(i%d))p[i]=std::sqrt(c.masses[(i%d)/3]*variance)*random_normal(epoch,i/d,i%d,3);
+            for(size_t i=begin;i<end;++i) {
+                if(active(i%d)) p[i]=std::sqrt(c.masses[(i%d)/3]*variance)*random_normal(epoch,i/d,i%d,3);
+            }
             return;
         }
         double decay=std::exp(-h/c.tau),one=-std::expm1(-h/c.tau),r=random_normal(epoch,0,0,3);
@@ -713,7 +780,8 @@ private:
             }
         });
         // Keep this legacy expression: extracting the scale changes FMA rounding.
-        else for(size_t i=begin;i<end;++i)if(active(i%d))p[i]=decay*p[i]+amplitude*std::sqrt(theta*c.masses[(i%d)/3])*g();
+        else for(size_t i=begin;i<end;++i)if(active(i%d))p[i]=decay*p[i]
+                +amplitude*std::sqrt(theta*c.masses[(i%d)/3])*g();
     }
     // Global Nose--Hoover chain, in the same bead Hamiltonian convention as
     // the public Python thermostat: kT_P=P/beta and 3*P*N_mobile freedoms.
@@ -754,7 +822,10 @@ private:
         if(kind==Thermostat::Andersen){
             if(s.step%c.interval==0){
                 const auto epoch=begin_random();
-                if(c.philox)parallel_for(l,[&](size_t i){if(active(i%d))p[i]=std::sqrt(theta*c.masses[(i%d)/3])*random_normal(epoch,i/d,i%d,2);});
+                if(c.philox)parallel_for(l,
+                        [&](size_t i) {
+                            if(active(i%d)) p[i]=std::sqrt(theta*c.masses[(i%d)/3])*random_normal(epoch,i/d,i%d,2);
+                        });
                 else for(size_t i=0;i<l;++i)if(active(i%d))p[i]=std::sqrt(theta*c.masses[(i%d)/3])*g();
             }
         }else if(kind==Thermostat::NHC)nhc_bath(p,h);
@@ -766,13 +837,25 @@ private:
             const auto epoch=begin_random();
             if(c.philox)parallel_for(c.atoms*c.beads,[&](size_t atom_index){size_t i=atom_index*3;if(active(i%d)){
                 double old[3]{p[i],p[i+1],p[i+2]},old2=0,new2=0;
-                for(int j=0;j<3;++j){old2+=old[j]*old[j];p[i+j]=decay*old[j]+amp*std::sqrt(theta*c.masses[(i%d)/3])*random_normal(epoch,i/d,i%d,5,j);new2+=p[i+j]*p[i+j];}
-                if(old2>std::numeric_limits<double>::min()){double r=std::sqrt(new2/old2);for(int j=0;j<3;++j)p[i+j]=old[j]*r;}
+                for(int j=0;j<3;++j){
+                    old2+=old[j]*old[j];
+                    p[i+j]=decay*old[j]+amp*std::sqrt(theta*c.masses[(i%d)/3])*random_normal(epoch,i/d,i%d,5,j);
+                    new2+=p[i+j]*p[i+j];
+                }
+                if(old2>std::numeric_limits<double>::min()){
+                    double r=std::sqrt(new2/old2);for(int j=0;j<3;++j)p[i+j]=old[j]*r;
+                }
             }});
             else for(size_t i=0;i<l;i+=3)if(active(i%d)){
                 double old[3]{p[i],p[i+1],p[i+2]},old2=0,new2=0;
-                for(int j=0;j<3;++j){old2+=old[j]*old[j];p[i+j]=decay*old[j]+amp*std::sqrt(theta*c.masses[(i%d)/3])*g();new2+=p[i+j]*p[i+j];}
-                if(old2>std::numeric_limits<double>::min()){double r=std::sqrt(new2/old2);for(int j=0;j<3;++j)p[i+j]=old[j]*r;}
+                for(int j=0;j<3;++j){
+                    old2+=old[j]*old[j];
+                    p[i+j]=decay*old[j]+amp*std::sqrt(theta*c.masses[(i%d)/3])*g();
+                    new2+=p[i+j]*p[i+j];
+                }
+                if(old2>std::numeric_limits<double>::min()){
+                    double r=std::sqrt(new2/old2);for(int j=0;j<3;++j)p[i+j]=old[j]*r;
+                }
             }
         }else if(gle()){
             size_t n=c.gle_size;
@@ -780,11 +863,15 @@ private:
             if(c.philox)parallel_for(l,[&](size_t i){if(active(i%d)){
                 size_t mode=nm?i/d:0;
                 if(kind==Thermostat::NMGLEG&&mode==0)return;
-                double local_y[64],local_z[64],local_noise[64];
+                double local_y[64]{},local_z[64]{},local_noise[64]{};
                 size_t offset=mode*n*n;double scale=std::sqrt(theta*c.masses[(i%d)/3]);
                 local_y[0]=p[i]/scale;for(size_t j=1;j<n;++j)local_y[j]=s.aux[i*(n-1)+j-1];
                 for(size_t j=0;j<n;++j)local_noise[j]=random_normal(epoch,i/d,i%d,4,static_cast<uint32_t>(j));
-                for(size_t j=0;j<n;++j){local_z[j]=0;for(size_t k=0;k<n;++k)local_z[j]+=c.gle_T[offset+j*n+k]*local_y[k]+c.gle_S[offset+j*n+k]*local_noise[k];}
+                for(size_t j=0;j<n;++j){
+                    local_z[j]=0;
+                    for(size_t k=0;k<n;++k)local_z[j]+=c.gle_T[offset+j*n+k]*local_y[k]+c.gle_S[offset+j*n
+                            +k]*local_noise[k];
+                }
                 p[i]=scale*local_z[0];for(size_t j=1;j<n;++j)s.aux[i*(n-1)+j-1]=local_z[j];
             }});
             else for(size_t i=0;i<l;++i)if(active(i%d)){
@@ -793,7 +880,9 @@ private:
                 size_t offset=mode*n*n;double scale=std::sqrt(theta*c.masses[(i%d)/3]);
                 y[0]=p[i]/scale;for(size_t j=1;j<n;++j)y[j]=s.aux[i*(n-1)+j-1];
                 for(size_t j=0;j<n;++j)noise[j]=random_normal(epoch,i/d,i%d,4,static_cast<uint32_t>(j));
-                for(size_t j=0;j<n;++j){z[j]=0;for(size_t k=0;k<n;++k)z[j]+=c.gle_T[offset+j*n+k]*y[k]+c.gle_S[offset+j*n+k]*noise[k];}
+                for(size_t j=0;j<n;++j){
+                    z[j]=0;for(size_t k=0;k<n;++k)z[j]+=c.gle_T[offset+j*n+k]*y[k]+c.gle_S[offset+j*n+k]*noise[k];
+                }
                 p[i]=scale*z[0];for(size_t j=1;j<n;++j)s.aux[i*(n-1)+j-1]=z[j];
             }
             if(kind==Thermostat::NMGLEG)svr(p,0,d,h);
@@ -836,7 +925,8 @@ private:
         if(c.philox){
             const auto epoch=begin_random();
             if(c.barostat==Barostat::BZP)s.cell_p[0]=decay*s.cell_p[0]+amp*random_normal(epoch,0,0,6);
-            else for(int i=0;i<9;++i)if(c.cell_mask[i])s.cell_p[i]=decay*s.cell_p[i]+amp*random_normal(epoch,0,static_cast<size_t>(i),6);
+            else for(int i=0;i<9;++i)if(c.cell_mask[i])s.cell_p[i]=decay*s.cell_p[i]+amp*random_normal(epoch,0,
+                    static_cast<size_t>(i),6);
         }else{
             if(c.barostat==Barostat::BZP)s.cell_p[0]=decay*s.cell_p[0]+amp*g();
             else for(int i=0;i<9;++i)if(c.cell_mask[i])s.cell_p[i]=decay*s.cell_p[i]+amp*g();
@@ -846,15 +936,24 @@ private:
         if(c.barostat==Barostat::None||c.barostat==Barostat::SCR){kick(h);return;}
         Mat v=stress_volume();double vol=det(s.cell);
         if(c.barostat==Barostat::BZP){
-            double a0=0,a1=0;for(size_t j=0;j<d;++j){double f=centroid_f[j];a0+=centroid_p[j]*f/c.masses[j/3];a1+=f*f/c.masses[j/3];}
+            double a0=0,a1=0;
+            for(size_t j=0;j<d;++j){double f=centroid_f[j];a0+=centroid_p[j]*f/c.masses[j/3];a1+=f*f/c.masses[j/3];}
             s.cell_p[0]+=h*(v[0]+v[4]+v[8]-3*c.beads*c.pressure*vol+3*theta)+c.beads*h*h*(a0+h*a1/3.);
         }else{
             Mat external{};
             if(c.barostat==Barostat::MTK){external[0]=external[4]=external[8]=c.pressure*vol;}
-            else {Mat strain=product(transpose(s.cell),reference_inverse);external=product(product(strain,c.external_stress),transpose(strain));for(double& x:external)x*=reference_volume;}
+            else {
+                Mat strain=product(transpose(s.cell),reference_inverse);
+                external=product(product(strain,c.external_stress),transpose(strain));
+                for(double& x:external)x*=reference_volume;
+            }
             for(int i=0;i<3;++i)for(int j=i;j<3;++j)if(c.cell_mask[3*i+j]){
                 double count=0;if(i==j)for(int k=i;k<3;++k)count+=c.cell_mask[3*i+k];
-                double a0=0,a1=0;for(size_t atom=0;atom<c.atoms;++atom){a0+=centroid_f[3*atom+i]*centroid_p[3*atom+j]/c.masses[atom];a1+=centroid_f[3*atom+i]*centroid_f[3*atom+j]/c.masses[atom];}
+                double a0=0,a1=0;
+                for(size_t atom=0;atom<c.atoms;++atom){
+                    a0+=centroid_f[3*atom+i]*centroid_p[3*atom+j]/c.masses[atom];
+                    a1+=centroid_f[3*atom+i]*centroid_f[3*atom+j]/c.masses[atom];
+                }
                 s.cell_p[3*i+j]+=h*(v[3*i+j]-c.beads*external[3*i+j]+theta*count)+c.beads*h*h*(a0+h*a1/3.);
             }
         }
@@ -871,10 +970,18 @@ private:
             Mat v=s.cell_p;for(double& x:v)x*=h/baro_mass;matrix_functions(v,ep,em,sh);for(double& x:sh)x*=h;
         }
         parallel_for(c.atoms,[&](size_t atom){double dq[3]{},dp[3]{};
-            for(int i=0;i<3;++i){for(int j=0;j<3;++j){dq[i]+=ep[3*i+j]*centroid_q[3*atom+j]+sh[3*i+j]*centroid_p[3*atom+j]/c.masses[atom];dp[i]+=em[3*i+j]*centroid_p[3*atom+j];}dq[i]-=centroid_q[3*atom+i];dp[i]-=centroid_p[3*atom+i];}
+            for(int i=0;i<3;++i){
+                for(int j=0;j<3;++j) {
+                    dq[i]+=ep[3*i+j]*centroid_q[3*atom+j]+sh[3*i+j]*centroid_p[3*atom+j]/c.masses[atom];
+                    dp[i]+=em[3*i+j]*centroid_p[3*atom+j];
+                }
+                dq[i]-=centroid_q[3*atom+i];
+                dp[i]-=centroid_p[3*atom+i];
+            }
             for(size_t k=0;k<c.beads;++k)for(int i=0;i<3;++i){s.q[k*d+3*atom+i]+=dq[i];s.p[k*d+3*atom+i]+=dp[i];}
         });
-        s.cell=product(s.cell,transpose(ep));require(det(s.cell)>0&&std::isfinite(det(s.cell)),"invalid propagated cell");
+        s.cell=product(s.cell,transpose(ep));
+        require(det(s.cell)>0&&std::isfinite(det(s.cell)),"invalid propagated cell");
     }
     void scr_drift(){
         // Bernetti--Bussi sqrt(V) Euler proposal, with symmetric drift/rescale.
@@ -928,11 +1035,14 @@ private:
             // redundant evaluations whenever x == 0; the default coupled-kick BZP map
             // merges B_V+B_q into coupled_kick for 1 PES/step.
             baro_bath(.5*c.dt);piston_kick(.5*c.dt);centroid_dilate(.5*c.dt,true);
-            if(!s.force_valid)refresh();kick(.5*c.dt);
+            if (!s.force_valid) refresh();
+            kick(.5 * c.dt);
             if(c.fuse_modes)free_bath_free();
             else {free_ring(true);bath(c.dt);free_ring(true);}
             refresh();kick(.5*c.dt);centroid_dilate(.5*c.dt);
-            if(!s.force_valid)refresh();piston_kick(.5*c.dt);baro_bath(.5*c.dt);
+            if (!s.force_valid) refresh();
+            piston_kick(.5 * c.dt);
+            baro_bath(.5 * c.dt);
         }else if(c.barostat==Barostat::None&&c.thermostat==Thermostat::NHC){
             // Preserve the established symmetric O-B-C-B-O chain splitting.
             bath(.5*c.dt);kick(.5*c.dt);free_ring(false);
@@ -1014,7 +1124,8 @@ private:
                 }
             }
             const size_t width=moments?2*d+c.atoms:d;
-            for(size_t i=0;i<width;++i)require(std::isfinite(cq[i]),"nonfinite centroid observation; check trajectory moments");
+            for(size_t i=0;i<width;++i)require(std::isfinite(cq[i]),
+                    "nonfinite centroid observation; check trajectory moments");
         }
     }
     // The common propagation API observes only explicitly selected quantities.
@@ -1074,11 +1185,63 @@ private:
                 const double delta=s.q[k*d+j]-centroid_q[j];
                 cq[2*d+j/3]+=delta*delta/c.beads;
             }
-            for(size_t atom=0;atom<c.atoms;++atom)require(std::isfinite(cq[2*d+atom]),"nonfinite ring radius diagnostics");
+            for(size_t atom=0;atom<c.atoms;++atom)require(std::isfinite(cq[2*d+atom]),
+                    "nonfinite ring radius diagnostics");
         }
     }
 public:
-    Engine(Config config,Vec q,Vec p,Mat cell):c(std::move(config)),d(3*c.atoms),l(d*c.beads),mobile(c.atoms),theta(c.beads/c.beta),baro_mass((c.barostat==Barostat::BZP?3.:1.)*c.atoms*theta*c.baro_tau*c.baro_tau),fft(c.beads),qn(l),pn(l),centroid_q(d),centroid_p(d),centroid_f(d),omega(c.beads),a(c.beads),b(c.beads),cc(c.beads),ah(c.beads),bh(c.beads),ch(c.beads),y(c.gle_size),z(c.gle_size),noise(c.gle_size),status(c.beads),reference_inverse(inverse(transpose(c.reference_cell))),reference_volume(det(c.reference_cell)),fixed_q(d){
+    Engine(Config config, Vec q, Vec p, Mat cell)
+        : Engine(ValidatedTag{}, prevalidate(std::move(config)),
+                 std::move(q), std::move(p), cell) {}
+private:
+    struct ValidatedTag {};
+    static Config prevalidate(Config cfg) {
+        require(cfg.threads > 0, "threads must be positive");
+#ifndef _OPENMP
+        require(cfg.threads == 1, "threads>1 requires the compiled OpenMP kernel");
+#endif
+        require(cfg.atoms > 0 && cfg.beads > 0
+                    && cfg.masses.size() == cfg.atoms && cfg.fixed.size() == cfg.atoms,
+                "invalid dimensions");
+        require(cfg.atoms <= std::numeric_limits<size_t>::max() / 3, "atom dimension overflow");
+        const size_t dims = 3 * cfg.atoms;
+        require(cfg.beads <= std::numeric_limits<size_t>::max() / dims, "state size overflow");
+        require(cfg.beta > 0 && cfg.dt > 0
+                    && std::isfinite(cfg.beta) && std::isfinite(cfg.dt),
+                "beta and dt must be positive and finite");
+        const double th = static_cast<double>(cfg.beads) / cfg.beta;
+        require(std::isfinite(th), "nonfinite bead temperature");
+        require(cfg.gle_size <= 64, "GLE dimension exceeds 64");
+        inverse(transpose(cfg.reference_cell));
+        return cfg;
+    }
+    Engine(ValidatedTag, Config config, Vec q, Vec p, Mat cell)
+        : c(std::move(config)),
+          d(3 * c.atoms),
+          l(d * c.beads),
+          mobile(c.atoms),
+          theta(c.beads / c.beta),
+          baro_mass((c.barostat == Barostat::BZP ? 3. : 1.) * c.atoms * theta * c.baro_tau * c.baro_tau),
+          fft(static_cast<std::ptrdiff_t>(c.beads)),
+          qn(l),
+          pn(l),
+          centroid_q(d),
+          centroid_p(d),
+          centroid_f(d),
+          omega(c.beads),
+          a(c.beads),
+          b(c.beads),
+          cc(c.beads),
+          ah(c.beads),
+          bh(c.beads),
+          ch(c.beads),
+          y(c.gle_size),
+          z(c.gle_size),
+          noise(c.gle_size),
+          status(c.beads),
+          reference_inverse(inverse(transpose(c.reference_cell))),
+          reference_volume(det(c.reference_cell)),
+          fixed_q(d) {
         require(c.threads>0,"threads must be positive");
 #ifndef _OPENMP
         require(c.threads==1,"threads>1 requires the compiled OpenMP kernel");
@@ -1087,7 +1250,8 @@ public:
         if(c.philox)require(c.beads<=UINT32_MAX&&d<=UINT32_MAX,"Philox index exceeds uint32");
         require(c.beta>0&&c.dt>0&&std::isfinite(c.beta)&&std::isfinite(c.dt),"beta and dt must be positive and finite");
         require(c.interval>0&&c.tau>0&&c.gamma>=0&&c.gamma0>=0&&c.pile_scale>=0,"invalid thermostat parameters");
-        require(std::isfinite(theta)&&std::isfinite(c.tau)&&std::isfinite(c.gamma)&&std::isfinite(c.gamma0)&&std::isfinite(c.pile_scale),"nonfinite thermostat parameters");
+        require(std::isfinite(theta)&&std::isfinite(c.tau)&&std::isfinite(c.gamma)&&std::isfinite(c.gamma0)
+                &&std::isfinite(c.pile_scale),"nonfinite thermostat parameters");
         for(double m:c.masses)require(m>0&&std::isfinite(m),"invalid mass");
         require(q.size()==l&&p.size()==l&&finite(q)&&finite(p),"invalid q/p arrays");
         require(c.potential>=0&&c.potential<=6,"unsupported potential");
@@ -1095,8 +1259,10 @@ public:
         if(c.potential>=3&&c.potential<=5)require(c.address!=0,"missing native PES address");
         if(c.potential==5)require(c.beads<=INT32_MAX,"Fortran bead count exceeds int32");
         if(c.potential>=4&&c.potential<=5)require(!c.has_cell,"molecular C ABI/Fortran v1 cannot accept a cell");
-        if(c.potential==1)require(c.parameters.size()>=1&&c.parameters[0]>=0&&finite(c.parameters)&&!c.has_cell,"harmonic model is nonperiodic");
-        if(c.potential==2)require((c.parameters.size()==3||c.parameters.size()==16)&&finite(c.parameters)&&c.has_cell,"cosine model requires a cell and three heights");
+        if(c.potential==1)require(c.parameters.size()>=1&&c.parameters[0]>=0&&finite(c.parameters)&&!c.has_cell,
+                "harmonic model is nonperiodic");
+        if(c.potential==2)require((c.parameters.size()==3||c.parameters.size()==16)&&finite(c.parameters)&&c.has_cell,
+                "cosine model requires a cell and three heights");
         for(int32_t pbc:c.pbc)require(pbc==0||pbc==1,"invalid PBC flag");
         if(c.has_cell){inverse(cell);for(double x:cell)require(std::isfinite(x),"nonfinite cell");}
         for(size_t atom=0;atom<c.atoms;++atom)if(c.fixed[atom])--mobile;
@@ -1104,21 +1270,27 @@ public:
         if(c.middle_npt)require(c.barostat==Barostat::BZP&&c.thermostat==Thermostat::PileL,
                                "middle NPT requires isotropic BZP and PILE-L");
         if(c.barostat!=Barostat::None){
-            require(c.has_cell&&c.pbc==std::array<int32_t,3>{1,1,1}&&mobile==c.atoms,"NPT requires 3D PBC and all atoms mobile");
-            require(c.baro_tau>0&&c.baro_gamma>=0&&std::isfinite(baro_mass)&&baro_mass>0&&std::isfinite(c.baro_gamma)&&std::isfinite(c.pressure),"invalid barostat parameters");
+            require(c.has_cell&&c.pbc==std::array<int32_t,3>{1,1,1}&&mobile==c.atoms,
+                    "NPT requires 3D PBC and all atoms mobile");
+            require(c.baro_tau>0&&c.baro_gamma>=0&&std::isfinite(baro_mass)&&baro_mass>0&&std::isfinite(c.baro_gamma)
+                    &&std::isfinite(c.pressure),"invalid barostat parameters");
             require(c.thermostat!=Thermostat::TRPMD,"TRPMD NPT is unsupported; use equilibrium PIMD");
             if(c.thermostat==Thermostat::Piglet)require(c.barostat==Barostat::BZP,"PIGLET NPT requires isotropic BZP");
-            if(c.barostat==Barostat::SCR)require(c.beads==1&&c.compressibility>0&&std::isfinite(c.compressibility),"SCR requires P=1 and positive compressibility");
+            if(c.barostat==Barostat::SCR)require(c.beads==1&&c.compressibility>0&&std::isfinite(c.compressibility),
+                    "SCR requires P=1 and positive compressibility");
             if(c.barostat==Barostat::MTK||c.barostat==Barostat::RGB){
-                require(cell[0]>0&&cell[4]>0&&cell[8]>0&&cell[1]==0&&cell[2]==0&&cell[5]==0,"flexible cell requires lower-triangular ROW lattice vectors with positive diagonal");
+                require(cell[0]>0&&cell[4]>0&&cell[8]>0&&cell[1]==0&&cell[2]==0&&cell[5]==0,
+                        "flexible cell requires lower-triangular ROW lattice vectors with positive diagonal");
                 require(c.cell_mask[3]==0&&c.cell_mask[6]==0&&c.cell_mask[7]==0,"cell mask must be upper triangular");
-                require(std::any_of(c.cell_mask.begin(),c.cell_mask.end(),[](uint8_t x){return x!=0;}),"empty cell mask");
+                require(std::any_of(c.cell_mask.begin(),c.cell_mask.end(),[](uint8_t x){return x!=0;}),
+                        "empty cell mask");
             }
         }
         if(gle()){
             size_t n=c.gle_size,blocks=normal_thermostat()?c.beads:1;
             require(n>0&&n<=64,"GLE dimension must be 1..64");
-            require(c.gle_T.size()==blocks*n*n&&c.gle_S.size()==blocks*n*n&&c.gle_Croot.size()==blocks*n*n,"GLE matrix dimensions differ");
+            require(c.gle_T.size()==blocks*n*n&&c.gle_S.size()==blocks*n*n&&c.gle_Croot.size()==blocks*n*n,
+                    "GLE matrix dimensions differ");
             require(finite(c.gle_T)&&finite(c.gle_S)&&finite(c.gle_Croot),"nonfinite GLE matrices");
             require(l<=std::numeric_limits<size_t>::max()/n,"GLE state size overflow");
             if(c.thermostat==Thermostat::Piglet&&c.barostat!=Barostat::None){
@@ -1127,29 +1299,52 @@ public:
                 for(size_t i=0;i<n;++i){
                     double covariance=0;
                     for(size_t j=0;j<n;++j)covariance+=c.gle_Croot[j]*c.gle_Croot[i*n+j];
-                    require(std::abs(covariance-(i==0?1.:0.))<1.e-9,"PIGLET NPT requires canonical centroid covariance");
+                    require(std::abs(covariance-(i==0?1.:0.))<1.e-9,
+                            "PIGLET NPT requires canonical centroid covariance");
                 }
             }
         }
         s.q=std::move(q);s.p=std::move(p);s.cell=cell;s.rng.seed(c.seed);s.rng_seed=c.seed;
         s.energy.resize(c.beads);s.force.resize(l);s.virial.resize(9*c.beads);
-        if(!c.philox&&fft.radix2&&c.beads>=8&&d>=24&&(c.thermostat==Thermostat::PileL||c.thermostat==Thermostat::TRPMD))pile_noise.resize(l);
+        if(!c.philox&&fft.radix2&&c.beads>=8&&d>=24
+                &&(c.thermostat==Thermostat::PileL||c.thermostat==Thermostat::TRPMD))pile_noise.resize(l);
         if(gle())s.aux.assign(l*(c.gle_size-1),0.);
         if(c.thermostat==Thermostat::NHC){
-            require(c.nhc_length>0&&c.nhc_length<=64&&c.nhc_substeps>0&&c.nhc_substeps<=100000,"invalid NHC chain length/substeps");
+            require(c.nhc_length>0&&c.nhc_length<=64&&c.nhc_substeps>0&&c.nhc_substeps<=100000,
+                    "invalid NHC chain length/substeps");
             nhc_mass.assign(c.nhc_length,theta*c.tau*c.tau);
             nhc_mass[0]*=3.*c.beads*mobile;
-            require(finite(nhc_mass)&&std::all_of(nhc_mass.begin(),nhc_mass.end(),[](double x){return x>0;}),"invalid NHC bath masses");
+            require(finite(nhc_mass)&&std::all_of(nhc_mass.begin(),nhc_mass.end(),[](double x){return x>0;}),
+                    "invalid NHC bath masses");
             s.aux.assign(2*c.nhc_length,0.);
         }
         std::copy(s.q.begin(),s.q.begin()+d,fixed_q.begin());
-        for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j)if(!active(j))require(s.q[k*d+j]==fixed_q[j]&&s.p[k*d+j]==0,"fixed rings must be coincident with zero momenta");
+        for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j)if(!active(j))require(s.q[k*d+j]==fixed_q[j]
+                &&s.p[k*d+j]==0,"fixed rings must be coincident with zero momenta");
         double pi=std::acos(-1.);omega[0]=0;
         for(size_t k=1;k<=(c.beads-1)/2;++k)omega[2*k-1]=omega[2*k]=2*c.beads/c.beta*std::sin(pi*k/c.beads);
         if(c.beads%2==0)omega.back()=2*c.beads/c.beta;
         for(size_t k=0;k<c.beads;++k){double w=omega[k],t=.5*c.dt*w;
-            if(c.cayley){double den=1+t*t,root=std::sqrt(den);a[k]=(1-t*t)/den;b[k]=c.dt/den;cc[k]=c.dt*w*w/den;ah[k]=1/root;bh[k]=.5*c.dt/root;ch[k]=.5*c.dt*w*w/root;}
-            else{a[k]=std::cos(2*t);b[k]=w==0?c.dt:std::sin(2*t)/w;cc[k]=w*std::sin(2*t);ah[k]=std::cos(t);bh[k]=w==0?.5*c.dt:std::sin(t)/w;ch[k]=w*std::sin(t);}
+            if(c.cayley){
+                double den=1+t*t,root=std::sqrt(den);
+                a[k]=(1-t*t)/den;
+                b[k]=c.dt/den;
+                cc[k]=c.dt*w*w/den;
+                ah[k]=1/root;
+                bh[k]=.5*c.dt/root;
+                ch[k]=.5*c.dt*w*w/root;
+            }
+            else{
+                a[k]=std::cos(2*t);
+                b[k]=w==0?c.dt:std::sin(2*t)/w;
+                cc[k]=w*std::sin(2*t);
+                ah[k]=std::cos(t);
+                bh[k]=w==0?.5*c.dt:std::sin(t)/w;
+                ch[k]=w*std::sin(t);
+            }
+            require(std::isfinite(w) && std::isfinite(a[k]) && std::isfinite(b[k]) && std::isfinite(cc[k])
+                        && std::isfinite(ah[k]) && std::isfinite(bh[k]) && std::isfinite(ch[k]),
+                    "nonfinite normal-mode propagator coefficients");
         }
         if(fft.radix2&&c.beads>=8&&d>=24&&(c.thermostat==Thermostat::PileL||c.thermostat==Thermostat::TRPMD)){
             pile_decay.resize(c.beads);pile_amplitude.resize(c.beads);
@@ -1168,15 +1363,18 @@ public:
             if(gle()){
                 bool nm=normal_thermostat();Vec& p0=nm?pn:s.p;size_t n=c.gle_size;
                 for(size_t i=0;i<l;++i)if(active(i%d)){
-                    size_t offset=(nm?i/d:0)*n*n;for(size_t j=0;j<n;++j)noise[j]=random_normal(epoch,i/d,i%d,1,static_cast<uint32_t>(j));
+                    size_t offset=(nm?i/d:0)*n*n;
+                    for(size_t j=0;j<n;++j)noise[j]=random_normal(epoch,i/d,i%d,1,static_cast<uint32_t>(j));
                     for(size_t j=0;j<n;++j){z[j]=0;for(size_t k=0;k<n;++k)z[j]+=c.gle_Croot[offset+j*n+k]*noise[k];}
                     p0[i]=std::sqrt(theta*c.masses[(i%d)/3])*z[0];for(size_t j=1;j<n;++j)s.aux[i*(n-1)+j-1]=z[j];
                 }
                 if(nm)from_modes(pn,s.p);
-            }else for(size_t i=0;i<l;++i)if(active(i%d))s.p[i]=std::sqrt(theta*c.masses[(i%d)/3])*random_normal(epoch,i/d,i%d,1);
+            }else for(size_t i=0;i<l;++i)if(active(i%d))s.p[i]=std::sqrt(theta*c.masses[(i%d)/3])*random_normal(epoch,
+                    i/d,i%d,1);
         }
         refresh();
     }
+public:
     void set_state(Vec q,Vec p,uint64_t step){
         require(q.size()==l&&p.size()==l&&finite(q)&&finite(p),"invalid external q/p arrays");
         require(std::isfinite(static_cast<double>(step)*c.dt),"external state time overflow");
@@ -1194,11 +1392,16 @@ public:
                 &&c.gle_T==o.gle_T&&c.gle_S==o.gle_S&&c.gle_Croot==o.gle_Croot
                 &&c.nhc_length==o.nhc_length&&c.nhc_substeps==o.nhc_substeps,
                 "thermostat state transfer parameters differ");
-        for(size_t j=0;j<d;++j)if(!active(j))require(fixed_q[j]==other.fixed_q[j],"thermostat state transfer changes fixed positions");
+        for(size_t j=0;j<d;++j)if(!active(j))require(fixed_q[j]==other.fixed_q[j],
+                "thermostat state transfer changes fixed positions");
         require(s.aux.size()==other.s.aux.size(),"thermostat state transfer shape mismatch");
         // Allocate before mutating; RNG and distribution assignment are values.
         Vec aux=other.s.aux;
-        s.aux.swap(aux);s.rng=other.s.rng;s.gaussian=other.s.gaussian;s.rng_counter=other.s.rng_counter;s.rng_seed=other.s.rng_seed;
+        s.aux.swap(aux);
+        s.rng=other.s.rng;
+        s.gaussian=other.s.gaussian;
+        s.rng_counter=other.s.rng_counter;
+        s.rng_seed=other.s.rng_seed;
         if(has_step)s.step=step;
     }
     Vec apply_thermostat(Vec q,Vec p,double dt,bool has_step=false,uint64_t step=0){
@@ -1219,24 +1422,29 @@ public:
             return s.p;
         }catch(...){s=std::move(before);throw;}
     }
-    Output run(uint64_t steps,uint64_t stride,bool centroids,const std::string& path="",bool moments=false,uint64_t sample_start=0,bool keep_prefix=false,const CommonObservations* common=nullptr){
+    Output run(uint64_t steps,uint64_t stride,bool centroids,const std::string& path="",bool moments=false,
+            uint64_t sample_start=0,bool keep_prefix=false,const CommonObservations* common=nullptr){
         require(!moments||centroids,"record_moments requires centroid records");
         require(!keep_prefix||path.empty(),"valid-prefix propagation requires in-memory observations");
         if(common){
-            require(path.empty()&&stride==1&&sample_start==0,"common observations require in-memory records and a relative mask");
+            require(path.empty()&&stride==1&&sample_start==0,
+                    "common observations require in-memory records and a relative mask");
             if(common->positions_only)
-                require(!moments&&!common->energy_parts&&!common->ring_radii,"position-only observations cannot request momentum/diagnostic records");
+                require(!moments&&!common->energy_parts&&!common->ring_radii,
+                        "position-only observations cannot request momentum/diagnostic records");
             else require(centroids&&moments,"common observations require centroid/momentum records");
             require(common->mask.size()==steps,"observation mask length must equal steps");
             for(uint8_t observed:common->mask)require(observed<=1,"observation mask must be binary");
         }
         const size_t width=moments?2*d+c.atoms:d;
-        require(width<=static_cast<size_t>(std::numeric_limits<std::streamsize>::max())/sizeof(double),"record width overflow");
+        require(width<=static_cast<size_t>(std::numeric_limits<std::streamsize>::max())/sizeof(double),
+                "record width overflow");
         require(stride>0,"stride must be positive");require(steps<=UINT64_MAX-s.step,"step counter overflow");
         require(std::isfinite(static_cast<double>(s.step+steps)*c.dt),"trajectory time overflow");
         // Absolute observation clock. Splitting a run never inserts extra frames.
         auto observations=[&](uint64_t step){return step>sample_start?(step-sample_start)/stride:uint64_t(0);};
-        uint64_t count=common?std::accumulate(common->mask.begin(),common->mask.end(),uint64_t(0)):observations(s.step+steps)-observations(s.step);
+        uint64_t count=common?std::accumulate(common->mask.begin(),common->mask.end(),
+                uint64_t(0)):observations(s.step+steps)-observations(s.step);
         require(count<=std::numeric_limits<size_t>::max()/ncolumns,"output size overflow");
         if(centroids)require(count<=std::numeric_limits<size_t>::max()/width,"centroid output size overflow");
         Output out;out.frames=static_cast<size_t>(count);
@@ -1256,12 +1464,16 @@ public:
 #endif
             const uint16_t endian=1;
             // NPY v1 header; records are native-endian IEEE binary64.
-            std::string header="{'descr': '"+std::string(*reinterpret_cast<const uint8_t*>(&endian)?"<f8":">f8")+"', 'fortran_order': False, 'shape': ("+std::to_string(count)+", "+std::to_string(ncolumns+(centroids?width:0))+"), }";
+            std::string header="{'descr': '"+std::string(*reinterpret_cast<const uint8_t*>(&endian)?"<f8":">f8")
+                    +"', 'fortran_order': False, 'shape': ("+std::to_string(count)+", "
+                            +std::to_string(ncolumns+(centroids?width:0))+"), }";
             while((10+header.size()+1)%64)header+=' ';
             header+='\n';require(header.size()<65536,"NPY header too large");
             const char magic[8]={char(0x93),'N','U','M','P','Y',1,0};
             char length[2]={static_cast<char>(header.size()&255),static_cast<char>((header.size()>>8)&255)};
-            stream.write(magic,8);stream.write(length,2);stream.write(header.data(),static_cast<std::streamsize>(header.size()));
+            stream.write(magic,8);
+            stream.write(length,2);
+            stream.write(header.data(),static_cast<std::streamsize>(header.size()));
         }
         State before=s,accepted;
         try{
@@ -1272,11 +1484,20 @@ public:
                     if(common&&common->check_energy&&k==0)nuclear_energy();
                     one_step();
                     const bool observed=common?common->mask[k]!=0:s.step>sample_start&&(s.step-sample_start)%stride==0;
-                    if(common&&common->check_energy&&!(observed&&(common->record_energy||common->energy_parts)))nuclear_energy();
+                    if(common&&common->check_energy
+                            &&!(observed&&(common->record_energy||common->energy_parts)))nuclear_energy();
                     if(observed){
-                        if(common)observe_common(out.samples.data()+frame*ncolumns,centroids?out.centroids.data()+frame*width:nullptr,common->energy_parts?out.energy_parts.data()+frame*4:nullptr,*common);
-                        else if(path.empty())observe(out.samples.data()+frame*ncolumns,centroids?out.centroids.data()+frame*width:nullptr,moments);
-                        else {observe(row.data(),centroids?coordinate.data():nullptr,moments);stream.write(reinterpret_cast<const char*>(row.data()),sizeof(double)*ncolumns);if(centroids)stream.write(reinterpret_cast<const char*>(coordinate.data()),static_cast<std::streamsize>(sizeof(double)*width));}
+                        if(common)observe_common(out.samples.data()+frame*ncolumns,
+                                centroids?out.centroids.data()+frame*width:nullptr,
+                                        common->energy_parts?out.energy_parts.data()+frame*4:nullptr,*common);
+                        else if(path.empty())observe(out.samples.data()+frame*ncolumns,
+                                centroids?out.centroids.data()+frame*width:nullptr,moments);
+                        else {
+                            observe(row.data(),centroids?coordinate.data():nullptr,moments);
+                            stream.write(reinterpret_cast<const char*>(row.data()),sizeof(double)*ncolumns);
+                            if(centroids)stream.write(reinterpret_cast<const char*>(coordinate.data()),
+                                    static_cast<std::streamsize>(sizeof(double)*width));
+                        }
                         ++frame;
                     }
                     ++out.completed;
@@ -1285,7 +1506,12 @@ public:
                     s=std::move(accepted);out.error=error.what();break;
                 }
             }
-            if(keep_prefix){out.frames=frame;out.samples.resize(frame*ncolumns);if(centroids)out.centroids.resize(frame*width);if(common&&common->energy_parts)out.energy_parts.resize(frame*4);}
+            if(keep_prefix){
+                out.frames=frame;
+                out.samples.resize(frame*ncolumns);
+                if(centroids)out.centroids.resize(frame*width);
+                if(common&&common->energy_parts)out.energy_parts.resize(frame*4);
+            }
             if(!path.empty()){stream.flush();stream.close();}
         }catch(...){s=std::move(before);throw;}
         return out;
@@ -1298,21 +1524,34 @@ public:
         require(text.size()<100000,"RNG state too large");
         if(c.philox){
             std::istringstream stream(text);std::string version;stream>>version>>state.rng_seed>>state.rng_counter;
-            require(version=="philox-v1"&&!stream.fail(),"invalid Philox RNG state");stream>>std::ws;require(stream.eof(),"trailing RNG state data");
+            require(version=="philox-v1"&&!stream.fail(),"invalid Philox RNG state");
+            stream>>std::ws;
+            require(stream.eof(),"trailing RNG state data");
             state.rng.seed(c.seed);state.gaussian.reset();return;
         }
         std::istringstream stream(text);stream.imbue(std::locale::classic());
-        stream>>state.rng>>state.gaussian;require(!stream.fail(),"invalid RNG state");stream>>std::ws;require(stream.eof(),"trailing RNG state data");
+        stream>>state.rng>>state.gaussian;
+        require(!stream.fail(),"invalid RNG state");
+        stream>>std::ws;
+        require(stream.eof(),"trailing RNG state data");
     }
     void restore(State state){
-        require(state.q.size()==l&&state.p.size()==l&&state.aux.size()==s.aux.size()&&state.energy.size()==c.beads&&state.force.size()==l&&state.virial.size()==9*c.beads,"checkpoint shape mismatch");
-        require(finite(state.q)&&finite(state.p)&&finite(state.aux)&&finite(state.energy)&&finite(state.force)&&finite(state.virial),"nonfinite checkpoint");
+        require(state.q.size()==l&&state.p.size()==l&&state.aux.size()==s.aux.size()&&state.energy.size()==c.beads
+                &&state.force.size()==l&&state.virial.size()==9*c.beads,"checkpoint shape mismatch");
+        require(finite(state.q)&&finite(state.p)&&finite(state.aux)&&finite(state.energy)&&finite(state.force)
+                &&finite(state.virial),"nonfinite checkpoint");
         for(double x:state.cell)require(std::isfinite(x),"nonfinite checkpoint cell");
         for(double x:state.cell_p)require(std::isfinite(x),"nonfinite checkpoint cell momentum");
         if(c.has_cell)inverse(state.cell);
         if(c.barostat==Barostat::None)require(state.cell==s.cell,"fixed-cell checkpoint changes cell");
-        if(c.barostat==Barostat::MTK||c.barostat==Barostat::RGB){require(state.cell[1]==0&&state.cell[2]==0&&state.cell[5]==0&&state.cell[0]>0&&state.cell[4]>0&&state.cell[8]>0,"invalid triangular checkpoint cell");for(int i=0;i<9;++i)if(!c.cell_mask[i])require(state.cell_p[i]==0,"checkpoint changes a fixed cell component");}
-        for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j)if(!active(j))require(state.q[k*d+j]==fixed_q[j]&&state.p[k*d+j]==0,"checkpoint changes fixed atoms");
+        if(c.barostat==Barostat::MTK||c.barostat==Barostat::RGB){
+            require(state.cell[1]==0&&state.cell[2]==0&&state.cell[5]==0&&state.cell[0]>0&&state.cell[4]>0
+                    &&state.cell[8]>0,"invalid triangular checkpoint cell");
+            for(int i=0;i<9;++i)if(!c.cell_mask[i])require(state.cell_p[i]==0,
+                    "checkpoint changes a fixed cell component");
+        }
+        for(size_t k=0;k<c.beads;++k)for(size_t j=0;j<d;++j)if(!active(j))require(state.q[k*d+j]==fixed_q[j]
+                &&state.p[k*d+j]==0,"checkpoint changes fixed atoms");
         state.force_valid=true;s=std::move(state);
     }
 };

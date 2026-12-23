@@ -12,7 +12,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
-import time
 
 import numpy as np
 import pytest
@@ -471,3 +470,47 @@ def test_builtin_periodic_forces_and_cell_virial_are_consistent():
 def test_unused_potential_fields_are_rejected():
     with pytest.raises(ValueError, match="unknown"):
         make(potential={"kind": "free", "k": .1})
+
+
+def test_python_potential_locks_weakref_and_pes_api_v2_npt(tmp_path):
+    import gc
+    from pyrpmd import native_ensemble as ne
+    from pyrpmd.potentials import CABIPotential, native as pot_native
+
+    assert ne._LIBRARY_LOCKS is pot_native._LIBRARY_LOCKS
+    assert ne.NativePeriodicPES is pot_native.NativePeriodicPES
+
+    # WeakKeyDictionary releases lock entry when temporary potential is collected.
+    class TempPot:
+        def evaluate(self, q):
+            return np.zeros(len(q)), np.zeros_like(q)
+
+    before = len(ne._PYTHON_POTENTIAL_LOCKS)
+    pot = TempPot()
+    _ = ne._PythonPotentialBinding(pot, 1, 1, None, variable_cell=False)
+    assert len(ne._PYTHON_POTENTIAL_LOCKS) >= before + 1
+    del _, pot
+    gc.collect()
+    assert len(ne._PYTHON_POTENTIAL_LOCKS) == before
+
+    # pes_api_v2 (CABIPotential abi_version=2) works in NativeEnsemble NPT without set_cell.
+    if shutil.which("cc") is not None:
+        root = Path(__file__).resolve().parents[1]
+        lib = tmp_path / "periodic_v2.so"
+        subprocess.run([
+            "cc", "-std=c11", "-O2", "-fPIC", "-shared", "-I",
+            str(root / "native/include"),
+            str(root / "native/examples/periodic_cosine_pes.c"),
+            "-lm", "-o", str(lib),
+        ], check=True)
+        cell = np.diag([5.0, 5.0, 5.0])
+        with CABIPotential(lib, system={"cell": cell, "pbc": [True, True, True]}) as pes:
+            assert pes.abi_version == 2
+            ens = NativeEnsemble(
+                np.array([[[0.2, 0.3, 0.4]]]), [1.0], 2.0, 0.01,
+                potential=pes, potential_identity="cabi-v2-test",
+                allow_python=True, cell=cell, pbc=[True, True, True],
+                thermostat="pile-l", barostat={"mode": "bzp", "pressure": 0.0, "tau": 10.0, "gamma": 1.0},
+            )
+            out = ens.run(3, stride=1)
+            assert out["step"] == 3 and out["python_step_callbacks"] > 0

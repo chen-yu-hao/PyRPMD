@@ -80,7 +80,7 @@ def test_online_joint_ring_polymer_force_distribution_and_resume():
 
 def test_online_joint_input_validation():
     grid = np.linspace(-4.0, 4.0, 32, endpoint=False)
-    psi = gaussian(grid)
+    gaussian(grid)
     with pytest.raises(ValueError, match="wavefunction is required"):
         OnlineQuantumRPMD(
             grid, 1.0, 2.0, 0.01, [[0.0]], [[0.0]], [1.0],

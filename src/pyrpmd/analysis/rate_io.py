@@ -13,10 +13,10 @@ from pathlib import Path
 
 import numpy as np
 
-from ..constants import AU_RATE_TO_CM3_S
-from ..checkpoint import load_checkpoint
-from ..io import file_sha256, write_json
-from ..validation import finite_positive
+from ..core.constants import AU_RATE_TO_CM3_S
+from ..core.checkpoint import load_checkpoint
+from ..core.io import file_sha256, write_json
+from ..core.validation import finite_positive
 
 
 def _read_json(path):
@@ -102,7 +102,7 @@ def _legacy_rate(root, *, bootstrap, seed):
     if published_path.is_file():
         published = _read_json(published_path)
         if "rate_extension" in published:
-            from ..rate_artifacts import active_rate_directory
+            from ..core.archive_paths import active_rate_directory
 
             artifacts = active_rate_directory(root, published)
             summary = published
@@ -439,3 +439,5 @@ def postprocess_rate(directory, *, spec=None, output=None, bootstrap=200, seed=0
     result = _json_safe(result)
     write_json(target, result)
     return result
+
+rate_root = _root

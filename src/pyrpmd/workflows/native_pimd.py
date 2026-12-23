@@ -18,17 +18,16 @@ from pathlib import Path
 
 import numpy as np
 
-from ..checkpoint import atomic_savez
-from ..io import file_sha256, jsonable, referenced_files, write_json
-from ..native_ensemble import (
-    _COLUMNS,
-    _THERMOSTATS,
-    NativeEnsemble,
+from ..core.checkpoint import atomic_savez
+from ..core.io import file_sha256, referenced_files, write_json
+from ..engine.native_ensemble import (
+    COLUMNS as _COLUMNS,
+    THERMOSTATS as _THERMOSTATS,
     NativePeriodicPES,
     ensemble_from_config,
 )
 from ..parallel import make_task_potential, root_call, run_tasks
-from ..propagation import loop_options
+from ..engine.propagation import loop_options
 from .common import _fingerprint, checked_integer
 from .pimd import OBSERVABLE_NAMES as _NAMES
 
@@ -39,25 +38,11 @@ _SCHEMA = "pyrpmd.native-pimd-journal.v1"
 # harmonic internal ring-polymer modes exchange energy too slowly through a
 # single global bath; analytic harmonic and quartic controls show biased
 # estimators (see docs/native-pimd-workflow.md, "Thermostat choice").
-GLOBAL_BATH_THERMOSTATS = ("nhc", "svr")
-
-
-def global_thermostat_warning(thermostat, beads):
-    """Warning text for a single global bath on a ring polymer, else None."""
-    if thermostat not in GLOBAL_BATH_THERMOSTATS or int(beads) <= 1:
-        return None
-    return (f"sampling.thermostat='{thermostat}' is one global bath for all {int(beads)} beads; "
-            "it does not thermalize the ring-polymer internal modes and can bias PIMD "
-            "estimators far beyond their error bars. Use 'pile-l' or 'pile-g' for P>1.")
-
-
-def sampling_splitting(integrator, thermostat, barostat="none", *, middle=None):
-    """Name the full map reported by the shared native executor."""
-    if barostat != "none":
-        return "bzp-" + middle if middle is not None else "obabo"
-    if thermostat == "nhc":
-        return "obcbo" if integrator == "cayley-bcb" else "obabo"
-    return "bcocb" if integrator == "cayley-bcb" else "baoab"
+from ..core.dynamics_options import (  # noqa: F401
+    GLOBAL_BATH_THERMOSTATS,
+    global_thermostat_warning,
+    sampling_splitting,
+)
 
 
 def mixed_sampling_method(config):
@@ -108,7 +93,7 @@ def _normalize_native_barostat(raw_barostat):
 
 def resolve_native_pimd(config, system):
     """Preflight the opt-in route; the native constructor checks all matrices."""
-    from ..trajectory_batch import trajectory_batch_size
+    from ..engine.trajectory_batch import trajectory_batch_size
     if trajectory_batch_size(config) > 1:
         raise ValueError("native PIMD does not support trajectory PES batching; use sampling.engine='legacy'")
     if system.bond_constraints:
@@ -171,7 +156,7 @@ def resolve_native_pimd(config, system):
         if mode == "piglet":
             if bmode_raw not in ("bzp", "isotropic"):
                 raise ValueError("PIGLET NPT supports only the isotropic BZP barostat")
-            from ..native_ensemble import _validate_piglet_npt
+            from ..engine.native_ensemble import validate_piglet_npt as _validate_piglet_npt
             _validate_piglet_npt(s.get("thermostat_params", {}).get("gle", {}), config["beads"])
     if mixed_sampling_method(config) is not None:
         # Workflow units have already been resolved by _engine; only the mode
@@ -215,7 +200,7 @@ def resolve_native_pimd(config, system):
         # before provider construction or output creation. NativeEnsemble
         # records only steps after sample_start, so unlike the legacy
         # engine there is no saved handoff frame at production time zero.
-        from ..input import _copy_job_data
+        from ..config.input import copy_job_data as _copy_job_data
         from .materials import _resolve_legacy_materials
         legacy = _copy_job_data(config)
         legacy.setdefault("sampling", {})["engine"] = "legacy"
@@ -231,24 +216,24 @@ def resolve_native_pimd(config, system):
 
 
 def _native_potential(provider, *, natoms=None, cell=None, allow_python=False):
-    from ..potentials import _LivePotentialSpec
-    from ..potentials._builtin_native import resolve_native_binding
+    from ..potentials import LivePotentialSpec
+    from ..potentials.native import resolve_native_binding
     from ..potentials.builtin import (
         FreePotential,
         HarmonicPotential,
         PeriodicCosinePotential,
-        _BUILTIN_EVALUATE,
+        BUILTIN_EVALUATE,
     )
     from ..potentials.native import descriptor_binding
-    from ..propagation import NativeUnavailableError
+    from ..engine.propagation import NativeUnavailableError
 
-    if isinstance(provider, _LivePotentialSpec):
+    if isinstance(provider, LivePotentialSpec):
         provider = provider.potential
     kind = type(provider)
     unmodified_builtin = (
-        kind in _BUILTIN_EVALUATE
+        kind in BUILTIN_EVALUATE
         and "evaluate" not in provider.__dict__
-        and kind.evaluate is _BUILTIN_EVALUATE[kind]
+        and kind.evaluate is BUILTIN_EVALUATE[kind]
     )
     if kind is FreePotential and unmodified_builtin:
         return {"kind": "free"}, False

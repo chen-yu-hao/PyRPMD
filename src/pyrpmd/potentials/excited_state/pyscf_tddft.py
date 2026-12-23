@@ -2,8 +2,10 @@
 
 from ._pyscf_config import _PySCFConfigurationMixin
 from ._pyscf_overlap import (
-    PySCFTDWavefunction, _align_displaced_overlap,
-    _normalized_auxiliary_amplitudes, auxiliary_wavefunction_overlap,
+    PySCFTDWavefunction,
+    _align_displaced_overlap,  # noqa: F401
+    _normalized_auxiliary_amplitudes,  # noqa: F401
+    auxiliary_wavefunction_overlap,
 )
 from ._pyscf_runtime import _PySCFRuntimeMixin
 from ._pyscf_solve import _PySCFSolveMixin

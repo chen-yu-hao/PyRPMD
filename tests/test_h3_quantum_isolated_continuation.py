@@ -1,5 +1,4 @@
 """No PES, raw cohort or sampling: exact-copy and inert process contracts."""
-from copy import deepcopy
 import hashlib
 import io
 import json

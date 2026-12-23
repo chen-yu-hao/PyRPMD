@@ -2,15 +2,152 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import uuid
+import sys
+from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
-
-class PotentialError(RuntimeError):
-    pass
+from ..core.errors import BackendUnavailableError, PotentialError, PyRPMDError  # noqa: F401
 
 
-class BackendUnavailableError(PotentialError):
-    pass
+@dataclass(frozen=True)
+class TensorPESResult:
+    """Device-resident energy and negative energy gradients, in hartree and hartree/bohr."""
+
+    energy: Any
+    forces: Any
+    virial: Any = None
+
+
+@runtime_checkable
+class TensorPotential(Protocol):
+    """Protocol for device-resident tensor potential providers."""
+
+    device: Any
+    dtype: Any
+    metadata: dict[str, Any]
+
+    def evaluate_tensor(self, positions: Any) -> Any: ...
+
+
+def normalize_torch_dtype(dtype):
+    import torch
+
+    if dtype is None or dtype is torch.float64 or dtype == "float64":
+        return torch.float64
+    if dtype is torch.float32 or dtype == "float32":
+        return torch.float32
+    raise ValueError("dtype must be float64 or float32")
+
+
+def validate_torch_tensor(value, name, shape, device, dtype=None):
+    import torch
+
+    target_dtype = torch.float64 if dtype is None else dtype
+    if (
+        not isinstance(value, torch.Tensor)
+        or value.dtype != target_dtype
+        or value.device != device
+        or tuple(value.shape) != tuple(shape)
+    ):
+        label = (
+            "float64"
+            if target_dtype == torch.float64
+            else "float32"
+            if target_dtype == torch.float32
+            else str(target_dtype)
+        )
+        raise ValueError(f"{name} must be a {label} tensor {tuple(shape)} on {device}")
+
+
+def is_tensor_pes_result(result) -> bool:
+    if isinstance(result, TensorPESResult):
+        return True
+    mod = sys.modules.get("pyrpmd.engine.torch_backend")
+    legacy_cls = getattr(mod, "TensorPESResult", None) if mod is not None else None
+    if isinstance(legacy_cls, type) and isinstance(result, legacy_cls):
+        return True
+    return (
+        hasattr(result, "energy")
+        and hasattr(result, "forces")
+        and hasattr(result, "virial")
+        and type(result).__name__ == "TensorPESResult"
+    )
+
+
+def make_tensor_pes_result(energy, forces, virial=None):
+    mod = sys.modules.get("pyrpmd.engine.torch_backend")
+    legacy_cls = getattr(mod, "TensorPESResult", None) if mod is not None else None
+    if isinstance(legacy_cls, type) and legacy_cls is not TensorPESResult:
+        return legacy_cls(energy, forces, virial)
+    return TensorPESResult(energy, forces, virial)
+
+
+class BorrowedTensorPotential:
+    """Clean TensorPotential adapter borrowing an open provider without subclassing TorchPES."""
+
+    def __init__(self, provider, device, dtype, metadata, evaluate_fn):
+        self.provider = provider
+        self.device = device
+        self.dtype = dtype
+        self._metadata = dict(metadata)
+        self._evaluate_fn = evaluate_fn
+
+    @property
+    def metadata(self):
+        return dict(self._metadata)
+
+    @metadata.setter
+    def metadata(self, value):
+        self._metadata = dict(value)
+
+    def evaluate_tensor(self, positions):
+        return self._evaluate_fn(positions)
+
+
+def wrap_legacy_torch_pes(provider, device, dtype, metadata, evaluate_fn):
+    """Return a BorrowedTensorPotential (bridging TorchPES if torch_backend is loaded)."""
+    mod = sys.modules.get("pyrpmd.engine.torch_backend")
+    torch_pes_cls = getattr(mod, "TorchPES", None) if mod is not None else None
+    if isinstance(torch_pes_cls, type):
+        class _CompatBorrowedTorchPES(torch_pes_cls):
+            def __init__(self):
+                self.provider = provider
+                self.device = device
+                self.dtype = dtype
+                self._metadata = dict(metadata)
+
+            @property
+            def metadata(self):
+                return dict(self._metadata)
+
+            @metadata.setter
+            def metadata(self, value):
+                self._metadata = dict(value)
+
+            def evaluate_tensor(self, positions):
+                return evaluate_fn(positions)
+
+        return _CompatBorrowedTorchPES()
+    return BorrowedTensorPotential(provider, device, dtype, metadata, evaluate_fn)
+
+
+def close_all(providers):
+    """Attempt every owned close once, then propagate the first close error."""
+    seen, first = set(), None
+    for provider in providers:
+        if id(provider) in seen:
+            continue
+        seen.add(id(provider))
+        close = getattr(provider, "close", None)
+        if callable(close):
+            try:
+                close()
+            except BaseException as error:
+                if first is None:
+                    first = error
+    if first is not None:
+        raise first
 
 
 _ENERGY_ONLY_HINT = (
@@ -224,31 +361,15 @@ def validate_result(result, shape, *, require_success=True):
     return result
 
 
-_SELF_VALIDATING = None
+_SELF_VALIDATING: dict[type, object] = {}
+
+
+def register_self_validating_potential(cls: type, original_evaluate) -> None:
+    _SELF_VALIDATING[cls] = original_evaluate
 
 
 def _self_validating_evaluate(potential):
-    """Whether evaluate() is a built-in adapter that ends with validate_result.
-
-    The 5 analytic built-in potentials, CABIPotential, PythonPotential and
-    RPMDratePotential validate shapes, statuses and finiteness of every frame
-    before returning a fresh PESResult. Only their exact, unpatched classes
-    qualify; subclasses, instance overrides and every other provider keep the
-    full consumer validation.
-    """
-    global _SELF_VALIDATING
-    if _SELF_VALIDATING is None:
-        from .builtin import _BUILTIN_EVALUATE
-        from .cabi import CABIPotential, _CABI_EVALUATE
-        from .python import (
-            PythonPotential, RPMDratePotential, _PYTHON_EVALUATE, _RPMDRATE_EVALUATE,
-        )
-        _SELF_VALIDATING = {
-            **_BUILTIN_EVALUATE,
-            CABIPotential: _CABI_EVALUATE,
-            PythonPotential: _PYTHON_EVALUATE,
-            RPMDratePotential: _RPMDRATE_EVALUATE,
-        }
+    """Whether evaluate() is a built-in adapter that ends with validate_result."""
     kind = type(potential)
     original = _SELF_VALIDATING.get(kind)
     return (original is not None and kind.evaluate is original
@@ -312,3 +433,67 @@ def check_potential(potential, q, epsilon=1e-5):
         "force_unit": "hartree/bohr",
         "finite_difference_step_bohr": float(epsilon),
     }
+
+
+class LivePotentialSpec(Potential):
+    """Non-serializable wrapper for a live Potential or Python callable in serial JobSpecs."""
+
+    _is_live_potential_spec = True
+
+    def __init__(self, potential, *, runtime_id=None):
+        inner = potential.potential if isinstance(potential, LivePotentialSpec) else potential
+        self.potential = inner
+        self.metadata = dict(getattr(inner, "metadata", {}) or {})
+        self._runtime_id = runtime_id or ("runtime:" + uuid.uuid4().hex)
+        target = getattr(inner, "obj", inner)
+        module = getattr(target, "__module__", type(target).__module__)
+        qualname = getattr(target, "__qualname__", type(target).__qualname__)
+        self._description = f"{module}:{qualname}"
+
+    def evaluate(self, x):
+        return self.potential.evaluate(x)
+
+    def close(self):
+        # The caller owns the live Potential's lifetime; workflows borrow it.
+        pass
+
+    def get(self, key, default=None):
+        if key == "provider":
+            return self.metadata.get("provider", "live_potential")
+        if key == "device":
+            dev = getattr(self.potential, "device", None)
+            if dev is not None:
+                return str(dev)
+            exec_dev = self.metadata.get("execution_device")
+            if isinstance(exec_dev, str) and (exec_dev == "cpu" or exec_dev.startswith("cuda")):
+                return exec_dev
+            return default
+        return default
+
+    def __contains__(self, key):
+        return False
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        raise TypeError(
+            "Live in-memory Potential objects cannot be serialized across process/MPI workers; "
+            "use an importable factory or [potential] table"
+        )
+
+    def to_dict(self):
+        return {
+            "provider": "live_potential",
+            "non_serializable": True,
+            "target": self._description,
+            "runtime_id": self._runtime_id,
+        }
+
+    def __getattr__(self, name):
+        return getattr(self.potential, name)
+
+
+_LivePotentialSpec = LivePotentialSpec
+
+

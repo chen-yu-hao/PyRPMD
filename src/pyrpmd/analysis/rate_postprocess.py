@@ -17,9 +17,9 @@ from functools import partial
 import numpy as np
 from scipy.special import logsumexp
 
-from ..constants import AU_RATE_TO_CM3_S
-from ..validation import checked_integer as _integer
-from ..validation import finite_positive
+from ..core.constants import AU_RATE_TO_CM3_S
+from ..core.validation import checked_integer as _integer
+from ..core.validation import finite_positive
 from .fes import _block_resample, statistical_inefficiency
 from .recrossing import _plateau_diagnostics
 
@@ -156,7 +156,7 @@ def _curve_integral(grid, curve, normal_speed, inverse_mass, quadrature_order):
     nodes, weights = np.polynomial.legendre.leggauss(order)
     terms = []
     panels = 0
-    for segment, (origin, displacement, length) in enumerate(zip(curve[:-1], delta, lengths)):
+    for segment, (origin, displacement, length) in enumerate(zip(curve[:-1], delta, lengths, strict=False)):
         normal = np.array([-displacement[1], displacement[0]]) / length
         # Split at every interpolation-cell boundary. A narrow unsupported cell
         # cannot be jumped over by a coarse user polyline or quadrature node set.
@@ -166,7 +166,7 @@ def _curve_integral(grid, curve, normal_speed, inverse_mass, quadrature_order):
                 crossings = (grid.mid[axis] - origin[axis]) / displacement[axis]
                 cuts.extend(crossings[(crossings > 0) & (crossings < 1)].tolist())
         cuts = np.unique(cuts)
-        for left, right in zip(cuts[:-1], cuts[1:]):
+        for left, right in zip(cuts[:-1], cuts[1:], strict=False):
             t = (left+right)/2 + (right-left)/2 * nodes
             points = origin[None, :] + t[:, None] * displacement[None, :]
             log_density = grid.interpolate(points)
@@ -503,7 +503,7 @@ def channel_rates(k_tst_au, time_au, parent_numerator, parent_denominator,
         "channel_rate_standard_error_au": rate_error,
         "channel_rate_standard_error_cm3_s": rate_error*AU_RATE_TO_CM3_S if rate_error is not None else None,
         "plateau_detected": plateau, "channel_plateau_detected": channel_plateaus,
-        "channel_plateau_diagnostics": dict(zip(names, channel_diagnostics)),
+        "channel_plateau_diagnostics": dict(zip(names, channel_diagnostics, strict=False)),
         "total_plateau_diagnostics": total_diagnostics,
         "plateau_start_index": start, "plateau_start_au": float(times[start]),
         "plateau_drift": drift, "plateau_drift_standard_error": drift_error if available else None,

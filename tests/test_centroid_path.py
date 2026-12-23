@@ -1,6 +1,5 @@
 """Ring-polymer centroid moments, mean paths and curvature x width."""
 
-import json
 
 import numpy as np
 import pytest

@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .adapters import ModelASEPotential
+from ._ase_base import ModelASEPotential
 from .base import PotentialError, coordinates
 from .python import BOHR_ANGSTROM, EV_HARTREE
 
@@ -115,7 +115,7 @@ class MACEASEPotential(ModelASEPotential):
         if not isinstance(models, (tuple, list)) or len(models) != 1:
             raise PotentialError("MACE HVP requires exactly one accessible energy model")
         products = []
-        for index, (frame, direction) in enumerate(zip(q, directions)):
+        for index, (frame, direction) in enumerate(zip(q, directions, strict=False)):
             try:
                 self.atoms.set_positions(frame * BOHR_ANGSTROM)
                 with torch_tools.default_dtype(calc.default_dtype), torch.enable_grad():

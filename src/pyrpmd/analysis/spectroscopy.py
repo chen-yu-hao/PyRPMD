@@ -18,9 +18,9 @@ from functools import partial
 import numpy as np
 from scipy.constants import c
 
-from ..constants import ATOMIC_TIME_S
-from ..validation import checked_integer as _integer
-from ..validation import finite_positive
+from ..core.constants import ATOMIC_TIME_S
+from ..core.validation import checked_integer as _integer
+from ..core.validation import finite_positive
 
 
 def _real_array(value, name):
@@ -499,3 +499,5 @@ def relative_sfg_spectrum(
         "estimator": "causal -beta*d/dt Kubo dipole-polarizability cross correlation",
         "fourier_convention": "integral_0^tmax R(t)*exp(+i*omega*t) dt",
     }
+
+polarization_component = _polarization_component

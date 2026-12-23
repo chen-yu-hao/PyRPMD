@@ -22,11 +22,11 @@ from pyrpmd.system import System
 from pyrpmd.workflows import fes, rate
 from pyrpmd.workflows.sampling import AndersenSchedule, validate_andersen_schedule
 
-from test_fes_block_sampling import cabi_library, cabi_controls, _task, _checkpoint
+from test_fes_block_sampling import cabi_library, cabi_controls, _task, _checkpoint  # noqa: F401
 
 
 @pytest.fixture(scope="module")
-def parent_cabi_library(cabi_library, tmp_path_factory):
+def parent_cabi_library(cabi_library, tmp_path_factory):  # noqa: F811
     """Extend the instrumented one-atom example to a real three-atom ABI."""
     source = cabi_library.with_suffix(".c").read_text()
     changes = {
@@ -141,7 +141,7 @@ def test_geometric_clock_has_requested_mean_and_nonperiodic_waits():
 @pytest.mark.parametrize("scheme", ["cayley-bcb", "normal-mode-bab", "velocity-verlet"])
 @pytest.mark.parametrize("block_steps", [1, 9, 65536])
 def test_geometric_native_blocks_match_python_and_collision_boundaries(
-    tmp_path, cabi_library, cabi_controls, monkeypatch, scheme, block_steps,
+    tmp_path, cabi_library, cabi_controls, monkeypatch, scheme, block_steps,  # noqa: F811
 ):
     reference = _geometric_task(tmp_path / "python", cabi_library, backend="python", scheme=scheme)
     fes._sample_window(reference)
@@ -170,7 +170,7 @@ def test_geometric_native_blocks_match_python_and_collision_boundaries(
 
 @pytest.mark.parametrize("backend", ["python", "native"])
 def test_geometric_umbrella_interruption_restores_deadline_and_rng(
-    tmp_path, cabi_library, cabi_controls, monkeypatch, backend,
+    tmp_path, cabi_library, cabi_controls, monkeypatch, backend,  # noqa: F811
 ):
     complete = _geometric_task(tmp_path / "complete", cabi_library, backend=backend, block_steps=1)
     task = _geometric_task(tmp_path / "resumed", cabi_library, backend=backend)
@@ -196,7 +196,7 @@ def test_geometric_umbrella_interruption_restores_deadline_and_rng(
 
 @pytest.mark.parametrize("failure_case", ["initial", "refresh", "partial"])
 def test_geometric_fused_failure_commits_prefix_and_replays_failed_refresh_once(
-    tmp_path, cabi_library, cabi_controls, monkeypatch, failure_case,
+    tmp_path, cabi_library, cabi_controls, monkeypatch, failure_case,  # noqa: F811
 ):
     complete = _geometric_task(tmp_path / "complete", cabi_library, block_steps=1)
     refreshes = []

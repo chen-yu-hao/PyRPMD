@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 import importlib.util
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -619,7 +618,6 @@ def test_cuda_non_default_stream_stress_and_multistream_switching(chunk_limit):
         provider.warmup_torch(16, 3)
         pes = make_workflow_torch_pes(provider, device=device)
 
-        rng = np.random.default_rng(2026)
         batches_np = [_sample_positions(frames=16, atoms=3, seed=100 + i) for i in range(24)]
         base_tensors = [torch.tensor(b, dtype=torch.float64, device=device) for b in batches_np]
 

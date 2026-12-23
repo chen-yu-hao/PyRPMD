@@ -18,7 +18,7 @@ import tempfile
 
 import numpy as np
 
-from pyrpmd.io import _replace_text_file, jsonable
+from pyrpmd.core.io import atomic_replace, jsonable
 from .drpmd_classification import _STATUSES
 from .drpmd_sampling import _field, validate_fragments
 
@@ -308,7 +308,7 @@ def _write_trajectory_table(path, records):
                 writer.writerow(row)
             stream.flush()
             os.fsync(stream.fileno())
-        _replace_text_file(temporary, path)
+        atomic_replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -347,7 +347,7 @@ def _write_summary(results, config, system, output, expected, *, write_metadata)
         summary["effective_max_steps"] = ledger["requests"][-1]["max_steps"]
         summary["extensions"] = ledger
     if config.get("initial_ensemble"):
-        from pyrpmd.initial_states import prepare_initial_ensemble
+        from pyrpmd.engine.initial_states import prepare_initial_ensemble
         metadata = prepare_initial_ensemble(
             config["initial_ensemble"], system, config["beads"], config["beta"]).metadata
         summary["initial_ensemble"] = metadata

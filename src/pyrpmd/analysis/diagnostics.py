@@ -2,7 +2,7 @@
 
 import numpy as np
 
-from ..constants import FS_TO_AU
+from ..core.constants import FS_TO_AU
 from .fes import statistical_inefficiency
 
 

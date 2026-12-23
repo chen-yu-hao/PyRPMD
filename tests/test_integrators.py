@@ -15,7 +15,7 @@ import pytest
 from scipy.linalg import expm
 
 from pyrpmd.dynamics import (
-    CayleyIntegrator, Dynamics, State, INTEGRATORS, normalize_integrator,
+    Dynamics, State, INTEGRATORS, normalize_integrator,
     native_capabilities,
 )
 from pyrpmd.cv import Cartesian, CVStack

@@ -12,11 +12,9 @@ from pyrpmd.cmd import (PACMDDynamics, centroid_force_training_data,
 from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.potentials import FreePotential, HarmonicPotential
 from pyrpmd.potentials.base import PotentialError, check_potential
-from pyrpmd.properties import (CallablePropertyModel, PropertyResult,
-                               TorchScriptPropertyModel, evaluate_property_trajectory,
+from pyrpmd.properties import (CallablePropertyModel, TorchScriptPropertyModel, evaluate_property_trajectory,
                                validate_property_result)
-from pyrpmd.analysis.spectroscopy import (bead_averaged_polarizabilities,
-                                         relative_raman_spectrum,
+from pyrpmd.analysis.spectroscopy import (relative_raman_spectrum,
                                          relative_sfg_spectrum)
 
 

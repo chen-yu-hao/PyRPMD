@@ -6,12 +6,12 @@ bohr, total energies in hartree, positive gradients in hartree/bohr,
 ``O_ij=<old_i|new_j>``.
 """
 
+from ._provider import ExcitedStateProvider
 from .base import (
     BackendFailure,
     BackendResult,
     ExcitedStateBackend,
     ExcitedStateFrameContext,
-    ExcitedStateProvider,
     ExcitedStateStatus,
     ProviderStatistics,
 )

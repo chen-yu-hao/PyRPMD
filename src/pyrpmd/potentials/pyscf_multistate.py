@@ -33,7 +33,11 @@ import numpy as np
 import scipy
 from scipy.optimize import linear_sum_assignment
 
-from .base import coordinates
+from functools import partial
+
+from ..core.errors import PyRPMDError
+from ..core.validation import checked_integer, finite_positive
+from .base import Potential, PotentialError, coordinates
 
 
 class PySCFStatus(IntEnum):
@@ -49,31 +53,23 @@ class PySCFStatus(IntEnum):
     SPIN_CONTAMINATION = 7
 
 
-class _CalculationFailure(RuntimeError):
+class _CalculationFailure(PyRPMDError, RuntimeError):
     def __init__(self, status, message):
         super().__init__(message)
         self.status = status
 
 
 def _integer(value, name, minimum=0):
-    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, np.integer)):
-        raise ValueError(f"{name} must be an integer")
-    if value < minimum:
-        raise ValueError(f"{name} must be at least {minimum}")
-    return int(value)
+    return checked_integer(
+        value,
+        name,
+        minimum=minimum,
+        type_message="{name} must be an integer",
+        bounds_message="{name} must be at least {minimum}",
+    )
 
 
-def _positive(value, name):
-    if (isinstance(value, (bool, np.bool_))
-            or not isinstance(value, (int, float, np.integer, np.floating))):
-        raise ValueError(f"{name} must be finite and positive")
-    try:
-        result = float(value)
-    except (ValueError, TypeError) as exc:
-        raise ValueError(f"{name} must be finite and positive") from exc
-    if not np.isfinite(result) or result <= 0:
-        raise ValueError(f"{name} must be finite and positive")
-    return result
+_positive = partial(finite_positive, coerce=False, message="{name} must be finite and positive")
 
 
 def _immutable(value, dtype=float):
@@ -244,7 +240,36 @@ def casscf_overlap(old_context, new_context, *, max_memory_mb=2000):
     return raw[np.ix_(old.order, new.order)] * old.phases[:, None] * new.phases[None, :]
 
 
-class PySCFMultistatePotential:
+@dataclass(frozen=True)
+class PySCFMultistateConfig:
+    """Typed configuration for :class:`PySCFMultistatePotential`."""
+
+    basis: str = "sto-3g"
+    ncas: int = 2
+    nelecas: int | tuple[int, int] = 2
+    nstates: int = 2
+    charge: int = 0
+    spin: int = 0
+    state_order: str = "energy"
+    scf_conv_tol: float = 1e-12
+    casscf_conv_tol: float = 1e-10
+    casscf_conv_tol_grad: float = 1e-6
+    fci_conv_tol: float = 1e-12
+    response_atol: float = 1e-10
+    response_rtol: float = 1e-8
+    max_scf_cycles: int = 100
+    max_casscf_cycles: int = 100
+    max_fci_cycles: int = 200
+    max_response_cycles: int = 100
+    gap_tolerance: float = 1e-7
+    spin_tolerance: float = 1e-6
+    spin_penalty: float = 1.0
+    phase_overlap_tolerance: float = 1e-8
+    cache_size: int = 16
+    max_memory_mb: float = 2000
+
+
+class PySCFMultistatePotential(Potential):
     """Optional CPU SA-CASSCF callback for on-the-fly nonadiabatic dynamics.
 
     Wrap this instance in ``AdiabaticPythonPotential(provider)``. ``symbols``
@@ -265,16 +290,35 @@ class PySCFMultistatePotential:
     ``cache_size=0`` disables the cache without changing the model.
     """
 
-    def __init__(
-        self, symbols, *, basis="sto-3g", ncas=2, nelecas=2, nstates=2,
-        charge=0, spin=0, state_order="energy", scf_conv_tol=1e-12,
-        casscf_conv_tol=1e-10, casscf_conv_tol_grad=1e-6,
-        fci_conv_tol=1e-12, response_atol=1e-10, response_rtol=1e-8,
-        max_scf_cycles=100, max_casscf_cycles=100, max_fci_cycles=200,
-        max_response_cycles=100, gap_tolerance=1e-7, spin_tolerance=1e-6,
-        spin_penalty=1.0, phase_overlap_tolerance=1e-8, cache_size=16,
-        max_memory_mb=2000,
-    ):
+    def __init__(self, symbols, *, config: PySCFMultistateConfig | None = None, **kwargs):
+        if config is None:
+            config = PySCFMultistateConfig(**kwargs)
+        elif kwargs:
+            raise TypeError("pass either config=PySCFMultistateConfig(...) or keyword options, not both")
+        basis = config.basis
+        ncas = config.ncas
+        nelecas = config.nelecas
+        nstates = config.nstates
+        charge = config.charge
+        spin = config.spin
+        state_order = config.state_order
+        scf_conv_tol = config.scf_conv_tol
+        casscf_conv_tol = config.casscf_conv_tol
+        casscf_conv_tol_grad = config.casscf_conv_tol_grad
+        fci_conv_tol = config.fci_conv_tol
+        response_atol = config.response_atol
+        response_rtol = config.response_rtol
+        max_scf_cycles = config.max_scf_cycles
+        max_casscf_cycles = config.max_casscf_cycles
+        max_fci_cycles = config.max_fci_cycles
+        max_response_cycles = config.max_response_cycles
+        gap_tolerance = config.gap_tolerance
+        spin_tolerance = config.spin_tolerance
+        spin_penalty = config.spin_penalty
+        phase_overlap_tolerance = config.phase_overlap_tolerance
+        cache_size = config.cache_size
+        max_memory_mb = config.max_memory_mb
+        self.closed = False
         try:
             self._pyscf = importlib.import_module("pyscf")
             self._nac = importlib.import_module("pyscf.nac.sacasscf")
@@ -421,7 +465,9 @@ class PySCFMultistatePotential:
             self._cache.clear()
 
     def close(self):
-        self.clear_cache()
+        with self._lock:
+            self.closed = True
+            self._cache.clear()
 
     def export_context(self, context):
         """Export explicit electronic history as a versioned JSON-safe snapshot.
@@ -535,7 +581,7 @@ class PySCFMultistatePotential:
 
         options = self._settings
         return gto.M(
-            atom=list(zip(self.symbols, q.tolist())), unit="Bohr", basis=json.loads(self._basis_json),
+            atom=list(zip(self.symbols, q.tolist(), strict=False)), unit="Bohr", basis=json.loads(self._basis_json),
             charge=options["charge"], spin=0, symmetry=False, cart=False, verbose=0,
             max_memory=options["max_memory_mb"],
         )
@@ -706,8 +752,10 @@ class PySCFMultistatePotential:
         on any failed frame. Successful siblings remain diagnosable, but no
         dynamics step may consume a partially failed batch.
         """
-        from ..adiabatic import AdiabaticResult
+        from .nonadiabatic_types import AdiabaticResult
 
+        if self.closed:
+            raise PotentialError("PySCFMultistatePotential is closed")
         q = coordinates(q)
         if q.shape[1] != len(self.symbols):
             raise ValueError("PySCF coordinates do not match the configured symbols")
@@ -760,4 +808,4 @@ class PySCFMultistatePotential:
                                tuple(contexts), tuple(messages))
 
 
-__all__ = ["PySCFMultistatePotential", "PySCFStatus", "casscf_overlap"]
+__all__ = ["PySCFMultistateConfig", "PySCFMultistatePotential", "PySCFStatus", "casscf_overlap"]

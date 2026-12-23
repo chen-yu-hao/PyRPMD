@@ -1,7 +1,6 @@
 """BCOCB-RESPA maps, total OU duration, contraction, cost, rollback and sampling."""
 from pathlib import Path
 import importlib.util
-import copy
 import math
 import numpy as np
 import pytest

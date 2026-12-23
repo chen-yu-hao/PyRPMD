@@ -2,7 +2,6 @@
 from dataclasses import asdict
 import importlib.util
 import json
-from pathlib import Path
 import subprocess
 import sys
 
@@ -12,7 +11,7 @@ import pytest
 from pyrpmd.pesgen.reference import ReferencePoint, PySCFSettings
 from pyrpmd.pesgen.formats import write_xyz
 from pyrpmd.pesgen.jaxpip_data import (check_points, collect_dataset, geometry_key,
-                                     load_dataset, member, write_checked)
+                                     load_dataset, member)
 from pyrpmd.pesgen.jaxpip_fit import FitSettings, fit_jaxpip, load_fit
 
 HAVE_JAXPIP = importlib.util.find_spec("jaxpip") is not None

@@ -1,5 +1,4 @@
 """Metadynamics force, measure, event-clock and restart regression checks."""
-import copy
 import json
 from pathlib import Path
 import numpy as np

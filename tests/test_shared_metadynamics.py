@@ -322,9 +322,6 @@ bootstrap = 0
 
 
 # Block-sharing walkers keep locally tempered heights within each block.
-from pyrpmd.dynamics import Dynamics
-from pyrpmd.system import System
-from pyrpmd.workflows.metadynamics import run_metadynamics, reanalyze_metadynamics
 
 
 def multiple_system():

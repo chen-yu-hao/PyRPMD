@@ -216,7 +216,7 @@ class DeepMDBatchedPotential(_TensorBatchPotential):
         return extended, types, nlist.reshape(batch, atoms, self._nsel), mapping
 
     def _evaluate_tensor(self, positions):
-        from ..torch_backend import TensorPESResult
+        from .base import make_tensor_pes_result
 
         torch = self.torch
         with torch.enable_grad():
@@ -252,7 +252,7 @@ class DeepMDBatchedPotential(_TensorBatchPotential):
             if not energy.requires_grad:
                 raise PotentialError("DeePMD atomic energy must remain differentiable")
             gradients = torch.autograd.grad(energy.sum(), differentiated)
-            return TensorPESResult(
+            return make_tensor_pes_result(
                 energy.detach(), (-gradients[0] / self.length_factor).to(self.dtype).detach(),
                 None if strain is None else (-gradients[1]).detach(),
             )

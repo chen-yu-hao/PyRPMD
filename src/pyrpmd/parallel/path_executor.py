@@ -10,8 +10,11 @@ from contextlib import ExitStack
 import multiprocessing as mp
 
 from .execution import (
-    _blas_thread_limit, _context, _optional_world, _process_dynamic_init,
+    blas_thread_limit as _blas_thread_limit,
+    execution_context as _context,
     execution_plan,
+    optional_world as _optional_world,
+    process_dynamic_init as _process_dynamic_init,
 )
 
 

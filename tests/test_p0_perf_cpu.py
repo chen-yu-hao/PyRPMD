@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import ctypes
-import math
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,7 +17,7 @@ from pyrpmd.cv import CVStack, Cartesian
 from pyrpmd.dynamics import Dynamics, State, native_capabilities
 from pyrpmd.engine import ForceSplitting
 from pyrpmd.opes import OPESBias
-from pyrpmd.potentials import CABIPotential, FreePotential, HarmonicPotential, PESResult
+from pyrpmd.potentials import CABIPotential, HarmonicPotential, PESResult
 from pyrpmd.potentials.contraction import SplitPotential
 from pyrpmd.replica_exchange import ReplicaExchange, reduced_configurational_energy
 from pyrpmd.sampling_block import propagate_sampling_block
