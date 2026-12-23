@@ -395,7 +395,7 @@ def main(argv=None):
     parser.add_argument("--reference-only", action="store_true")
     args = parser.parse_args(argv)
     output = args.output.resolve(); output.mkdir(parents=True, exist_ok=True)
-    source_paths = [Path(__file__), ROOT/"src/pyrpmd/adiabatic.py", ROOT/"src/pyrpmd/mash.py"]
+    source_paths = [Path(__file__), ROOT/"src/pyrpmd/nonadiabatic/adiabatic.py", ROOT/"src/pyrpmd/nonadiabatic/mash.py"]
     source_hashes = {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in source_paths}
     references, packet = reference_grid(args.momenta)
     _write_csv(output/"quantum_reference_convergence.csv", references)

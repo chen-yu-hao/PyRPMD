@@ -52,7 +52,7 @@ def source_identity():
     paths = [Path(__file__), ROOT / "benchmarks/h3/pes.py",
              ROOT / "benchmarks/h3/classical_tst.py"]
     paths += [ROOT / "src/pyrpmd" / name for name in
-              ("dynamics.py", "propagation.py", "cv.py", "constants.py", "checkpoint.py", "io.py")]
+              ("engine/dynamics.py", "engine/propagation.py", "cv/cv.py", "core/constants.py", "core/checkpoint.py", "core/io.py")]
     result = {str(path.relative_to(ROOT)): sha(path) for path in paths}
     native = Path(importlib.import_module("pyrpmd._native").__file__)
     result["loaded_native:" + native.name] = sha(native)

@@ -124,7 +124,7 @@ class Config:
 def source_identity():
     return {name: sha256(ROOT / name) for name in (
         "benchmarks/water/native_quantum.py", "benchmarks/water/qtip4pf.py",
-        "benchmarks/water/campaign.py", "src/pyrpmd/constants.py", "src/pyrpmd/workflows/sampling.py")}
+        "benchmarks/water/campaign.py", "src/pyrpmd/core/constants.py", "src/pyrpmd/workflows/sampling.py")}
 
 
 def environment_identity():

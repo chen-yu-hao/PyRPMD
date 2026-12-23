@@ -197,7 +197,7 @@ def write_csv(path, rows):
 
 
 def code_identity():
-    paths = [Path(__file__), ROOT / "src/pyrpmd/cmd.py", ROOT / "src/pyrpmd/dynamics.py",
+    paths = [Path(__file__), ROOT / "src/pyrpmd/engine/cmd.py", ROOT / "src/pyrpmd/engine/dynamics.py",
              ROOT / "src/pyrpmd/analysis/spectroscopy.py"]
     return {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}
 

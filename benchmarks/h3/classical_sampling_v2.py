@@ -37,7 +37,7 @@ def source_identity(library):
     for name in ("classical_sampling_v2.py", "classical_sampling_xi_proposal.py", "classical_sampling.py"):
         path = ROOT/"benchmarks/h3"/name
         result[str(path.relative_to(ROOT))] = file_hash(path)
-    result["src/pyrpmd/checkpoint.py"] = file_hash(ROOT/"src/pyrpmd/checkpoint.py")
+    result["src/pyrpmd/core/checkpoint.py"] = file_hash(ROOT/"src/pyrpmd/core/checkpoint.py")
     return result
 
 

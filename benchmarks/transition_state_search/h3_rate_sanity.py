@@ -311,7 +311,7 @@ def validate(library):
     handoff = compare_handoff(reference, library)
     source_files = (
         "benchmarks/transition_state_search/h3_rate_sanity.py", "benchmarks/transition_state_search/h3.py",
-        "benchmarks/h3/pes.py", "src/pyrpmd/cv.py", "src/pyrpmd/constants.py",
+        "benchmarks/h3/pes.py", "src/pyrpmd/cv/cv.py", "src/pyrpmd/core/constants.py",
         "src/pyrpmd/workflows/rate.py", "src/pyrpmd/workflows/prepare.py",
         "src/pyrpmd/workflows/neb.py", "src/pyrpmd/workflows/saddle.py",
     )

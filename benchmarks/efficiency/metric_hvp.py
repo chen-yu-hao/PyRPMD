@@ -51,9 +51,9 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 MODES = ("parent_native", "parent_metric_python", "flux_native", "flux_fused")
 DEFAULT_STEPS = {3: 2048, 30: 1024, 300: 64, 3000: 2}
-SOURCE_FILES = ("native/fused.hpp", "native/propagation.h", "src/pyrpmd/cv.py",
-                "src/pyrpmd/cv_periodic.py", "src/pyrpmd/bias.py",
-                "src/pyrpmd/propagation.py")
+SOURCE_FILES = ("native/fused.hpp", "native/propagation.h", "src/pyrpmd/cv/cv.py",
+                "src/pyrpmd/cv/cv_periodic.py", "src/pyrpmd/cv/bias.py",
+                "src/pyrpmd/engine/propagation.py")
 
 
 def _sha256(path):

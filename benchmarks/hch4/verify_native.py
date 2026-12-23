@@ -219,9 +219,9 @@ def run(library):
         }
     files = ["benchmarks/hch4/pes.py", "benchmarks/hch4/wrapper.f90", "benchmarks/hch4/reproduction_protocol.json",
              "benchmarks/hch4/reproduction_input.py", "benchmarks/hch4/verify_native.py",
-             "src/pyrpmd/input.py", "src/pyrpmd/system.py", "src/pyrpmd/cv.py", "src/pyrpmd/constants.py",
-             "src/pyrpmd/bias.py", "src/pyrpmd/dynamics.py", "src/pyrpmd/propagation.py",
-             "src/pyrpmd/block_propagation.py", "src/pyrpmd/potentials/native.py",
+             "src/pyrpmd/config/input.py", "src/pyrpmd/core/system.py", "src/pyrpmd/cv/cv.py", "src/pyrpmd/core/constants.py",
+             "src/pyrpmd/cv/bias.py", "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/engine/propagation.py",
+             "src/pyrpmd/engine/block_propagation.py", "src/pyrpmd/potentials/native.py",
              "src/pyrpmd/potentials/python.py", "src/pyrpmd/workflows/fes.py", "src/pyrpmd/workflows/rate.py"]
     report["runtime"] = {"python": platform.python_version(), "numpy": np.__version__,
                          "native_binary_sha256": sha256(_native.__file__),

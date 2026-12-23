@@ -105,7 +105,7 @@ def analyze(directory, output, *, make_plot=True):
                               "this_MTS": None}}
     report["analysis_source_sha256"] = {name: sha256(ROOT / name) for name in (
         "benchmarks/water/analyze_campaign.py", "src/pyrpmd/analysis/diffusion.py",
-        "src/pyrpmd/constants.py")}
+        "src/pyrpmd/core/constants.py")}
     window_ps = min(5.0, equilibrium_ps / 2)
     report["equilibration_window_duration_ps"] = window_ps
     for label, lower, upper in (("first_window", 0, window_ps),

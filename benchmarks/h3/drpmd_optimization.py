@@ -35,8 +35,8 @@ from unittest.mock import patch
 THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
 SOURCE_FILES = (
     "setup.py", "native/cayley.cpp", "native/fused.hpp", "native/propagation.h",
-    "src/pyrpmd/dynamics.py", "src/pyrpmd/propagation.py",
-    "src/pyrpmd/block_propagation.py", "src/pyrpmd/workflows/drpmd.py",
+    "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/engine/propagation.py",
+    "src/pyrpmd/engine/block_propagation.py", "src/pyrpmd/workflows/drpmd.py",
     "benchmarks/h3/drpmd.py", "benchmarks/h3/pes.py",
 )
 

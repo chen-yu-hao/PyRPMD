@@ -157,7 +157,7 @@ def main():
     args=parser.parse_args()
     names=("benchmarks/water/validate_native_optimizations.py","benchmarks/water/native_optimizations.py",
            "benchmarks/water/split_reference.py","benchmarks/water/native_reference.py",
-           "benchmarks/water/qtip4pf.py","src/pyrpmd/dynamics.py","src/pyrpmd/constants.py")
+           "benchmarks/water/qtip4pf.py","src/pyrpmd/engine/dynamics.py","src/pyrpmd/core/constants.py")
     identity={name:sha256(ROOT/name) for name in names}
     report={"schema":"pyrpmd.native-water-optimization-audit.v1","source_sha256":identity,
             "checkpoint_probes":checkpoint_probe(),"source_size_timing":[],

@@ -9,6 +9,7 @@ import sys
 import sysconfig
 import tempfile
 from setuptools import Extension, setup
+from setuptools.command.build_ext import build_ext
 
 
 def _resolve_cxx():
@@ -18,19 +19,6 @@ def _resolve_cxx():
     if configured and shutil.which(configured[0]):
         return configured
     return []
-
-
-def _is_msvc():
-    if sys.platform != "win32":
-        return False
-    if "mingw" in sysconfig.get_platform().lower():
-        return False
-    cxx = _resolve_cxx()
-    if cxx:
-        name = Path(cxx[0]).name.lower()
-        if any(token in name for token in ("gcc", "g++", "clang", "mingw", "c++")):
-            return False
-    return True
 
 
 def _probe_openmp(msvc):
@@ -61,31 +49,42 @@ def _probe_openmp(msvc):
     return [], []
 
 
+class _BuildExt(build_ext):
+    """Select C++ flags from the active setuptools compiler rather than OS guesses."""
+
+    def build_extensions(self):
+        msvc = getattr(self.compiler, "compiler_type", None) == "msvc"
+        compile_args = (
+            ["/O2", "/std:c++17", "/W4"]
+            if msvc
+            else ["-O3", "-ffp-contract=off", "-std=c++17", "-Wall", "-Wextra"]
+        )
+        omp_compile, link_args = _probe_openmp(msvc)
+        compile_args.extend(omp_compile)
+        for ext in self.extensions:
+            ext.extra_compile_args = list(compile_args)
+            ext.extra_link_args = list(link_args)
+        super().build_extensions()
+
+
 extensions = []
 if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
-    # Some portable Python builds remember a compiler which is absent on the
-    # runtime host. Respect explicit choices, otherwise choose an available one.
-    for variable, candidates in (
-        ("CC", ("cc", "gcc", "clang")),
-        ("CXX", ("c++", "g++", "clang++")),
-    ):
-        configured = shlex.split(sysconfig.get_config_var(variable) or "")
-        if variable not in os.environ and (
-            not configured or shutil.which(configured[0]) is None
+    # Some portable POSIX Python builds remember a compiler absent on the host.
+    # Never override CC/CXX from POSIX candidate names on MSVC Windows builds.
+    if sys.platform != "win32" or "mingw" in sysconfig.get_platform().lower():
+        for variable, candidates in (
+            ("CC", ("cc", "gcc", "clang")),
+            ("CXX", ("c++", "g++", "clang++")),
         ):
-            replacement = next(
-                (shutil.which(name) for name in candidates if shutil.which(name)), None
-            )
-            if replacement:
-                os.environ[variable] = replacement
-    msvc = _is_msvc()
-    compile_args = (
-        ["/O2", "/std:c++17", "/W4"]
-        if msvc
-        else ["-O3", "-ffp-contract=off", "-std=c++17", "-Wall", "-Wextra"]
-    )
-    omp_compile, link_args = _probe_openmp(msvc)
-    compile_args.extend(omp_compile)
+            configured = shlex.split(sysconfig.get_config_var(variable) or "")
+            if variable not in os.environ and (
+                not configured or shutil.which(configured[0]) is None
+            ):
+                replacement = next(
+                    (shutil.which(name) for name in candidates if shutil.which(name)), None
+                )
+                if replacement:
+                    os.environ[variable] = replacement
 
     extensions.append(
         Extension(
@@ -111,8 +110,6 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
                 "native/builtin_pes.hpp",
                 "native/include/pyrpmd/pes_api_v1.h",
             ],
-            extra_compile_args=compile_args,
-            extra_link_args=link_args,
         )
     )
     extensions.append(
@@ -128,8 +125,6 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
                 "native/include/pyrpmd/pes_api_v1.h",
                 "native/include/pyrpmd/thermal_pes.h",
             ],
-            extra_compile_args=compile_args,
-            extra_link_args=link_args,
         )
     )
     extensions.append(
@@ -138,8 +133,6 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             ["native/electronic.cpp"],
             language="c++",
             depends=["native/py_compat.hpp"],
-            extra_compile_args=compile_args,
-            extra_link_args=link_args,
         )
     )
     extensions.append(
@@ -148,8 +141,6 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             ["native/subspace.cpp"],
             language="c++",
             depends=["native/py_compat.hpp", "native/ring_fft.h"],
-            extra_compile_args=compile_args,
-            extra_link_args=link_args,
         )
     )
     extensions.append(
@@ -158,12 +149,11 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             ["native/mbar.cpp"],
             language="c++",
             depends=["native/py_compat.hpp"],
-            extra_compile_args=compile_args,
-            extra_link_args=link_args,
         )
     )
 setup(
     ext_modules=extensions,
+    cmdclass={"build_ext": _BuildExt},
     data_files=[
         (
             "include/pyrpmd",

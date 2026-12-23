@@ -65,7 +65,7 @@ def main():
     paths = ["benchmarks/hch4/verify_workflow.py", "benchmarks/hch4/reproduction_input.py",
              "benchmarks/hch4/reproduction_protocol.json", "benchmarks/hch4/pes.py",
              "src/pyrpmd/workflows/rate.py", "src/pyrpmd/workflows/fes.py",
-             "src/pyrpmd/workflows/sampling.py", "src/pyrpmd/checkpoint.py"]
+             "src/pyrpmd/workflows/sampling.py", "src/pyrpmd/core/checkpoint.py"]
     result = {"schema": "pyrpmd.hch4.workflow-smoke.v1", "passed": all(r["passed"] for r in records),
               "scope": "Three steps only: standard rate preparation, umbrella task, native/Python execution and exact completed-checkpoint reload. No equilibrium, PMF or rate analysis.",
               "rate_validated": False, "records": records, "CPU_seconds": time.process_time() - started,

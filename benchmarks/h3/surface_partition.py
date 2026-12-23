@@ -413,8 +413,8 @@ def harmonic_log_ratio(beta, omega, beads, dimensions=1):
 
 def _provenance(provider):
     names = ("benchmarks/h3/surface_partition.py", "benchmarks/h3/mixing_sampling.py",
-             "benchmarks/h3/pes.py", "benchmarks/h3/classical_tst.py", "src/pyrpmd/constants.py",
-             "src/pyrpmd/analysis/fes.py", "src/pyrpmd/checkpoint.py", "src/pyrpmd/io.py")
+             "benchmarks/h3/pes.py", "benchmarks/h3/classical_tst.py", "src/pyrpmd/core/constants.py",
+             "src/pyrpmd/analysis/fes.py", "src/pyrpmd/core/checkpoint.py", "src/pyrpmd/core/io.py")
     model = (provider.metadata if isinstance(provider, BKMP2Potential)
              else getattr(provider, "partition_identity", None))
     if model is None:

@@ -324,3 +324,40 @@ def test_thermal_hpp_line_length_and_standalone_compile(tmp_path):
         check=True,
     )
     assert obj.is_file()
+
+
+def test_setup_build_ext_selects_flags_from_compiler_type(monkeypatch):
+    """A4.1: _BuildExt must select MSVC vs GCC flags from compiler_type, not OS guesses."""
+    import importlib.util
+    from types import SimpleNamespace
+    import setuptools
+    from setuptools import Distribution, Extension
+    from setuptools.command.build_ext import build_ext
+
+    monkeypatch.setattr(setuptools, "setup", lambda **kwargs: None)
+    spec = importlib.util.spec_from_file_location("pyrpmd_setup_under_test", ROOT / "setup.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    monkeypatch.setattr(build_ext, "build_extensions", lambda self: None)
+    monkeypatch.setenv("PYRPMD_NO_OPENMP", "0")
+
+    ext_msvc = Extension("dummy", ["dummy.cpp"], language="c++")
+    cmd_msvc = mod._BuildExt(Distribution({"ext_modules": [ext_msvc]}))
+    cmd_msvc.extensions = [ext_msvc]
+    cmd_msvc.compiler = SimpleNamespace(compiler_type="msvc")
+    cmd_msvc.build_extensions()
+    assert ext_msvc.extra_compile_args == ["/O2", "/std:c++17", "/W4", "/openmp"]
+    assert ext_msvc.extra_link_args == []
+
+    monkeypatch.setattr(mod, "_probe_openmp", lambda msvc: ([], []) if msvc else (["-fopenmp"], ["-fopenmp"]))
+    ext_unix = Extension("dummy", ["dummy.cpp"], language="c++")
+    cmd_unix = mod._BuildExt(Distribution({"ext_modules": [ext_unix]}))
+    cmd_unix.extensions = [ext_unix]
+    cmd_unix.compiler = SimpleNamespace(compiler_type="unix")
+    cmd_unix.build_extensions()
+    assert ext_unix.extra_compile_args == [
+        "-O3", "-ffp-contract=off", "-std=c++17", "-Wall", "-Wextra", "-fopenmp"
+    ]
+    assert ext_unix.extra_link_args == ["-fopenmp"]

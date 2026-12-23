@@ -91,7 +91,7 @@ def run_comparison():
         },
         "code_sha256": {
             name: hashlib.sha256((repo_root / name).read_bytes()).hexdigest()
-            for name in ("benchmarks/transition_state_search/covalent_radii.py", "src/pyrpmd/covalent.py")
+            for name in ("benchmarks/transition_state_search/covalent_radii.py", "src/pyrpmd/core/covalent.py")
         },
         "table_comparison": {
             "count": len(symbols), "symbols": symbols,

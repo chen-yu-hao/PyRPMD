@@ -201,7 +201,7 @@ def main():
     if args.output.resolve() in [path.resolve() for path in paths]:
         parser.error("output must not replace a replay input")
     sources = ["benchmarks/published_rates/diagnose_pilot_pmf.py", "src/pyrpmd/analysis/fes.py",
-               "src/pyrpmd/analysis/diagnostics.py", "src/pyrpmd/constants.py"]
+               "src/pyrpmd/analysis/diagnostics.py", "src/pyrpmd/core/constants.py"]
     report = {"schema": "pyrpmd.pilot-estimator-diagnostic.v1", "physical_validation": False,
               "new_dynamics_runs": 0, "source_sha256": {name: sha256(ROOT/name) for name in sources},
               "records": [diagnose(path) for path in paths]}

@@ -249,7 +249,7 @@ def analyze(runs, protocol_path, output):
     analysis_sources = {name:sha256(ROOT/name) for name in (
         "benchmarks/water/analyze_native.py", "benchmarks/water/analyze_campaign.py",
         "benchmarks/water/campaign.py", "benchmarks/water/native_reference.py",
-        "src/pyrpmd/analysis/diffusion.py", "src/pyrpmd/constants.py")}
+        "src/pyrpmd/analysis/diffusion.py", "src/pyrpmd/core/constants.py")}
     protocol = json.loads(protocol_path.read_text())
     protocol_sha = sha256(protocol_path)
     supplement_path = protocol_path.parent/"paired-equivalence-preregistration.json"

@@ -165,8 +165,17 @@ def test_tensor_potential_protocol_and_shared_library_locks(tmp_path):
     p = tmp_path / "libfake.so"
     assert native.library_lock(p) is cabi._lock_for(p)
     assert native._LIBRARY_LOCKS is cabi._LIBRARY_LOCKS
-    binding = native.NativePESBinding("cabi-v1", object(), 2, object(), native.library_lock(p))
+    owner = object()
+    fn = object()
+    lock = native.library_lock(p)
+    binding = native.NativePESBinding("cabi-v1", fn, 2, owner, lock)
     assert binding.natoms == 2
+    assert native.NativePESBinding(owner, fn, lock, 3, kind=1) == native.NativePESBinding(
+        "fortran-batch-v1", fn, 3, owner, lock
+    )
+    assert native.NativePESBinding(owner, fn, lock, 3) == native.NativePESBinding(
+        "cabi-v1", fn, 3, owner, lock
+    )
 
 
 def test_builtin_as_torch_module_double_well_preserves_confinement():

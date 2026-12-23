@@ -56,7 +56,10 @@ def native_unavailable_error(message: str) -> Exception:
     return NativeUnavailableError(message)
 
 
-@dataclass(frozen=True)
+_LEGACY_BINDING_KINDS = {0: "cabi-v1", 1: "fortran-batch-v1"}
+
+
+@dataclass(frozen=True, init=False)
 class NativePESBinding:
     kind: str
     function: object
@@ -65,6 +68,43 @@ class NativePESBinding:
     lock: object
     context: object = None
     is_open: object = None
+
+    def __init__(
+        self,
+        first=None,
+        function=None,
+        third=None,
+        fourth=None,
+        fifth=None,
+        context=None,
+        is_open=None,
+        *,
+        kind: str | int | None = None,
+        natoms: int | None = None,
+        owner: object = None,
+        lock: object = None,
+    ):
+        if isinstance(first, str) or (first is None and kind is not None and owner is not None):
+            resolved_kind = first if first is not None else kind
+            resolved_natoms = third if natoms is None else natoms
+            resolved_owner = fourth if owner is None else owner
+            resolved_lock = fifth if lock is None else lock
+        else:
+            resolved_owner = first if owner is None else owner
+            resolved_lock = third if lock is None else lock
+            resolved_natoms = fourth if natoms is None else natoms
+            raw_kind = 0 if (fifth is None and kind is None) else (fifth if kind is None else kind)
+            if isinstance(raw_kind, int) and not isinstance(raw_kind, bool):
+                resolved_kind = _LEGACY_BINDING_KINDS.get(raw_kind, raw_kind)
+            else:
+                resolved_kind = raw_kind
+        object.__setattr__(self, "kind", resolved_kind)
+        object.__setattr__(self, "function", function)
+        object.__setattr__(self, "natoms", resolved_natoms)
+        object.__setattr__(self, "owner", resolved_owner)
+        object.__setattr__(self, "lock", resolved_lock)
+        object.__setattr__(self, "context", context)
+        object.__setattr__(self, "is_open", is_open)
 
     @contextmanager
     def acquire(self):

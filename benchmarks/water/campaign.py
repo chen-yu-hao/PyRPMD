@@ -98,7 +98,7 @@ def sha256(path):
 def source_identity():
     paths = ["benchmarks/water/campaign.py", "benchmarks/water/qtip4pf.py",
              "src/pyrpmd/potentials/openmm.py", "src/pyrpmd/potentials/base.py",
-             "src/pyrpmd/dynamics.py", "src/pyrpmd/constants.py", "src/pyrpmd/geometry.py"]
+             "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/core/constants.py", "src/pyrpmd/core/geometry.py"]
     # Native code participates in the integration map, not only Python.
     paths += sorted(str(p.relative_to(ROOT)) for p in (ROOT / "native").rglob("*.cpp"))
     paths += sorted(str(p.relative_to(ROOT)) for p in (ROOT / "native").rglob("*.h"))

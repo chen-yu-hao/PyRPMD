@@ -90,8 +90,8 @@ def surface_moments(potential,order=256):
 
 def source_identity():
     paths=[Path(__file__),ROOT/'benchmarks/h3/pes.py',ROOT/'benchmarks/h3/classical_tst.py',
-           ROOT/'src/pyrpmd/dynamics.py',ROOT/'src/pyrpmd/propagation.py',
-           ROOT/'src/pyrpmd/cv.py',ROOT/'src/pyrpmd/constants.py']
+           ROOT/'src/pyrpmd/engine/dynamics.py',ROOT/'src/pyrpmd/engine/propagation.py',
+           ROOT/'src/pyrpmd/cv/cv.py',ROOT/'src/pyrpmd/core/constants.py']
     result={str(p.relative_to(ROOT)):file_hash(p) for p in paths}
     native=Path(importlib.import_module('pyrpmd._native').__file__)
     result['loaded_native:'+native.name]=file_hash(native)

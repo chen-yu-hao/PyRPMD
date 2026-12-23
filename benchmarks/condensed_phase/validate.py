@@ -152,8 +152,8 @@ def numerical_source_identity():
     root = Path(__file__).resolve().parents[2]
     files = ["benchmarks/condensed_phase/models.py", "benchmarks/condensed_phase/lj.cpp",
              "benchmarks/condensed_phase/piglet_4_750K.json",
-             *["src/pyrpmd/"+name for name in ("dynamics.py", "engine.py", "barostat.py",
-               "native_ensemble.py", "pimd_methods.py", "suzuki_chin.py", "constants.py",
+             *["src/pyrpmd/"+name for name in ("engine/dynamics.py", "engine/engine.py", "engine/barostat.py",
+               "engine/native_ensemble.py", "engine/pimd_methods.py", "engine/suzuki_chin.py", "core/constants.py",
                "potentials/contraction.py")]]
     hashes = {name:hashlib.sha256((root/name).read_bytes()).hexdigest() for name in files}
     # Resolve by name rather than inspect.getsource(live_function). The latter

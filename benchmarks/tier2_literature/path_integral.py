@@ -47,8 +47,8 @@ def source_provenance():
     because ``--mode sample`` was invoked again.
     """
     paths = [Path(__file__), *(ROOT/name for name in (
-        'src/pyrpmd/dynamics.py', 'src/pyrpmd/pimd_methods.py',
-        'src/pyrpmd/path_integral.py', 'src/pyrpmd/potentials/base.py',
+        'src/pyrpmd/engine/dynamics.py', 'src/pyrpmd/engine/pimd_methods.py',
+        'src/pyrpmd/engine/path_integral.py', 'src/pyrpmd/potentials/base.py',
         'src/pyrpmd/potentials/builtin.py', 'src/pyrpmd/potentials/contraction.py'))]
     paths += [path for path in sorted((ROOT/'native').glob('*'))
               if path.suffix in {'.cpp', '.h', '.hpp'}]

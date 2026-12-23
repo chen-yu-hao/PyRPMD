@@ -277,8 +277,8 @@ def replay(source, output, workers):
             raise AssertionError("Original checkpoint changed during replay")
     source_files = (
         "benchmarks/transition_state_search/recrossing_timestep.py", "src/pyrpmd/workflows/rate.py",
-        "src/pyrpmd/dynamics.py", "src/pyrpmd/propagation.py", "src/pyrpmd/analysis/recrossing.py",
-        "src/pyrpmd/cv.py", "benchmarks/h3/pes.py",
+        "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/engine/propagation.py", "src/pyrpmd/analysis/recrossing.py",
+        "src/pyrpmd/cv/cv.py", "benchmarks/h3/pes.py",
     )
     return {
         "schema": "pyrpmd.h3-recrossing-halfdt.v1", "status": "completed",

@@ -77,9 +77,9 @@ def run(library, output, *, beads=16, steps=128, pairs=8, repeats=3, cases=None)
     potential = import_object(config["potential"]["factory"])(library=library)
     provenance = {"metadata": potential.metadata, "build": potential.provenance}
     potential.close()
-    source_paths = ["src/pyrpmd/batched.py", "src/pyrpmd/dynamics.py", "src/pyrpmd/parallel/execution.py",
+    source_paths = ["src/pyrpmd/engine/batched.py", "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/parallel/execution.py",
                     "src/pyrpmd/workflows/rate.py", "src/pyrpmd/workflows/batched_recrossing.py",
-                    "src/pyrpmd/propagation.py", "benchmarks/h3/pes.py", "benchmarks/tier1_recrossing.py"]
+                    "src/pyrpmd/engine/propagation.py", "benchmarks/h3/pes.py", "benchmarks/tier1_recrossing.py"]
     selected = list(CASES) if cases is None else list(cases)
     if not selected or any(case not in CASES for case in selected):
         raise ValueError("unknown/empty benchmark case selection")
