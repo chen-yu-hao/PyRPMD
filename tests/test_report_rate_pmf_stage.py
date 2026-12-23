@@ -1,5 +1,6 @@
 """Checkpoint-only rate reports use the saved independent PMF clock."""
 
+from pathlib import Path
 import sys
 
 import numpy as np
@@ -86,7 +87,7 @@ def test_independent_pmf_report_reads_published_generation_prefix_after_later_ex
     extend_run(tmp_path, production_steps=LONG)
     published = _offline_report(tmp_path, monkeypatch)
     sampling = _assert_samples(published, LONG)
-    assert any(".chunks/" in path for path in published["_sources"])
+    assert any(".chunks/" in Path(path).as_posix() for path in published["_sources"])
     monkeypatch.setattr(rate_extend, "_bind_generation", _interrupt_before_recrossing)
     with pytest.raises(RuntimeError, match="interrupt after umbrella sampling"):
         extend_run(tmp_path, production_steps=LONG + 17)

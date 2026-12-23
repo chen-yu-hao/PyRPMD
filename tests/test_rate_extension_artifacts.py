@@ -1,6 +1,7 @@
 """Published rate generations remain readable without optional HDF5 copies."""
 
 import json
+from pathlib import Path
 import sys
 
 import pytest
@@ -36,10 +37,11 @@ def test_archived_sample_prefix_survives_a_later_pending_generation(tmp_path, mo
     assert len(sampling["windows"]) == len(config["umbrella"]["centers"])
     for window in sampling["windows"]:
         assert window["samples"] == LONG // config["sampling"]["sample_interval"] * window["replicas"]
-    assert any(".chunks/" in name for name in previous["_sources"])
-    assert any(str(artifacts / "umbrella" / "checkpoints") in name for name in previous["_sources"])
-    assert not any(str(directory / "umbrella" / "checkpoints") + "/window_" in name
-                   and name.endswith(".npz") and ".chunks/" not in name
+    assert any(".chunks/" in Path(name).as_posix() for name in previous["_sources"])
+    assert any((artifacts / "umbrella" / "checkpoints").as_posix() in Path(name).as_posix()
+               for name in previous["_sources"])
+    assert not any((directory / "umbrella" / "checkpoints").as_posix() + "/window_" in Path(name).as_posix()
+                   and name.endswith(".npz") and ".chunks/" not in Path(name).as_posix()
                    for name in previous["_sources"])
 
     monkeypatch.setattr(rate_extend, "_bind_generation", _interrupt_before_recrossing)
