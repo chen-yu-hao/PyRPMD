@@ -332,7 +332,7 @@ PyObject* advance(PyObject*, PyObject* args) {
                     auto* si = side ? static_cast<bool*>(side->raw()) : nullptr;
                     if (si) si[i] = qi[0] / root > surface;
                     for (int step = 1; step <= steps; ++step) {
-#ifdef _OPENMP
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
 #endif
                         for (int k = 0; k < width; ++k) {
@@ -353,12 +353,12 @@ PyObject* advance(PyObject*, PyObject* args) {
                         if (!valid) { bad = 1; break; }
                         e.doubles()[i] = energy;
                         r.transform(gi, fi, fft_work, false);
-#ifdef _OPENMP
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
 #endif
                         for (int k = 0; k < width; ++k) fi[k] = -fi[k];
                         if (constrained) fi[0] = 0.;
-#ifdef _OPENMP
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
 #endif
                         for (int k = 0; k < width; ++k) pi[k] += .5 * dt * fi[k];

@@ -361,3 +361,19 @@ def test_setup_build_ext_selects_flags_from_compiler_type(monkeypatch):
         "-O3", "-ffp-contract=off", "-std=c++17", "-Wall", "-Wextra", "-fopenmp"
     ]
     assert ext_unix.extra_link_args == ["-fopenmp"]
+
+
+def test_omp_simd_guarded_for_openmp4():
+    """A4.1: Every #pragma omp simd in native/ requires _OPENMP >= 201307 (MSVC OpenMP 2.0 compatibility)."""
+    simd_hits = []
+    for path in sorted((ROOT / "native").rglob("*")):
+        if path.suffix not in {".c", ".cc", ".cpp", ".cu", ".h", ".hpp"}:
+            continue
+        lines = path.read_text().splitlines()
+        for idx, line in enumerate(lines):
+            if "#pragma omp simd" in line:
+                guard = lines[idx - 1].strip() if idx > 0 else ""
+                simd_hits.append((path.relative_to(ROOT), idx + 1, guard))
+    assert simd_hits, "expected #pragma omp simd directives in native/"
+    bad = [hit for hit in simd_hits if "_OPENMP >= 201307" not in hit[2]]
+    assert not bad, f"unguarded #pragma omp simd directives: {bad}"

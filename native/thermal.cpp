@@ -533,7 +533,7 @@ PyObject* initial_energy_terms(PyObject*, PyObject* args) {
         unlocked([&] {
             for (size_t k = 0; k < c.beads; ++k) {
                 const size_t next = (k + 1) % c.beads;
-#ifdef _OPENMP
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
 #endif
                 for (size_t atom = 0; atom < c.atoms; ++atom) {

@@ -219,7 +219,7 @@ PyObject* reduce(PyObject*, PyObject* args) {
                             // Exact zeros need no outer-product work; no probability cutoff.
                             if (p == 0) continue;
                             double* row = acc.matrix.data() + ii * ks;
-#ifdef _OPENMP
+#if defined(_OPENMP) && _OPENMP >= 201307
 #pragma omp simd
 #endif
                             for (Py_ssize_t j = 0; j <= i; ++j) row[j] += p * acc.probabilities[static_cast<size_t>(j)];
