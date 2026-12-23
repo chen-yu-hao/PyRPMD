@@ -330,7 +330,7 @@ def test_setup_build_ext_selects_flags_from_compiler_type(monkeypatch):
     """A4.1: _BuildExt must select MSVC vs GCC flags from compiler_type, not OS guesses."""
     import importlib.util
     from types import SimpleNamespace
-    import setuptools
+    setuptools = pytest.importorskip("setuptools")
     from setuptools import Distribution, Extension
     from setuptools.command.build_ext import build_ext
 
