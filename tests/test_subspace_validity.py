@@ -456,7 +456,7 @@ def test_unstable_bath_escalates_the_automatic_dimension(tmp_path, monkeypatch):
     potential, gradient = saddle(4e-4, 1e-4)
     unstable = project_path_subspace(potential, gradient, tilted_path(40.0), [1.0, 1.0],
                                      np.linspace(0.0, 2.0, 9), dividing_surface=1.0)
-    y = np.linspace(-2.0, 2.0, 9)
+    y = np.linspace(-4.0, 4.0, 17)
     base = barrier()
     plane = SubspaceModel((base.axes[0], y), base.values[:, None] + 0.5 * y[None, :] ** 2, [1.0, 1.0], 0.0)
     spec, built = pipeline_spec(monkeypatch, tmp_path, termination=CONVERGED, model=unstable, plane=plane,
