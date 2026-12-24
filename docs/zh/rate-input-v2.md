@@ -69,7 +69,7 @@ $$
 | `force_constant = "0.16 hartree"` | 固定 0.16 hartree，不随 T 改变 |
 | 旧 `stiffness = 0.16` 或 `kappa = 0.16` | 保留原来固定原子单位力常数的含义 |
 
-旧教学模板在 1000 K 下用 `0.00016` 得到 0.16 hartree 的软约束；当前 rate 教程改用 RPMDrate H + H₂ 示例系数 `force_constant = 0.1`，在 1000 K 下为 100 hartree。这只是便于对照的示例设置，**不是适用于所有体系的收敛最优值**。省略力常数时程序仍使用原有 `50 k_B T` 默认值；要与教程一致需显式指定 `0.1`。
+旧教学模板在 1000 K 下用 `0.00016` 得到 0.16 hartree 的软约束；当前 rate 教程改用 RPMDrate H + H₂ 示例系数 `force_constant = 0.1`，在 1000 K 下为 100 hartree。这只是便于对照的示例设置，**不是适用于所有体系的收敛最优值**。要与教程一致需显式指定 `force_constant = 0.1`。
 
 对于有量纲 CV，显式使用相应的刚度/K 单位，例如 `hartree/bohr^2/K`；
 `1/T` 简写只适用于无量纲 CV。`force_matrix` 的裸系数同样表示原子刚度单位/K。
@@ -205,7 +205,7 @@ pyrpmd resume runs/research-layout
 
 ### 更新后的默认窗口宽度
 
-新建隐式 rate umbrella 计划采用 `beta*kappa=500`，因此 `sigma_xi=0.04472`；
+普通速率伞采样省略刚度时，schema 1（含未声明版本）采用 `beta*kappa=50`。schema 2 采用 `beta*kappa=500`，对应 `sigma_xi=0.04472`。
 UI 仍是默认估计器。research 示例在入口/势垒区均采用 `k/T=0.1`，
 间隔均为 `0.005`；此设置还需独立的收敛验证。显式弹簧参数和已解析 checkpoint 不变；收窄窗口
 不能替代采样收敛以及 UI/MBAR 同样本比较。

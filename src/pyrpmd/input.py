@@ -24,6 +24,7 @@ from .input_options import validate_nonadiabatic, rate_pmf_options
 from .input_fes import fes_method, normalize_fes_task, _normalize_fes_input
 from .input_rate_pmf import (
     normalize_rate_pmf_input, normalize_rate_pmf_stages, resolve_rate_pmf_stage, rate_pmf_stage, rate_pmf_spec,
+    implicit_rate_kappa,
 )
 from .input_subspace import normalize_rate_subspace
 from .input_auto_rate import normalize_auto_rate_input
@@ -662,7 +663,9 @@ class JobSpec:
             umbrella = resolved.setdefault("umbrella", {})
             if not any(key in umbrella for key in
                        ("stiffness", "stiffness_au", "kappa", "force_constant", "force_matrix")):
-                umbrella["kappa"] = 500.0 / resolved["beta"]
+                umbrella["kappa"] = implicit_rate_kappa(
+                    resolved["beta"], resolved.get("schema_version", 1)
+                )
         validate_workflow(resolved, system, materials=materials, source_pmf=source_pmf)
         return resolved, system
 

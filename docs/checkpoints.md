@@ -76,8 +76,8 @@ pyrpmd resume runs/example --workers 4 --loop-backend auto --block-steps 128
 ```
 
 does not request a different Hamiltonian or integrator. Existing workflow
-restrictions still apply: dRPMD parent allocation must have been explicitly
-fixed if changing worker counts would otherwise change it; strict native mode
+restrictions still apply: dRPMD parent allocation is persisted for new runs and
+recovered from the original execution layout for legacy runs; strict native mode
 requires every requested feature; metadynamics cannot use a frozen native
 history. Backend changes can produce floating-point differences and are not a
 promise of bitwise equality across architectures.

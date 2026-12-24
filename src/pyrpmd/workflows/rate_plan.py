@@ -61,4 +61,14 @@ def rate_pmf_plan(config):
         "retained_samples_per_replica": production // interval - discarded // interval,
         "phases": phases,
     }
+    if sampler == "umbrella":
+        from .umbrella_plan import resolve_rate_windows
+
+        windows = resolve_rate_windows(stage)
+        springs = [float(w.stiffness[0, 0]) for w in windows]
+        plan["umbrella"] = {"centers": [float(w.center[0]) for w in windows]}
+        if all(k == springs[0] for k in springs):
+            plan["umbrella"]["kappa_au"] = springs[0]
+        else:
+            plan["umbrella"]["kappa_au_by_window"] = springs
     return plan

@@ -136,10 +136,10 @@ mpiexec -n 5 pyrpmd run examples/drpmd/mpi_dynamic.py --output runs/dynamic-mpi
 For dRPMD, persistent parent chains first generate restartable launch samples. Individual
 collision trajectories then enter the dynamic queue, so an early-stopping trajectory immediately
 frees its group. Each task keeps its global index, random stream and checkpoint; returned results
-retain task order. Set `sampling.parents` explicitly when comparing layouts or changing worker
-counts. A task error stops new dispatch, drains active groups, closes provider contexts and
-reports the error collectively. MPI process crashes and network failures remain launcher-level
-failures.
+retain task order. New thermal dRPMD runs use two parent chains when `sampling.parents` is omitted,
+independent of the worker count. Set it explicitly when a different statistical design is needed.
+A task error stops new dispatch, drains active groups, closes provider contexts and reports the
+error collectively. MPI process crashes and network failures remain launcher-level failures.
 
 ## GPU placement
 
@@ -175,9 +175,11 @@ A restart reads the saved resolved input, the system or PCET model, q/p, RNG sta
 history. A finished task stays finished, and a checkpoint that fails verification stops the restart
 with an error. Worker layout, backend and block size can change between restarts. Worker processes reuse their
 potential objects across tasks by default (`parallel.reuse_potentials=true`); see
-[expensive potentials](../performance-dynamics.md). In dRPMD, the
-number of parents follows the number of execution slots when `sampling.parents` is omitted, so set
-`parents` explicitly if you plan to change the worker count.
+[expensive potentials](../performance-dynamics.md). In dRPMD, new runs persist the default of two
+thermal parent chains when `sampling.parents` is omitted. Legacy runs recover their parent count
+from the parallel settings in the original `input/resolved.json`, even after a partial run.
+With static scheduling and one trajectory per batch, each parent runs its own collisions in
+sequence. Use dynamic scheduling to distribute collisions over more workers.
 
 Temperature, bead number, isotopes, potential, time step, integrator, CVs and sampling settings form
 the run identity; changing any of them needs a new output directory. Hashes of the model and plugin

@@ -110,9 +110,11 @@ pyrpmd analyze installation-check/run
 pyrpmd resume installation-check/run
 ```
 
-The saved summary should report `task="fes"`, 5 windows, 10 streams and 20000 samples, after about
-4 s on one core. A completed `resume` keeps the task finished. The [Quickstart](quickstart.md)
-explains the diagnostic fields and compares the result with the exact harmonic free energy.
+The saved summary should report `task="fes"`, 5 windows, 10 streams and 20000 samples. A native
+build completes this pilot in a few seconds on one core. The NumPy fallback uses the same physics
+and sample count with a longer runtime. A completed `resume` keeps the task finished. The
+[Quickstart](quickstart.md) explains the diagnostic fields and compares the result with the exact
+harmonic free energy.
 Choose another starter directory when repeating this check.
 
 For development, install `.[test]` and run `python -m pytest -q` from the repository root.

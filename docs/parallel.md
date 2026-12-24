@@ -219,9 +219,9 @@ uncertainty intervals, not the full trajectory list. Complete metadata is in
 `run_drpmd` Python return value still includes `records` for compatibility.
 
 With explicit `sampling.parents`, CPU workers or MPI G/B layouts can change while
-preserving parent ownership and physical settings. If omitted, `parents` defaults to
-the number of trajectory slots. Changing slots then changes the parent count and
-checkpoints reject the incompatible restart. Model files, PES libraries, manifests
+preserving parent ownership and physical settings. New runs default to two parents when
+the field is omitted, capped by the number of collisions. Legacy runs recover the parent
+count from the original parallel settings in `input/resolved.json`. Model files, PES libraries, manifests
 and declared Python factory source files enter SHA256 validation. Arbitrary transitive
 Python dependencies, system shared libraries and remote i-PI engine state are not
 fully fingerprinted; preserve them by pinning the runtime environment. Different

@@ -15,6 +15,7 @@ William H. Green and Yury V. Suleimanov; see THIRD_PARTY_NOTICES.md and LICENSE.
 from __future__ import annotations
 
 import copy
+import json
 from functools import partial
 from pathlib import Path
 
@@ -84,6 +85,19 @@ __all__ = [
     "resolve_pilot_outcomes", "run_drpmd", "sample_collision", "summarize",
     "validate_fragments",
 ]
+
+
+def resolve_parent_count(config, *, legacy=False):
+    """Only independent draws and legacy thermal jobs use execution slots."""
+    n = _integer(config["collision"]["trajectories"], "collision.trajectories")
+    sampling = config.get("sampling", {})
+    if "parents" in sampling:
+        return min(n, _integer(sampling["parents"], "sampling.parents"))
+    if legacy or config.get("initial_ensemble"):
+        plan = execution_plan(config.get("parallel"))
+        slots = plan.trajectory_groups if plan.backend == "mpi" else plan.trajectory_workers
+        return min(n, slots)
+    return min(n, 2)
 
 
 def _worker_services():
@@ -242,16 +256,13 @@ def run_drpmd(config, system, output, executor=None):
     if config["collision"].get("impact_sampling", "uniform_area") != "uniform_area":
         raise ValueError("Only uniform-area impact sampling is implemented")
     plan = execution_plan(config.get("parallel"))
-    default_parents = (
-        plan.trajectory_groups if plan.backend == "mpi" else plan.trajectory_workers
-    )
-    parents = min(
-        n,
-        _integer(
-            config.get("sampling", {}).get("parents", default_parents),
-            "sampling.parents",
-        ),
-    )
+    saved = Path(output) / "input/resolved.json"
+    if (not state_selected and "parents" not in config.get("sampling", {})
+            and config.get("resume", config.get("_resume", False)) and saved.is_file()):
+        # An interrupted legacy run may have checkpointed only some chains.
+        parents = resolve_parent_count(json.loads(saved.read_text()), legacy=True)
+    else:
+        parents = resolve_parent_count(config)
     physics_hash = root_call(_physics_hash, config, system, parents)
     directory = root_call(_prepare_output, output)
     tasks, start = [], 0

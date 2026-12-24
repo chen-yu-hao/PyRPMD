@@ -9,6 +9,7 @@ seed = 681
 symbols = ["H"]
 geometry = [[0.0, 0.0, 0.0]]
 geometry_unit = "angstrom"
+multiplicity = 2          # one unpaired electron in the analytic teaching model
 cell = [[2.5, 0.0, 0.0], [0.0, 2.5, 0.0], [0.0, 0.0, 12.0]]
 cell_unit = "angstrom"
 pbc = [true, true, false]
