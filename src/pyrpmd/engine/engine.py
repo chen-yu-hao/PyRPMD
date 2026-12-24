@@ -10,6 +10,14 @@ from __future__ import annotations
 
 
 
+from .auxiliary import (  # noqa: F401
+    AuxiliaryCompatibility,
+    AuxiliaryLayout,
+    AuxiliaryOperator,
+    AuxiliaryPropagationCore,
+    AuxiliarySplitPoint,
+    validate_auxiliary_operator,
+)
 from .composition import _Composition  # noqa: F401
 from .plan import (  # noqa: F401
     ForceSplitting,
@@ -23,3 +31,16 @@ from .plan import (  # noqa: F401
     normalize_barostat,
     normalize_thermostat,
 )
+
+__all__ = [
+    "ForceSplitting",
+    "PropagationPlan",
+    "normalize_thermostat",
+    "normalize_barostat",
+    "AuxiliaryCompatibility",
+    "AuxiliaryLayout",
+    "AuxiliaryOperator",
+    "AuxiliaryPropagationCore",
+    "AuxiliarySplitPoint",
+    "validate_auxiliary_operator",
+]

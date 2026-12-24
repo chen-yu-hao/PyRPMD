@@ -350,3 +350,52 @@ def test_cabi_evaluate_cuda_impl_uses_err_buf_not_missing_err_storage(tmp_path):
     with cabi.CABIPotential(str(so)) as pes:
         with pytest.raises(cabi.PotentialError, match="cuda mock failure"):
             pes._evaluate_cuda_impl(FakeTensor((2, 1, 3), "float64", dev), fake_torch, dev)
+
+
+def test_native_refresh_projection_failure_rolls_back_momenta():
+    """propagation.cpp must restore original p when centroid_constraint projection fails on refresh."""
+    from pyrpmd.cv.cv import Distance
+    from pyrpmd.engine.block_propagation import propagate_block
+    from pyrpmd.engine.dynamics import Dynamics, State
+    from pyrpmd.engine.momentum_refresh import RefreshPlan
+    from pyrpmd.potentials.builtin import FreePotential
+
+    masses = [1836.0, 1836.0]
+    dyn = Dynamics(FreePotential(), masses, 1000.0, 2, 1.0, seed=7)
+    # Coincident atoms make Distance gradient undefined/degenerate during centroid_constraint projection.
+    q0 = np.zeros((2, 2, 3), dtype=np.float64)
+    p0 = np.full((2, 2, 3), 0.25, dtype=np.float64)
+    refreshed = np.full((1, 2, 2, 3), 9.0, dtype=np.float64)
+    plan = RefreshPlan(
+        dynamics=dyn,
+        schedule=None,
+        start_step=0,
+        steps=1,
+        offsets=np.array([0], dtype=np.int64),
+        momenta=refreshed,
+        rng_state=dyn.rng.bit_generator.state,
+        schedule_state=None,
+        projection="centroid_constraint",
+    )
+    state = State(q0.copy(), p0.copy())
+    res = propagate_block(
+        dyn,
+        state,
+        steps=1,
+        constraint=Distance((0, 1)),
+        refresh=plan,
+        backend="native",
+        raise_on_error=False,
+    )
+    assert res.backend == "native"
+    assert res.completed == 0 and res.error
+    np.testing.assert_array_equal(state.p, p0)
+
+
+def test_pesgen_bridge_checks_fork_before_locking_mutex():
+    """bridge.cpp must reject forked contexts before locking c->mutex."""
+    src = (ROOT / "src/pyrpmd/pesgen/_native/bridge.cpp").read_text(encoding="utf-8")
+    eval_body = src.split("pyrpmd_pes_evaluate_v1(", 1)[1]
+    fork_pos = eval_body.find("c->owner != getpid()")
+    lock_pos = eval_body.find("std::lock_guard<std::mutex> lock(c->mutex)")
+    assert fork_pos != -1 and lock_pos != -1 and fork_pos < lock_pos

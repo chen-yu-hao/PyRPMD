@@ -84,8 +84,10 @@ def resolve_torch_materials(config, system):
     if hasattr(potential, "get"):
         provider = potential.get("provider", potential.get("type", "builtin"))
     else:
+        from ..core.provenance import LIVE_POTENTIAL_PROVIDER
+
         meta = getattr(potential, "metadata", {}) or {}
-        provider = meta.get("provider", "live_python") if isinstance(meta, Mapping) else "live_python"
+        provider = meta.get("provider", LIVE_POTENTIAL_PROVIDER) if isinstance(meta, Mapping) else LIVE_POTENTIAL_PROVIDER
     from ..potentials.torch_workflow import TENSOR_WORKFLOW_BRIDGE_PROVIDERS
 
     analytic = ("free", "harmonic", "periodic_cosine")

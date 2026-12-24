@@ -292,11 +292,16 @@ extern "C" pyrpmd_rc_v1 pyrpmd_pes_evaluate_v1(pyrpmd_pes_context_v1* c,
         error_message(e, "evaluate input and output buffers must not overlap");
         return PYRPMD_INVALID_ARGUMENT_V1;
     }
+    // Check fork inheritance before locking c->mutex so a forked child cannot
+    // deadlock on a mutex held by another thread in the parent process.
+    if (c->owner != getpid()) {
+        error_message(e, "PES context cannot be inherited across fork; recreate it");
+        return PYRPMD_BACKEND_FAILURE_V1;
+    }
     // Keep the lock alive through exception handling so c->failed is always
     // written under c->mutex.
     std::lock_guard<std::mutex> lock(c->mutex);
     try {
-        if(c->owner!=getpid()) throw std::runtime_error("PES context cannot be inherited across fork; recreate it");
         if(c->failed) throw std::runtime_error("Caracal worker is unusable after a failed transaction");
         std::fill(y->energies,y->energies+b,std::numeric_limits<double>::quiet_NaN());
         std::fill(y->forces,y->forces+b*d,std::numeric_limits<double>::quiet_NaN());

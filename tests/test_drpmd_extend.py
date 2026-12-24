@@ -259,3 +259,50 @@ def test_selected_state_extension_uses_recorded_groups_after_worker_change(tmp_p
     run(config, system, tmp_path / "long")
     for i in range(2):
         assert_same_trajectory(tmp_path / "long", tmp_path / "run", i)
+
+
+def test_thermal_default_parent_count_is_saved_before_dispatch(tmp_path):
+    config, system = configuration(tmp_path, selected=False)
+    config["sampling"].pop("parents")
+    config["collision"].update(trajectories=2, max_steps=2)
+    config["parallel"] = {"backend": "serial"}
+    first = run(config, system, tmp_path / "run")
+    saved = json.loads((tmp_path / "run/input/resolved.json").read_text())
+    assert saved["sampling"]["parents"] == 2
+    # run INPUT --resume resolves the original input again.
+    replay = run_resolved(config, system, output=tmp_path / "run", resume=True)
+    assert replay["records"] == first["records"]
+
+    resumed = resume_run(
+        tmp_path / "run",
+        parallel={"backend": "process", "trajectory_workers": 4},
+    )
+    assert resumed["records"] == first["records"]
+
+
+def test_legacy_resume_preserves_original_layout_with_partial_checkpoints(tmp_path):
+    from pyrpmd.runner import _initialize_output
+
+    config, system = configuration(tmp_path, selected=False)
+    config["sampling"].pop("parents")
+    config["parallel"] = {"backend": "process", "trajectory_workers": 3}
+    config["collision"]["trajectories"] = 5
+    directory = tmp_path / "legacy"
+    config["output"]["directory"] = str(directory)
+    _initialize_output(config, system, directory)
+
+    # Simulate the old three-chain allocation with only its first chain committed.
+    def first_chain_only(worker, tasks, config, executor):
+        assert len(tasks) == 3
+        worker(tasks[0])
+        raise KeyboardInterrupt
+
+    with patch.object(drpmd, "map_trajectory_tasks", first_chain_only), pytest.raises(KeyboardInterrupt):
+        resume_run(directory)
+    assert len(list((directory / "checkpoints").glob("parent-*.npz"))) == 1
+    original = (directory / "input/resolved.json").read_bytes()
+    resumed = resume_run(directory, parallel={"backend": "serial", "workers": 1})
+    assert [r["parent_id"] for r in resumed["records"]] == [0, 0, 1, 1, 2]
+    extended = extend_run(directory, max_time=8 * config["dt_au"])
+    assert extended["parents"] == 3
+    assert (directory / "input/resolved.json").read_bytes() == original

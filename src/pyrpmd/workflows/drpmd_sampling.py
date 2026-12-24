@@ -22,6 +22,7 @@ import time
 
 import numpy as np
 from pyrpmd.engine.trajectory_batch import make_trajectory_potential
+from pyrpmd.core.constants import KB_AU as KB  # noqa: F401
 
 from pyrpmd.engine.dynamics import State
 from pyrpmd.parallel import execution_plan
@@ -33,7 +34,6 @@ from .drpmd_records import (
     load_parent_checkpoint, matches_parent_allocation,
 )
 
-KB = 3.1668115634556e-6
 _positive = partial(finite_positive, allow_bool=True)
 
 

@@ -494,6 +494,16 @@ def run_resolved(config, system, *, output=None, resume=False, init_from=None, i
     backend_plan = [] if config.get("task") == "pcet" else propagation_backend_plan(config, system)
     _append_backend_warnings(config, backend_plan)
 
+    if (config["task"] == "drpmd" and not config.get("initial_ensemble")
+            and "parents" not in config.get("sampling", {})):
+        from ..workflows.drpmd import resolve_parent_count
+
+        # Re-resolving the same input for run --resume must match the saved
+        # fingerprint. Legacy runs omitted the field from both fingerprints.
+        saved = Path(target) / "input" / "resolved.json"
+        if not resume or (saved.is_file() and "parents" in json.loads(saved.read_text()).get("sampling", {})):
+            config.setdefault("sampling", {})["parents"] = resolve_parent_count(config)
+
     root_call(_initialize_output, config, system, target, resume, parent_run)
     from .progress import RunProgress
 
@@ -692,7 +702,12 @@ def _resume_with_path_scoped(path, config, system, *, parallel, execution, adapt
         try:
             root_call(extend_auto_rate_budget, path, auto_max_rounds)
         except ValueError as error:
-            raise InputError(str(error)) from error
+            message = getattr(error, "root_exception_message", None)
+            if message is None:
+                prefix = "Root stage failed: ValueError: "
+                text = str(error)
+                message = text[len(prefix):] if text.startswith(prefix) else text
+            raise InputError(message) from error
         except RuntimeError as error:
             prefix = "Root stage failed: ValueError: "
             message = str(error)
@@ -1061,7 +1076,9 @@ def _prepare(job, *, numerical=False, _resolved=None):
     spec = _spec(job)
     config, system = spec.resolve() if _resolved is None else _resolved
     key = select_workflow_key(config)
-    handler = WORKFLOW_HANDLERS.get(key) or WORKFLOW_HANDLERS.get(config.get("task"))
+    handler = WORKFLOW_HANDLERS.get(key)
+    if handler is None or handler.prepare is None:
+        handler = WORKFLOW_HANDLERS.get(config.get("task"))
     prep_meta = (
         handler.prepare(config, system, numerical=numerical)
         if handler is not None and handler.prepare is not None

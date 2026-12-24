@@ -153,7 +153,11 @@ private:
 #endif
     }
     void ensure_parallel_scratch(){
-        const size_t need=max_threads()*c.beads*8;
+        const size_t threads=max_threads();
+        if(c.beads>0 && threads>std::numeric_limits<size_t>::max()/(16*c.beads)){
+            throw std::overflow_error("thermal parallel scratch size overflow");
+        }
+        const size_t need=threads*c.beads*8;
         if(parallel_xr.size()!=need){
             parallel_xr.resize(need);parallel_xi.resize(need);parallel_tmp.resize(2*need);
         }

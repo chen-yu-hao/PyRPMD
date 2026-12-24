@@ -149,7 +149,10 @@ PyObject* free_step_batch(PyObject*, PyObject* args) {
             c->propagate(qb, pb, work.data());
         } else if (c->threads > 1 && count * elems >= kOmpMinCayleyElements) {
             const int nthreads = static_cast<int>(std::min<Py_ssize_t>(c->threads, count));
-            std::vector<double> work(static_cast<size_t>(nthreads) * static_cast<size_t>(wsize));
+            const size_t total_work = pyrpmd_native::checked_mul_size(
+                static_cast<size_t>(nthreads), static_cast<size_t>(wsize),
+                "cayley batch workspace overflow");
+            std::vector<double> work(total_work);
             ReleaseGIL release;
 #ifdef _OPENMP
 #pragma omp parallel num_threads(nthreads)

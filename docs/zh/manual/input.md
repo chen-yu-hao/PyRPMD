@@ -111,12 +111,14 @@ FES 中是两次保存样本之间的时间。
 | `analysis.bootstrap` | 20 | 仅为较短的分析预算，不是精度目标；metadynamics 和 OPES 为 0；不接受 1 |
 | `analysis.bootstrap_workers` | 跟随 `parallel.trajectory_workers` | 覆盖 MBAR bootstrap 工作进程数；`1` 强制串行执行，MPI 下保持默认串行，实际并发数受估算内存上限约束 |
 | `analysis.min_count` | 1 | 样本更少的 bin 被 mask |
+| `sampling.parents` | 热初态 `drpmd` 默认为 2 | 母链数最多为碰撞总数，与 worker 数无关 |
 | `collision.trajectories` / `max_time` | 4 / `100 fs` | 仅 `drpmd` |
 | `collision.sampling` / `bmax` | `thermal_flux` / `auto` = R0/4 | `auto` 时不报告热速率 |
 | `outcomes.exit_distance` / `persistence` | R0 / `1 fs` | 仅 `drpmd` |
 
-`pyrpmd validate INPUT --write-resolved resolved.json` 写出前端解析后的输入。部分工作流设置，例如自动生成的
-速率窗口和自适应计划，在运行阶段解析并记录到相应采样输出中。
+`pyrpmd validate INPUT --write-resolved resolved.json` 写出前端解析后的输入。
+气相速率的 `pmf_plan.umbrella` 列出初始窗口中心 `centers`，以及共用的 `kappa_au` 或与中心顺序对应的
+逐窗刚度 `kappa_au_by_window`。自适应采样可在运行时进一步调整窗口。
 
 FES、metadynamics 和 OPES 可通过 `sampling.thermostat_params` 选择正则系综恒温器，
 包括 `nhc`、SVR 和正则 GLE（见[统一传播栈（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/propagation-stack.md)）。新模式将恒温器辅助变量及随机数状态与采样历史一起保存，
@@ -128,7 +130,7 @@ FES、metadynamics 和 OPES 可通过 `sampling.thermostat_params` 选择正则�
 | --- | --- | --- |
 | `rate.pmf_method` | `ui` | 高斯 umbrella integration；可显式选择 `mbar` |
 | 初始伞中心 | 从 -0.05 到 1.05 的 23 个等距点 | 无量纲反应坐标步长 0.05 |
-| 伞刚度 | `50 / beta` | 无量纲反应坐标的物理谐和刚度，即 50 kBT |
+| 伞刚度 | schema 1 为 `50 / beta`，schema 2 为 `500 / beta` | 无量纲反应坐标的物理谐和刚度；schema 2 的隐式窗口更窄 |
 | `rate.pmf_points` | 401 | UI 积分网格数，不是实际采样窗口数 |
 | `recrossing.parent_replicas` / `parent_samples` | 2 / 4 | 旧 schema 1 可继承 `sampling.parents`；新版分阶段输入使用独立的母链默认值 |
 | `recrossing.equilibration` / `parent_interval` / `child_time` | `20 fs` / `5 fs` / `50 fs` | 均需针对实际反应做收敛检查 |

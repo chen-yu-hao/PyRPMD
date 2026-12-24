@@ -206,7 +206,9 @@ class TorchPES:
 
     def _unpack_output(self, out, frames):
         force = virial = stress = None
-        if isinstance(out, dict):
+        if isinstance(out, TensorPESResult):
+            energy, force, virial = out.energy, out.forces, out.virial
+        elif isinstance(out, dict):
             energy = out.get("energy", out.get("energies"))
             force, virial, stress = out.get("forces"), out.get("virial"), out.get("stress")
             if virial is not None and stress is not None:

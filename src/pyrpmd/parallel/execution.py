@@ -18,6 +18,7 @@ from multiprocessing.util import Finalize
 import os
 import pickle
 import sys
+import threading
 from typing import Any
 
 import numpy as np
@@ -144,6 +145,27 @@ def _make_root_error(error_payload) -> BaseException:
     return exc
 
 
+def _serializable_exc_type(exc: BaseException) -> type[BaseException]:
+    """Return a picklable exception class preserving the root exception hierarchy."""
+    candidate = getattr(exc, "root_exception_type", type(exc))
+    if not isinstance(candidate, type) or not issubclass(candidate, BaseException):
+        candidate = type(exc)
+    for cls in candidate.__mro__:
+        if not issubclass(cls, BaseException):
+            continue
+        if (
+            getattr(cls, "__module__", None) in (None, "<locals>")
+            or "<locals>" in getattr(cls, "__qualname__", "")
+        ):
+            continue
+        try:
+            pickle.dumps(cls)
+            return cls
+        except Exception:
+            continue
+    return RuntimeError
+
+
 def root_call(function, *args, **kwargs):
     """Run analysis/I/O on root and broadcast its value or its exception."""
     payload = None
@@ -151,13 +173,7 @@ def root_call(function, *args, **kwargs):
         try:
             payload = (function(*args, **kwargs), None)
         except Exception as exc:
-            exc_type = type(exc)
-            serializable_type = (
-                exc_type
-                if getattr(exc_type, "__module__", None) not in (None, "<locals>")
-                and "<locals>" not in getattr(exc_type, "__qualname__", "")
-                else RuntimeError
-            )
+            serializable_type = _serializable_exc_type(exc)
             payload = (None, (serializable_type, _result_error(exc), str(exc)))
     value, error = broadcast(payload)
     if error is not None:
@@ -451,13 +467,29 @@ class _Context:
 
 
 _CONTEXT_VAR: ContextVar[Any] = ContextVar("pyrpmd_parallel_context", default=None)
-_CONTEXT = None
+_THREAD_CONTEXT = threading.local()
 _TASK_POTENTIAL_TRANSFORM = ContextVar("pyrpmd_task_potential_transform", default=None)
+
+
+def _thread_context():
+    stack = getattr(_THREAD_CONTEXT, "stack", None)
+    return stack[-1] if stack else None
+
+
+def __getattr__(name: str):
+    if name == "_CONTEXT":
+        return _current_context()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _current_context():
     ctx = _CONTEXT_VAR.get()
-    return ctx if ctx is not None else _CONTEXT
+    if ctx is not None:
+        return ctx
+    ctx = _thread_context()
+    if ctx is not None:
+        return ctx
+    return globals().get("_CONTEXT")
 
 
 @contextmanager
@@ -479,11 +511,13 @@ def _task_potential_transform(transform):
 
 @contextmanager
 def _context(plan, slot, comm=None, engine_comm=None):
-    global _CONTEXT
     ctx = _Context(plan, slot, comm, engine_comm=engine_comm)
+    stack = getattr(_THREAD_CONTEXT, "stack", None)
+    if stack is None:
+        stack = []
+        _THREAD_CONTEXT.stack = stack
+    stack.append(ctx)
     token = _CONTEXT_VAR.set(ctx)
-    previous = _CONTEXT
-    _CONTEXT = ctx
     try:
         with ctx.cleanup:
             yield ctx
@@ -500,7 +534,8 @@ def _context(plan, slot, comm=None, engine_comm=None):
                         errors.append(_result_error(exc))
         finally:
             _CONTEXT_VAR.reset(token)
-            _CONTEXT = previous
+            if stack and stack[-1] is ctx:
+                stack.pop()
         if errors:
             raise RuntimeError("MPI PES cleanup failed: " + "; ".join(errors))
 
@@ -622,9 +657,11 @@ def make_task_potential(spec, system):
         device = plan.devices[
             (context.slot // plan.trajectories_per_gpu) % len(plan.devices)
         ]
-        spec["device"] = device
-        # Device choice is process-local. It does not modify visible device IDs.
-        kind = spec.get("provider", spec.get("type", "builtin")) if isinstance(spec, dict) else None
+        if isinstance(spec, dict):
+            spec["device"] = device
+            kind = spec.get("provider", spec.get("type", "builtin"))
+        else:
+            kind = None
         provider_spec = get_provider_spec(kind) if isinstance(kind, str) else None
         if kind in ("cabi", "native"):
             # C ABI providers receive runtime options through the opaque params

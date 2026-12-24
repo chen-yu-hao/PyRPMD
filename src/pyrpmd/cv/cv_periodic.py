@@ -208,14 +208,7 @@ class LinearProjection(_AffineCoordinate):
         check_unmodified_native(
             self,
             type(self),
-            {
-                "value": LinearProjection.value,
-                "value_and_jacobian": LinearProjection.value_and_jacobian,
-                "centroid_value_gradient": _AffineCoordinate.centroid_value_gradient,
-                "centroid_value_gradient_hessian": _AffineCoordinate.centroid_value_gradient_hessian,
-                "centroid_value_gradient_hvp": _AffineCoordinate.centroid_value_gradient_hvp,
-                "_affine_gradient": LinearProjection._affine_gradient,
-            },
+            _LINEAR_PROJECTION_METHODS,
             "projection",
         )
         gradient = np.asarray(self._affine_gradient(), float)
@@ -249,3 +242,13 @@ therefore refer to explicit periodic images. Units are dimensionless.
         vector = np.linalg.inv(self.cell)[:, self.axis]
         super().__init__(atom, vector, masses, **kwargs)
         self.direction = vector
+
+
+_LINEAR_PROJECTION_METHODS = {
+    "value": LinearProjection.value,
+    "value_and_jacobian": LinearProjection.value_and_jacobian,
+    "centroid_value_gradient": _AffineCoordinate.centroid_value_gradient,
+    "centroid_value_gradient_hessian": _AffineCoordinate.centroid_value_gradient_hessian,
+    "centroid_value_gradient_hvp": _AffineCoordinate.centroid_value_gradient_hvp,
+    "_affine_gradient": LinearProjection._affine_gradient,
+}

@@ -29,7 +29,7 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
-      - run: python -m pip install -e '.[docs]'
+      - run: python -m pip install -e '.[docs]' pytest
       - name: Build searchable HTML and single-page manual (English, Chinese under zh/)
         run: |
           python -m sphinx -W --keep-going -b html docs docs/_build/html
@@ -38,6 +38,8 @@ jobs:
           python -m sphinx -W --keep-going -b singlehtml docs/zh docs/_build/singlehtml/zh
       - name: Keep the English and Chinese chapter sets identical
         run: diff <(ls docs/manual) <(ls docs/zh/manual)
+      - name: Verify documentation synchronization contracts
+        run: pytest -q tests/test_docs_sync.py
       - name: Run the documented quickstart and low-level API
         run: |
           python -m pyrpmd init "$RUNNER_TEMP/manual-starter"

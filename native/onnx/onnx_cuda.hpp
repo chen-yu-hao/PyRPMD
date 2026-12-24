@@ -29,6 +29,7 @@ public:
     void* ort_stream() const noexcept { return ort_stream_; }
 
     void sync_ort_stream();
+    void sync_pending_finalize();
 
     const double* prepare_input_and_wait_ort(
         void* caller_stream,
@@ -57,6 +58,8 @@ private:
     void* ort_stream_ = nullptr;
     void* in_ready_event_ = nullptr;
     void* out_ready_event_ = nullptr;
+    void* finalize_done_event_ = nullptr;
+    bool has_pending_finalize_ = false;
     double* d_scaled_positions_ = nullptr;
     size_t scaled_positions_cap_ = 0;
 };

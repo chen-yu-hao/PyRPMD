@@ -39,8 +39,9 @@ One supplied value replaces the saved worker/group counts; multiple supplied ali
 Unknown fields and invalid resource combinations raise `InputError` before execution.
 These overrides leave the saved input and scientific fingerprint unchanged; the workflow still
 checks checkpoint compatibility. PCET does not accept parallel or propagation overrides.
-For thermal dRPMD, set `sampling.parents` explicitly in the original input if you plan to change
-worker counts; legacy implicit parent allocation can otherwise reject a changed layout safely.
+Thermal dRPMD uses two parent chains by default and persists that choice in the resolved input.
+Set `sampling.parents` explicitly for another statistical design. Legacy runs recover their parent
+allocation from the original parallel settings in `input/resolved.json`.
 
 To extend fixed-window gas-phase rate production:
 

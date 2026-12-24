@@ -393,6 +393,9 @@ int32_t pyrpmd_pes_evaluate_v1(pyrpmd_pes_context_v1* c, const pyrpmd_pes_input_
             const char* input_names[] = {c->input_name.c_str()};
             const char* output_names[] = {c->energy_name.c_str(), c->force_name.c_str()};
             // Synchronous host evaluation with preallocated host outputs.
+#if PYRPMD_ONNX_HAS_CUDA
+            if (c->cuda) c->cuda->sync_pending_finalize();
+#endif
 #if PYRPMD_ONNX_HAS_CUDA_KERNELS
             if (c->scatter_nd_cuda) c->scatter_nd_cuda->ResetOutOfBoundsFlag();
 #endif

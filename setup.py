@@ -13,9 +13,10 @@ from setuptools.command.build_ext import build_ext
 
 
 def _resolve_cxx():
-    configured = shlex.split(sysconfig.get_config_var("CXX") or "")
+    posix = os.name != "nt"
+    configured = shlex.split(sysconfig.get_config_var("CXX") or "", posix=posix)
     if os.environ.get("CXX"):
-        return shlex.split(os.environ["CXX"])
+        return shlex.split(os.environ["CXX"], posix=posix)
     if configured and shutil.which(configured[0]):
         return configured
     return []
@@ -76,7 +77,7 @@ if os.environ.get("PYRPMD_NO_NATIVE", "0") != "1":
             ("CC", ("cc", "gcc", "clang")),
             ("CXX", ("c++", "g++", "clang++")),
         ):
-            configured = shlex.split(sysconfig.get_config_var(variable) or "")
+            configured = shlex.split(sysconfig.get_config_var(variable) or "", posix=os.name != "nt")
             if variable not in os.environ and (
                 not configured or shutil.which(configured[0]) is None
             ):

@@ -471,6 +471,6 @@ def make_workflow_torch_pes(provider, *, device=None, dtype=None):
         provider,
         actual,
         target_dtype,
-        {**provider.metadata, **adapter.metadata},
+        lambda: {**provider.metadata, **adapter.metadata},
         _evaluate_borrowed,
     )

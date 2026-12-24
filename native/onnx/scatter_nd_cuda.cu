@@ -507,15 +507,16 @@ void ScatterNDCudaRegistration::ResetOutOfBoundsFlag() noexcept {
     }
 }
 
-void ScatterNDCudaRegistration::ResetOutOfBoundsFlagAsync(void* cuda_stream) noexcept {
+void ScatterNDCudaRegistration::ResetOutOfBoundsFlagAsync(void* cuda_stream) {
     if (!impl_ || !impl_->dev_oob_flag) return;
-    int prev = 0;
-    const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
-    const bool switched = have_prev && (prev != impl_->device_id);
-    if (!switched || cudaSetDevice(impl_->device_id) == cudaSuccess) {
-        cudaMemsetAsync(const_cast<int32_t*>(impl_->dev_oob_flag), 0, sizeof(int32_t),
-                        static_cast<cudaStream_t>(cuda_stream));
-        if (switched) cudaSetDevice(prev);
+    CudaDeviceGuard guard(impl_->device_id);
+    const cudaError_t err = cudaMemsetAsync(
+        const_cast<int32_t*>(impl_->dev_oob_flag), 0, sizeof(int32_t),
+        static_cast<cudaStream_t>(cuda_stream));
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        throw std::runtime_error(
+            std::string("CUDA ScatterND OOB flag reset failed: ") + cudaGetErrorString(err));
     }
 }
 

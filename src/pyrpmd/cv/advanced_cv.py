@@ -341,11 +341,13 @@ class PathCV:
         return self.value_and_jacobian(q).value
 
     def semantic_signature(self) -> tuple:
+        from .cv import cv_semantic_signature
+
         cls = type(self)
         common = (cls.__module__, cls.__qualname__, getattr(self, "estimator", None), tuple(self.units), tuple(self.periods))
         if type(self) is not PathCV:
             return common + ((),)
-        return common + ((tuple(ref.semantic_signature() for ref in self.references), self.path_lambda, self.scale, self.component),)
+        return common + ((tuple(cv_semantic_signature(ref) for ref in self.references), self.path_lambda, self.scale, self.component),)
 
     def native_descriptor(self, natoms: int) -> dict:
         from .lowering import NotNative

@@ -42,6 +42,7 @@ from .input_rate_pmf import (
     resolve_rate_pmf_stage,
     rate_pmf_stage as rate_pmf_stage,
     rate_pmf_spec,
+    implicit_rate_kappa,
 )
 from .input_subspace import normalize_rate_subspace
 from .input_auto_rate import normalize_auto_rate_input
@@ -503,8 +504,6 @@ class JobSpec:
                 if unknown:
                     raise _unknown_fields(unknown, allowed, section)
         LivePotentialSpec = get_config_hook("LivePotentialSpec")
-        LivePotentialSpec = get_config_hook("LivePotentialSpec")
-        LivePotentialSpec = get_config_hook("LivePotentialSpec")
         if is_live_potential(d.get("potential")) and not isinstance(d["potential"], LivePotentialSpec):
             d["potential"] = LivePotentialSpec(d["potential"])
         normalize_rate_pmf_input(d, self.base_directory)
@@ -601,7 +600,9 @@ class JobSpec:
                 umbrella = resolved.setdefault("umbrella", {})
                 if not any(key in umbrella for key in
                            ("stiffness", "stiffness_au", "kappa", "force_constant", "force_matrix")):
-                    umbrella["kappa"] = 500.0 / resolved["beta"]
+                    umbrella["kappa"] = implicit_rate_kappa(
+                        resolved["beta"], resolved.get("schema_version", 1)
+                    )
             validate_workflow(resolved, system, materials=materials, source_pmf=source_pmf)
         return resolved, system
 

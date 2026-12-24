@@ -270,3 +270,112 @@ def test_double_well_confinement_fp32_parity_and_strict_torch_fp32():
     assert isinstance(_Float64TensorPot(), TensorPotential)
     with pytest.raises((PotentialError, ValueError)):
         TorchDynamics(_Float64TensorPot(), [1836.0], 1000.0, 4, 1.0, dtype=torch.float32)
+
+
+def test_pr226_audit_regressions(monkeypatch):
+    import threading
+    from pyrpmd.app.runner import prepare
+    from pyrpmd.config.input import JobSpec
+    from pyrpmd.cv.advanced_cv import PathCV
+    from pyrpmd.cv.cv import CVStack, SurfaceHeight
+    from pyrpmd.cv.cv_periodic import LinearProjection
+    from pyrpmd.cv.lowering import NotNative
+    from pyrpmd.parallel import execution, execution_plan, root_call
+    from pyrpmd.parallel.execution import _context as execution_context
+
+    # 1. Tempering PIMD prepare(numerical=True) must not crash on missing materials_options.
+    spec = JobSpec({
+        "schema_version": 1,
+        "task": "pimd",
+        "temperature": 300.0,
+        "beads": 2,
+        "dynamics": {"timestep": "0.5 fs"},
+        "system": {"symbols": ["H"], "geometry": [[0.0, 0.0, 0.0]]},
+        "potential": {"provider": "harmonic", "k": 1.0},
+        "sampling": {"equilibration_steps": 2, "production_steps": 4, "interval_steps": 2},
+        "tempering": {"temperatures": [300.0, 400.0], "exchange_interval": "1.0 fs"},
+    })
+    prep = prepare(spec, numerical=True)
+    assert prep["ready"] is True
+    assert "pes_check" in prep
+
+    # 2. Monkeypatch detection for LinearProjection and SurfaceHeight.
+    lp = LinearProjection(0, [1.0, 0.0, 0.0], [1836.0])
+    sh = SurfaceHeight([0], [1836.0], [0.0, 0.0, 1.0])
+    assert lp.native_descriptor(1)["kind"] == "linear"
+    assert sh.native_descriptor(1)["kind"] == "linear"
+    monkeypatch.setattr(LinearProjection, "value", lambda self, q: np.zeros(1))
+    with pytest.raises(NotNative):
+        lp.native_descriptor(1)
+    monkeypatch.setattr(SurfaceHeight, "_affine_gradient", lambda self: np.zeros((1, 3)))
+    with pytest.raises(NotNative):
+        sh.native_descriptor(1)
+
+    # 3. CVStack / PathCV semantic_signature works with custom plugin CVs lacking semantic_signature.
+    class _PluginCV:
+        dimension = 1
+        units = ("bohr",)
+        periods = (0.0,)
+        estimator = "centroid"
+
+        def value_and_jacobian(self, q):
+            raise NotImplementedError
+
+    plug = _PluginCV()
+    assert CVStack([plug]).semantic_signature()[0] == "stack"
+    path_cv = PathCV(
+        np.array([[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]]),
+        path_lambda=1.0,
+    )
+    assert path_cv.semantic_signature()
+
+    # 4. Parallel _context isolates concurrent threads via ContextVar.
+    plan = execution_plan()
+    barrier = threading.Barrier(2)
+    seen = {}
+
+    def _worker(slot):
+        with execution_context(plan, slot) as ctx:
+            barrier.wait(timeout=5.0)
+            seen[slot] = (execution._CONTEXT is ctx, execution._current_context() is ctx)
+            barrier.wait(timeout=5.0)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in (0, 1)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert seen == {0: (True, True), 1: (True, True)}
+    assert execution._CONTEXT is None
+
+    # 5. Nested root_call / dynamic exception subclasses produce picklable error classes.
+    import pickle
+    from pyrpmd.parallel.execution import _serializable_exc_type
+
+    def _nested_fail():
+        def _inner():
+            raise ValueError("inner boom")
+        root_call(_inner)
+
+    with pytest.raises(ValueError, match="inner boom") as exc_info:
+        root_call(_nested_fail)
+    ser = _serializable_exc_type(exc_info.value)
+    assert pickle.loads(pickle.dumps(ser)) is ValueError
+
+    # 6. TorchPES.from_provider works on non-TorchPES TensorPotential returning TensorPESResult.
+    torch = pytest.importorskip("torch")
+    from pyrpmd.engine.torch_backend import TorchPES
+    from pyrpmd.potentials.base import TensorPESResult
+
+    class _CustomTensorPot:
+        device = torch.device("cpu")
+        dtype = torch.float64
+        metadata = {"batch_independent": True}
+
+        def evaluate_tensor(self, q):
+            return TensorPESResult(0.5 * q.square().sum((1, 2)), -q)
+
+    adapted = TorchPES.from_provider(_CustomTensorPot())
+    q = torch.ones((2, 1, 3), dtype=torch.float64)
+    res = adapted.evaluate_tensor(q)
+    assert res.energy.shape == (2,) and res.forces.shape == (2, 1, 3)

@@ -156,3 +156,17 @@ def test_historical_resolved_input_keeps_its_implicit_spring(tmp_path):
     config.pop('umbrella')  # historical resolved inputs did not persist this default
     stage = _prepare(config, system, tmp_path, _write=False)
     assert stage['beta'] * stage['umbrella']['kappa'] == pytest.approx(50.)
+
+
+def test_schema1_fresh_input_keeps_legacy_implicit_spring(tmp_path):
+    from pyrpmd.input import JobSpec
+    from pyrpmd.workflows.rate_pmf import _prepare
+
+    source = Path(__file__).resolve().parents[1] / 'examples/rate/pilot.inp'
+    spec = JobSpec.from_file(source)
+    spec.data.pop('umbrella', None)
+    spec.data['schema_version'] = 1
+    config, system = spec.resolve()
+    assert config['umbrella']['kappa'] * config['beta'] == pytest.approx(50.)
+    stage = _prepare(config, system, tmp_path, _write=False)
+    assert stage['beta'] * stage['umbrella']['kappa'] == pytest.approx(50.)

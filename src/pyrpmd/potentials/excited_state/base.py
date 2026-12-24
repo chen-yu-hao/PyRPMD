@@ -1,5 +1,6 @@
 """Public excited-state provider framework API."""
 
+from ._provider import ExcitedStateProvider
 from ._types import (
     BackendFailure,
     BackendResult,
@@ -14,6 +15,7 @@ __all__ = [
     "BackendResult",
     "ExcitedStateBackend",
     "ExcitedStateFrameContext",
+    "ExcitedStateProvider",
     "ExcitedStateStatus",
     "ProviderStatistics",
 ]

@@ -28,7 +28,7 @@ public:
 
     void Attach(Ort::SessionOptions& options);
     void ResetOutOfBoundsFlag() noexcept;
-    void ResetOutOfBoundsFlagAsync(void* cuda_stream) noexcept;
+    void ResetOutOfBoundsFlagAsync(void* cuda_stream);
     bool ConsumeOutOfBoundsFlag() noexcept;
     const volatile int32_t* DeviceOutOfBoundsFlag() const noexcept;
 

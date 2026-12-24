@@ -326,7 +326,14 @@ struct Coordinate {
         const size_t n = d / 3;
         if (PyDict_Check(obj)) {
             auto* guard = PyDict_GetItemString(obj, "regular_branch_only");
-            if (guard) regular_branch_only = PyObject_IsTrue(guard) == 1;
+            if (guard) {
+                const int flag = PyObject_IsTrue(guard);
+                if (flag < 0) {
+                    PyErr_Clear();
+                    throw std::invalid_argument("native regular_branch_only flag is invalid");
+                }
+                regular_branch_only = (flag != 0);
+            }
         }
         {
             using namespace tagged;
@@ -889,7 +896,10 @@ struct Bias {
 
     static bool truth(PyObject* obj) {
         const int value = PyObject_IsTrue(obj);
-        if (value < 0) throw std::invalid_argument("native boolean field is invalid");
+        if (value < 0) {
+            PyErr_Clear();
+            throw std::invalid_argument("native boolean field is invalid");
+        }
         return value != 0;
     }
     static double wrap(double value, double period) {
@@ -1009,7 +1019,7 @@ struct Bias {
                 auto nodes = vector(field(obj, "grid_nodes"), cv.size());
                 grid_bins.resize(cv.size());
                 grid_nodes.resize(cv.size());
-                constexpr double kMaxExactGridInt = static_cast<double>(size_t{1} << 53);
+                constexpr double kMaxExactGridInt = static_cast<double>(uint64_t{1} << 53);
                 for (size_t i = 0; i < cv.size(); ++i) {
                     if (!std::isfinite(bins[i]) || !std::isfinite(nodes[i])
                             || bins[i] < 2. || std::floor(bins[i]) != bins[i]

@@ -473,7 +473,7 @@ class _SurfaceProjection(_AffineCoordinate):
             type(self),
             {
                 **_BUILTIN_CV_METHODS[_AffineCoordinate],
-                "_affine_gradient": _SurfaceProjection._affine_gradient,
+                "_affine_gradient": _BUILTIN_CV_METHODS[_SurfaceProjection]["_affine_gradient"],
             },
             "surface projection",
         )
@@ -1035,12 +1035,27 @@ class CVStack:
         return np.concatenate([_value_without_jacobian(cv, q) for cv in self.cvs])
 
     def semantic_signature(self) -> tuple:
-        return ("stack", tuple(c.semantic_signature() for c in self.cvs))
+        return ("stack", tuple(cv_semantic_signature(c) for c in self.cvs))
 
     def native_descriptor(self, natoms: int) -> dict:
         from .lowering import NotNative
 
         raise NotNative("CVStack lowers per-component via cv_descriptors")
+
+
+def cv_semantic_signature(cv) -> tuple:
+    """Return a CV's semantic signature, falling back safely for custom plugin CVs."""
+    fn = getattr(cv, "semantic_signature", None)
+    if callable(fn):
+        return fn()
+    cls = type(cv)
+    return (
+        cls.__module__,
+        cls.__qualname__,
+        getattr(cv, "estimator", None),
+        tuple(getattr(cv, "units", ())),
+        tuple(getattr(cv, "periods", ())),
+    )
 
 
 # Retain the original method identities so a class-level monkeypatch also
@@ -1054,11 +1069,12 @@ _BUILTIN_CV_METHODS = {
         name: getattr(cls, name)
         for name in (
             "value", "value_and_jacobian", "centroid_value_gradient",
-            "centroid_value_gradient_hessian", "centroid_value_gradient_hvp", "surfaces",
+            "centroid_value_gradient_hessian", "centroid_value_gradient_hvp",
+            "surfaces", "_affine_gradient",
         )
         if hasattr(cls, name)
     }
-    for cls in (*_VALUE_ONLY_TYPES, Angle, CVStack, _AffineCoordinate)
+    for cls in (*_VALUE_ONLY_TYPES, Angle, CVStack, _AffineCoordinate, _SurfaceProjection)
 }
 CVStack._NATIVE_METHODS = _BUILTIN_CV_METHODS[CVStack]
 

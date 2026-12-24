@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import numpy as np
 
+from pyrpmd.constants import AU_RATE_TO_CM3_S, KB_AU
 from pyrpmd.dynamics import State
 from pyrpmd.workflows import drpmd
 
@@ -29,6 +30,7 @@ def config():
         "system": {"separation_au": 4.0},
         "potential": {"provider": "free"},
         "sampling": {
+            "parents": 1,
             "equilibration_steps": 4,
             "interval_steps": 2,
             "andersen_interval": 2,
@@ -47,6 +49,23 @@ def config():
 
 
 class CollisionTests(unittest.TestCase):
+    def test_thermal_default_parent_count_is_independent_of_workers(self):
+        c = config()
+        c["sampling"].pop("parents")
+        c["collision"]["trajectories"] = 5
+        for workers in (1, 4):
+            with self.subTest(workers=workers):
+                c["parallel"] = {"backend": "process", "trajectory_workers": workers}
+                self.assertEqual(drpmd.resolve_parent_count(c), 2)
+        c["parallel"] = {"backend": "mpi", "trajectory_groups": 4}
+        self.assertEqual(drpmd.resolve_parent_count(c), 2)
+        c["collision"]["trajectories"] = 1
+        self.assertEqual(drpmd.resolve_parent_count(c), 1)
+
+    def test_constants_match_other_rate_workflows(self):
+        self.assertEqual(drpmd.KB, KB_AU)
+        self.assertEqual(drpmd.RATE_AU_TO_CM3_S, AU_RATE_TO_CM3_S)
+
     def test_flux_and_uniform_area_distributions(self):
         rng = np.random.default_rng(234)
         events = [drpmd.sample_collision(2.0, 3.0, 4.0, 5.0, rng) for _ in range(20000)]
@@ -80,6 +99,7 @@ class CollisionTests(unittest.TestCase):
 
     def test_two_parent_chains_split_total_and_keep_sampling_clock(self):
         c = config()
+        c["sampling"]["parents"] = 2
         c["parallel"] = {"backend": "process", "trajectory_workers": 2}
         with tempfile.TemporaryDirectory() as directory:
             result = drpmd.run_drpmd(c, system(), directory)

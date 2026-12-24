@@ -8,6 +8,7 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 
 from ..core.errors import BackendUnavailableError, PotentialError, PyRPMDError  # noqa: F401
+from ..core.provenance import LIVE_POTENTIAL_PROVIDER
 
 
 @dataclass(frozen=True)
@@ -90,16 +91,24 @@ class BorrowedTensorPotential:
         self.provider = provider
         self.device = device
         self.dtype = dtype
-        self._metadata = dict(metadata)
+        self._metadata_source = (
+            metadata
+            if callable(metadata)
+            else (None if metadata is None or metadata is getattr(provider, "metadata", None) else dict(metadata))
+        )
         self._evaluate_fn = evaluate_fn
 
     @property
     def metadata(self):
-        return dict(self._metadata)
+        if callable(self._metadata_source):
+            return dict(self._metadata_source())
+        if self._metadata_source is None:
+            return dict(self.provider.metadata)
+        return dict(self._metadata_source)
 
     @metadata.setter
     def metadata(self, value):
-        self._metadata = dict(value)
+        self._metadata_source = dict(value)
 
     def evaluate_tensor(self, positions):
         return self._evaluate_fn(positions)
@@ -110,20 +119,30 @@ def wrap_legacy_torch_pes(provider, device, dtype, metadata, evaluate_fn):
     mod = sys.modules.get("pyrpmd.engine.torch_backend")
     torch_pes_cls = getattr(mod, "TorchPES", None) if mod is not None else None
     if isinstance(torch_pes_cls, type):
+        source = (
+            metadata
+            if callable(metadata)
+            else (None if metadata is None or metadata is getattr(provider, "metadata", None) else dict(metadata))
+        )
+
         class _CompatBorrowedTorchPES(torch_pes_cls):
             def __init__(self):
                 self.provider = provider
                 self.device = device
                 self.dtype = dtype
-                self._metadata = dict(metadata)
+                self._metadata_source = source
 
             @property
             def metadata(self):
-                return dict(self._metadata)
+                if callable(self._metadata_source):
+                    return dict(self._metadata_source())
+                if self._metadata_source is None:
+                    return dict(self.provider.metadata)
+                return dict(self._metadata_source)
 
             @metadata.setter
             def metadata(self, value):
-                self._metadata = dict(value)
+                self._metadata_source = dict(value)
 
             def evaluate_tensor(self, positions):
                 return evaluate_fn(positions)
@@ -459,7 +478,7 @@ class LivePotentialSpec(Potential):
 
     def get(self, key, default=None):
         if key == "provider":
-            return self.metadata.get("provider", "live_potential")
+            return self.metadata.get("provider", LIVE_POTENTIAL_PROVIDER)
         if key == "device":
             dev = getattr(self.potential, "device", None)
             if dev is not None:
@@ -484,7 +503,7 @@ class LivePotentialSpec(Potential):
 
     def to_dict(self):
         return {
-            "provider": "live_potential",
+            "provider": LIVE_POTENTIAL_PROVIDER,
             "non_serializable": True,
             "target": self._description,
             "runtime_id": self._runtime_id,

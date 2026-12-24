@@ -114,7 +114,7 @@ mpiexec -n 5 pyrpmd run examples/drpmd/mpi_dynamic.py --output runs/dynamic-mpi
 
 dRPMD 首先沿持久热化母链生成可续跑的初始构型，再将每条碰撞轨迹独立加入队列。
 早停后立即释放组，任务索引、随机流和检查点保持不变，输出仍按任务顺序排列。
-比较布局或改变 worker 数时显式设置 `sampling.parents`。
+新建热初态 dRPMD 运行默认使用两条母链，与 worker 数无关。可通过 `sampling.parents` 指定母链数。
 任务异常停止新分配，等待已运行的组完成并释放势能上下文，再向全部 rank 报错；
 MPI 进程崩溃和网络故障由 launcher 处理。
 
@@ -147,8 +147,9 @@ pyrpmd extend runs/rate --production-steps 200000
 
 续跑读取保存的解析输入、体系或 PCET 模型、q/p、RNG 状态、阶段和历史。已完成的任务保持完成，校验失败的检查点会以
 错误终止续跑。worker 布局、后端和分块大小可以在续跑之间改变。worker 进程默认在任务之间复用势能对象
-（`parallel.reuse_potentials=true`），见[昂贵势能（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/performance-dynamics.md)。dRPMD 省略 `sampling.parents` 时母链数随执行槽数而定，
-若计划改变 worker 数，请显式设置 `parents`。
+（`parallel.reuse_potentials=true`），见[昂贵势能（英文）](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/performance-dynamics.md)。新运行会保存默认母链数。
+旧运行按 `input/resolved.json` 中的原始并行设置恢复母链数，即使中断前只保存了部分母链的检查点。
+静态调度且每批一条轨迹时，每条母链依次执行各自的碰撞任务。需要将碰撞分配给更多 worker 时，可使用动态调度。
 
 温度、珠子数、同位素、势能、时间步、积分器、CV 和采样设置构成运行身份，改变其中任何一项都需要新的输出目录。
 模型与插件文件的哈希属于运行身份；间接 Python 依赖、系统库和远程 i-PI 服务通过运行环境固定。

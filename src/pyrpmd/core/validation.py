@@ -215,3 +215,15 @@ def validated_real_array(
     if nonnegative and np.any(arr < 0):
         raise error_type(f"{name} must be nonnegative")
     return arr
+
+
+def __getattr__(name: str):
+    if name == "positive_quantity":
+        import importlib
+
+        return importlib.import_module(".units", __package__).positive_quantity
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | {"positive_quantity"})

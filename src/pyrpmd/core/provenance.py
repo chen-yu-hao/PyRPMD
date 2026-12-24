@@ -7,7 +7,7 @@ from copy import deepcopy
 
 from .errors import InputError
 
-LIVE_POTENTIAL_PROVIDER = "live_potential"
+LIVE_POTENTIAL_PROVIDER = "live_python"
 BATCHED_ML_PROVIDERS = frozenset({
     "mace-batched",
     "nequip-batched",

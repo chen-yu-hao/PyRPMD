@@ -179,6 +179,7 @@ CudaExecState::CudaExecState(int device_id) : device_id_(device_id) {
     cudaStream_t stream = nullptr;
     cudaEvent_t ev_in = nullptr;
     cudaEvent_t ev_out = nullptr;
+    cudaEvent_t ev_fin = nullptr;
     check_cuda(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "cudaStreamCreateWithFlags");
     ort_stream_ = static_cast<void*>(stream);
     try {
@@ -186,7 +187,10 @@ CudaExecState::CudaExecState(int device_id) : device_id_(device_id) {
         in_ready_event_ = static_cast<void*>(ev_in);
         check_cuda(cudaEventCreateWithFlags(&ev_out, cudaEventDisableTiming), "cudaEventCreateWithFlags(out)");
         out_ready_event_ = static_cast<void*>(ev_out);
+        check_cuda(cudaEventCreateWithFlags(&ev_fin, cudaEventDisableTiming), "cudaEventCreateWithFlags(finalize)");
+        finalize_done_event_ = static_cast<void*>(ev_fin);
     } catch (...) {
+        if (ev_fin) cudaEventDestroy(ev_fin);
         if (ev_out) cudaEventDestroy(ev_out);
         if (ev_in) cudaEventDestroy(ev_in);
         if (stream) cudaStreamDestroy(stream);
@@ -199,12 +203,20 @@ CudaExecState::~CudaExecState() noexcept {
     int prev = 0;
     const bool have_prev = (cudaGetDevice(&prev) == cudaSuccess);
     if (cudaSetDevice(device_id_) == cudaSuccess) {
+        if (has_pending_finalize_ && finalize_done_event_) {
+            cudaEventSynchronize(static_cast<cudaEvent_t>(finalize_done_event_));
+            has_pending_finalize_ = false;
+        }
         if (ort_stream_) {
             cudaStreamSynchronize(static_cast<cudaStream_t>(ort_stream_));
         }
         if (d_scaled_positions_) {
             cudaFree(d_scaled_positions_);
             d_scaled_positions_ = nullptr;
+        }
+        if (finalize_done_event_) {
+            cudaEventDestroy(static_cast<cudaEvent_t>(finalize_done_event_));
+            finalize_done_event_ = nullptr;
         }
         if (out_ready_event_) {
             cudaEventDestroy(static_cast<cudaEvent_t>(out_ready_event_));
@@ -228,6 +240,15 @@ CudaExecState::~CudaExecState() noexcept {
 void CudaExecState::sync_ort_stream() {
     CudaDeviceGuard guard(device_id_);
     check_cuda(cudaStreamSynchronize(static_cast<cudaStream_t>(ort_stream_)), "cudaStreamSynchronize");
+}
+
+void CudaExecState::sync_pending_finalize() {
+    if (!has_pending_finalize_) return;
+    CudaDeviceGuard guard(device_id_);
+    check_cuda(
+        cudaEventSynchronize(static_cast<cudaEvent_t>(finalize_done_event_)),
+        "cudaEventSynchronize(finalize_done)");
+    has_pending_finalize_ = false;
 }
 
 const double* CudaExecState::prepare_input_and_wait_ort(
@@ -263,6 +284,12 @@ const double* CudaExecState::prepare_input_and_wait_ort(
     const auto caller_stream = static_cast<cudaStream_t>(caller_stream_raw);
     const auto ort_stream = static_cast<cudaStream_t>(ort_stream_);
     const double* d_input = d_positions;
+
+    if (has_pending_finalize_) {
+        check_cuda(
+            cudaStreamWaitEvent(ort_stream, static_cast<cudaEvent_t>(finalize_done_event_), 0),
+            "cudaStreamWaitEvent(ort<-prev_finalize)");
+    }
 
     if (caller_stream != ort_stream) {
         const auto ev_in = static_cast<cudaEvent_t>(in_ready_event_);
@@ -312,6 +339,12 @@ void CudaExecState::finalize_outputs_on_caller_stream(
     const auto caller_stream = static_cast<cudaStream_t>(caller_stream_raw);
     const auto ort_stream = static_cast<cudaStream_t>(ort_stream_);
 
+    if (has_pending_finalize_) {
+        check_cuda(
+            cudaStreamWaitEvent(ort_stream, static_cast<cudaEvent_t>(finalize_done_event_), 0),
+            "cudaStreamWaitEvent(ort<-prev_finalize)");
+    }
+
     if (caller_stream != ort_stream) {
         const auto ev_out = static_cast<cudaEvent_t>(out_ready_event_);
         check_cuda(cudaEventRecord(ev_out, ort_stream), "cudaEventRecord(out_ready)");
@@ -329,6 +362,10 @@ void CudaExecState::finalize_outputs_on_caller_stream(
         d_positions, d_energies, d_forces, d_structure_status,
         b, dof, coordinate_factor, energy_factor, force_factor, d_oob_flag);
     check_cuda(cudaGetLastError(), "finalize_outputs_kernel launch");
+    check_cuda(
+        cudaEventRecord(static_cast<cudaEvent_t>(finalize_done_event_), caller_stream),
+        "cudaEventRecord(finalize_done)");
+    has_pending_finalize_ = true;
 }
 
 }  // namespace pyrpmd_onnx_cuda

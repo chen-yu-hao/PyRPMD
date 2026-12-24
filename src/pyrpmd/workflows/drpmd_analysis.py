@@ -19,10 +19,9 @@ import tempfile
 import numpy as np
 
 from pyrpmd.core.io import atomic_replace, jsonable
+from pyrpmd.core.constants import AU_RATE_TO_CM3_S as RATE_AU_TO_CM3_S
 from .drpmd_classification import _STATUSES
 from .drpmd_sampling import _field, validate_fragments
-
-RATE_AU_TO_CM3_S = (5.29177210903e-9) ** 3 / 2.4188843265857e-17
 
 
 def _wilson(successes, n, z=1.959963984540054):

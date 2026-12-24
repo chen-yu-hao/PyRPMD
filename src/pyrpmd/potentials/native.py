@@ -222,12 +222,12 @@ class NativePeriodicPES(Potential):
         with self.lock:
             self.cell, flags = validate_cell_pbc(get("cell"), get("pbc"))
             self.pbc = np.ascontiguousarray(flags, dtype=np.int32)
-        self.metadata = {
-            "supports_pbc": True,
-            "provider": "native_periodic",
-            "thread_safety": "serialized",
-            "execution_device": "cpu",
-        }
+            self.metadata = {
+                "supports_pbc": True,
+                "provider": "native_periodic",
+                "thread_safety": "serialized",
+                "execution_device": "cpu",
+            }
 
     _EVAL_SIGNATURE = ctypes.CFUNCTYPE(
         ctypes.c_int32,
@@ -298,9 +298,6 @@ __all__ = [
     "make_native_periodic_pes",
 ]
 
-
-LIBRARY_LOCKS = _LIBRARY_LOCKS
-LIBRARY_LOCKS_GUARD = _LIBRARY_LOCKS_GUARD
 
 _BUILTIN_CACHE = weakref.WeakKeyDictionary()
 _BUILTIN_CACHE_LOCK = threading.RLock()

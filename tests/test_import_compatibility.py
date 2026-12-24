@@ -98,6 +98,7 @@ def test_forwarding_packages_and_real_vtst_package():
 
     assert hasattr(vtst_pkg, "__path__")
     assert hasattr(vtst_pkg, "compute_vtst")
+    importlib.import_module("pyrpmd.vtst_core")
     assert sys.modules["pyrpmd.vtst_core"] is sys.modules["pyrpmd.vtst.vtst_core"]
 
 
@@ -290,3 +291,23 @@ def test_zero_top_level_import_cycles_and_layer_purity():
             strongconnect(m)
 
     assert sccs == []
+
+
+def test_restored_legacy_exports_and_live_provider_name():
+    import pyrpmd.engine as eng
+    import pyrpmd.validation as val
+    from pyrpmd.potentials.excited_state import base as es_base
+    from pyrpmd.core.provenance import LIVE_POTENTIAL_PROVIDER
+
+    for name in (
+        "AuxiliaryCompatibility",
+        "AuxiliaryLayout",
+        "AuxiliaryOperator",
+        "AuxiliaryPropagationCore",
+        "AuxiliarySplitPoint",
+        "validate_auxiliary_operator",
+    ):
+        assert hasattr(eng, name), name
+    assert callable(val.positive_quantity)
+    assert hasattr(es_base, "ExcitedStateProvider")
+    assert LIVE_POTENTIAL_PROVIDER == "live_python"

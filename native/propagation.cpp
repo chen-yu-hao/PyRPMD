@@ -293,6 +293,7 @@ PyObject* advance(PyObject*, PyObject* args) {
                     if (next_refresh < refresh_offsets.size() && refresh_offsets[next_refresh] == step) {
                         std::copy(cq, cq + S, refresh_backup_q.begin());
                         std::copy(cp, cp + S, refresh_backup_p.begin());
+                        refreshed_this_step = true;
                         const auto* source = refresh_source + static_cast<Py_ssize_t>(next_refresh) * S;
                         std::copy(source, source + S, cp);
                         if (refresh_projection == "centroid_constraint") {
@@ -310,7 +311,6 @@ PyObject* advance(PyObject*, PyObject* args) {
                         } else {
                             fixed.project(cq, cp, static_cast<size_t>(P));
                         }
-                        refreshed_this_step = true;
                     }
                     if (constraint) {
                         centroid(cq, center.data(), P, nd);
