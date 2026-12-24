@@ -2,7 +2,7 @@
 from pathlib import Path
 import re
 import numpy as np
-from ..constants import BOHR_ANGSTROM
+from ..core.constants import BOHR_ANGSTROM
 from .reference import ReferencePoint, _array
 
 
@@ -75,9 +75,9 @@ def export_qmdff_reference(point: ReferencePoint, prefix):
                      for i in range(n) for j in range(i+1, n)) + "\n\n"
     prefix.with_suffix(".out").write_text(out)
     # The mass field is unused by rdo; use PyRPMD's canonical atomic masses.
-    from ..system import _masses_for_symbols
-    masses = _masses_for_symbols(point.symbols)
-    from ..constants import AMU_TO_AU
+    from ..core.system import masses_for_symbols
+    masses = masses_for_symbols(point.symbols)
+    from ..core.constants import AMU_TO_AU
     masses = masses / AMU_TO_AU
     hess = header + "$atoms\n" + str(n) + "\n"
     hess += "\n".join(f"{s} {m:.12e} " + " ".join(f"{x:.17e}" for x in q)

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 from fnmatch import fnmatchcase
-import json
 import math
 from pathlib import Path
 import re
@@ -24,7 +23,7 @@ from pyrpmd.analysis import (
     project_path_subspace,
     subspace_instanton_defect,
 )
-from pyrpmd.analysis.subspace_rph import develop_path, project_rph_values, rph_bath
+from pyrpmd.analysis.subspace_rph import develop_path, project_rph_values
 from pyrpmd.constants import KB_AU
 from pyrpmd.input import InputError
 from pyrpmd.input_subspace import rate_subspace_options

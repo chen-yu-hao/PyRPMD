@@ -356,7 +356,6 @@ def test_workflow_publishes_versioned_identity_and_complete_bundle(monkeypatch, 
 
 
 def test_cli_dispatches_vtst_options(monkeypatch, tmp_path, capsys):
-    import json
 
     import pyrpmd.workflows.vtst as workflow
     from pyrpmd.cli import main

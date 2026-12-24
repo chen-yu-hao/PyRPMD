@@ -1,5 +1,4 @@
 """P256 parent binding contracts with synthetic data; no PES is evaluated."""
-from copy import deepcopy
 import hashlib
 import json
 from pathlib import Path

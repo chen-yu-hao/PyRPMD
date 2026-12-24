@@ -153,12 +153,12 @@ def verify_adapter(model):
 def _source_identity():
     import pyrpmd
     root = Path(__file__).resolve().parents[2]
-    files = ["src/pyrpmd/system.py", "src/pyrpmd/geometry.py", "src/pyrpmd/input.py",
-             "src/pyrpmd/runner.py", "src/pyrpmd/constants.py", "src/pyrpmd/units.py",
-             "src/pyrpmd/dynamics.py", "src/pyrpmd/propagation.py", "native/cayley.cpp",
+    files = ["src/pyrpmd/core/system.py", "src/pyrpmd/core/geometry.py", "src/pyrpmd/config/input.py",
+             "src/pyrpmd/app/runner.py", "src/pyrpmd/core/constants.py", "src/pyrpmd/core/units.py",
+             "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/engine/propagation.py", "native/cayley.cpp",
              "src/pyrpmd/potentials/base.py", "src/pyrpmd/potentials/python.py",
              "src/pyrpmd/potentials/optional.py",
-             "src/pyrpmd/workflows/materials.py", "src/pyrpmd/trajectory.py",
+             "src/pyrpmd/workflows/materials.py", "src/pyrpmd/core/trajectory.py",
              "src/pyrpmd/analysis/diffusion.py",
              "benchmarks/materials/ni_h_eam.py"]
     try:

@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import copy
 import math
-from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -17,17 +15,13 @@ from pyrpmd.exchange_winding import GaussianWindingKernel
 from pyrpmd.geometry import FixedCellGeometry
 from pyrpmd.gle_parameters import generate_optimal_gle
 from pyrpmd._gle_fitting import fit_optimal_gle
-from pyrpmd.pimd_methods import SuzukiChinPotential, bosonic_exchange
+from pyrpmd.pimd_methods import SuzukiChinPotential
 from pyrpmd.potentials import (
-    DoubleWellPotential,
-    FreePotential,
     HarmonicPotential,
-    MorsePairPotential,
     PESResult,
     PeriodicCosinePotential,
     PythonPotential,
 )
-from pyrpmd.potentials.cache import StepEvaluationCache
 from pyrpmd._qcmd_geometry import QuasiCentroidConstraint, TriatomicQuasiCentroid
 from pyrpmd._qcmd_sampling import ConstrainedQuasiCentroidSampler
 from pyrpmd.system import System
@@ -681,14 +675,15 @@ def test_active_learning_mace_configurable_options_and_no_per_eval_check(monkeyp
 
 def test_fp32_torch_workflow_bridge_detach_safety_and_rollback():
     torch = pytest.importorskip("torch")
+    from pyrpmd.engine.torch_backend import TensorPESResult, TorchDynamics, TorchPES, TorchState
     from pyrpmd.potentials import TorchPotential, _LivePotentialSpec
-    from pyrpmd.torch_backend import TensorPESResult, TorchPES
-    from pyrpmd.workflows.torch_materials import _FP32TorchDynamics, _FP32TorchState, _FP32WorkflowPES
+    from pyrpmd.potentials.torch_workflow import make_workflow_torch_pes
 
-    # 1. Zero-arg as_torch_pes() bridge works cleanly in float32
+    # 1. Zero-arg as_torch_pes() bridge works cleanly in float32 via unified workflow PES
     class _ZeroArgBridgePES(TorchPES):
         def __init__(self):
             self.device = torch.device("cpu")
+            self.dtype = torch.float32
             self.metadata = {"provider": "mock-bridge", "batch_independent": True, "execution_device": "cpu"}
 
         def evaluate_tensor(self, q):
@@ -699,56 +694,72 @@ def test_fp32_torch_workflow_bridge_detach_safety_and_rollback():
     class _BridgeProvider:
         device = "cpu"
         closed = False
-        metadata = {"provider": "mock-bridge", "batch_independent": True, "execution_device": "cpu"}
+        dtype = "float32"
+        metadata = {"provider": "mock-bridge", "batch_independent": True, "execution_device": "cpu", "dtype": "float32"}
 
         def as_torch_pes(self):
             return _ZeroArgBridgePES()
 
-    fp32_bridge = _FP32WorkflowPES(_BridgeProvider(), "cpu")
+    fp32_bridge = make_workflow_torch_pes(_BridgeProvider(), device="cpu", dtype=torch.float32)
     q0 = torch.tensor([[[[0.2, -0.1, 0.3], [-0.2, 0.1, 0.0]]]], dtype=torch.float32)
-    out_b = fp32_bridge.evaluate_tensor(q0)
+    out_b = fp32_bridge.evaluate_tensor(q0.reshape(1, 2, 3))
     assert out_b.energy.dtype == torch.float32 and not out_b.energy.requires_grad
     assert out_b.forces.dtype == torch.float32 and not out_b.forces.requires_grad
 
-    # 2. Safety rejections: closed, non-batch-independent, monkeypatched TorchPotential.evaluate
+    # 2. Safety rejections: closed, non-batch-independent, overridden evaluate, no silent float64->float32 fallback
     closed_bridge = _BridgeProvider()
     closed_bridge.closed = True
     with pytest.raises(ValueError, match="closed"):
-        _FP32WorkflowPES(closed_bridge, "cpu")
+        make_workflow_torch_pes(closed_bridge, device="cpu", dtype=torch.float32)
 
     class _HarmonicNet(torch.nn.Module):
-        def __init__(self):
+        def __init__(self, *, dtype=torch.float32):
             super().__init__()
-            self.scale = torch.nn.Parameter(torch.tensor(0.3, dtype=torch.float64))
+            self.scale = torch.nn.Parameter(torch.tensor(0.3, dtype=dtype))
 
         def forward(self, q):
             return 0.5 * self.scale * (q * q).sum(dim=(1, 2))
 
-    unmarked = TorchPotential(_HarmonicNet(), device="cpu")
+    unmarked = TorchPotential(_HarmonicNet(dtype=torch.float64), device="cpu")
     with pytest.raises(ValueError, match="batch-independent"):
-        _FP32WorkflowPES(unmarked, "cpu")
+        make_workflow_torch_pes(unmarked, device="cpu", dtype=torch.float64)
 
-    good_tp = TorchPotential(_HarmonicNet(), device="cpu", batch_independent=True)
+    good_tp = TorchPotential(_HarmonicNet(dtype=torch.float64), device="cpu", batch_independent=True)
     good_tp.evaluate = lambda q: PESResult(np.zeros(len(q)), np.zeros_like(q))
     with pytest.raises(ValueError, match="overridden Torch evaluator"):
-        _FP32WorkflowPES(good_tp, "cpu")
+        make_workflow_torch_pes(good_tp, device="cpu", dtype=torch.float64)
 
-    # 3. Detached outputs & multi-step propagation without autograd graph retention
-    clean_tp = TorchPotential(_HarmonicNet(), device="cpu", batch_independent=True)
-    fp32_tp = _FP32WorkflowPES(_LivePotentialSpec(clean_tp), "cpu")
-    res_tp = fp32_tp.evaluate_tensor(q0)
+    fp64_tp = TorchPotential(_HarmonicNet(dtype=torch.float64), device="cpu", batch_independent=True)
+    with pytest.raises(ValueError, match="float32"):
+        make_workflow_torch_pes(_LivePotentialSpec(fp64_tp), device="cpu", dtype=torch.float32)
+
+    # 3. Unified TorchPES / TorchDynamics(dtype=torch.float32) & DoubleWellPotential.as_torch_module
+    fp32_tp = TorchPES(_HarmonicNet(dtype=torch.float32), device="cpu", dtype=torch.float32, batch_independent=True)
+    res_tp = fp32_tp.evaluate_tensor(q0.reshape(1, 2, 3))
     assert res_tp.energy.dtype == torch.float32 and not res_tp.energy.requires_grad
     assert res_tp.forces.dtype == torch.float32 and not res_tp.forces.requires_grad
 
-    dyn = _FP32TorchDynamics(fp32_tp, np.array([1.0, 2.0]), 3.0, 1, 0.01,
-                             integrator="cayley-bcocb", thermostat="pile-l", gamma_centroid=0.5, seed=7)
-    st = _FP32TorchState(q0.clone(), dyn.sample_momenta(1))
+    from pyrpmd.potentials.builtin import DoubleWellPotential
+
+    dw_mod = DoubleWellPotential(height=0.02, width=1.0, confinement=0.25).as_torch_module(
+        dtype=torch.float32, device="cpu"
+    )
+    dw_pes = TorchPES(dw_mod, device="cpu", dtype=torch.float32, batch_independent=True)
+    dw_res = dw_pes.evaluate_tensor(q0.reshape(1, 2, 3))
+    assert dw_res.energy.dtype == torch.float32 and dw_res.forces.dtype == torch.float32
+
+    dyn = TorchDynamics(
+        fp32_tp, np.array([1.0, 2.0]), 3.0, 1, 0.01,
+        integrator="cayley-bcocb", thermostat="pile-l", gamma_centroid=0.5, seed=7,
+        dtype=torch.float32,
+    )
+    st = TorchState(q0.clone(), dyn.sample_momenta(1))
     assert not st.p.requires_grad
     dyn.propagate(st, 5)
     assert st.step == 5 and torch.isfinite(st.q).all() and not st.q.requires_grad
 
     # 4. Intermediate-step nonfinite energy rolls back state AND RNG generator
-    class _FailOnStep2PES:
+    class _FailOnStep2PES(TorchPES):
         device = torch.device("cpu")
         dtype = torch.float32
         slow = ()
@@ -758,17 +769,20 @@ def test_fp32_torch_workflow_bridge_detach_safety_and_rollback():
 
         def evaluate_tensor(self, q):
             self.calls += 1
-            e = 0.1 * (q * q).sum(dim=(2, 3))
+            e = 0.1 * (q * q).sum(dim=(1, 2))
             f = -0.2 * q
             if self.calls == 2:
                 e = e.clone()
-                e[0, 0] = float("nan")
-            return _FP32WorkflowPES._FP32_RES(e, f) if hasattr(_FP32WorkflowPES, "_FP32_RES") else TensorPESResult(e, f)
+                e[0] = float("nan")
+            return TensorPESResult(e, f)
 
     bad_pes = _FailOnStep2PES()
-    dyn_bad = _FP32TorchDynamics(bad_pes, np.array([1.0, 2.0]), 3.0, 1, 0.01,
-                                 integrator="cayley-bcocb", thermostat="pile-l", gamma_centroid=0.5, seed=9)
-    st_bad = _FP32TorchState(q0.clone(), dyn_bad.sample_momenta(1))
+    dyn_bad = TorchDynamics(
+        bad_pes, np.array([1.0, 2.0]), 3.0, 1, 0.01,
+        integrator="cayley-bcocb", thermostat="pile-l", gamma_centroid=0.5, seed=9,
+        dtype=torch.float32,
+    )
+    st_bad = TorchState(q0.clone(), dyn_bad.sample_momenta(1))
     q_before = st_bad.q.clone()
     p_before = st_bad.p.clone()
     rng_before = dyn_bad.generator.get_state().clone()
@@ -811,8 +825,8 @@ def test_spectroscopy_block_cap_over_4096_and_stateful_no_force_reuse(tmp_path):
         class _StatefulPot:
             metadata = {"provider": "custom_stateful", flag: True}
 
-            def evaluate(self, q):
-                calls[0] += 1
+            def evaluate(self, q, _calls=calls):
+                _calls[0] += 1
                 q = np.asarray(q, dtype=np.float64)
                 return PESResult(0.1 * np.sum(q * q, axis=(1, 2)), -0.2 * q)
 

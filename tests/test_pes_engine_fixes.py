@@ -8,7 +8,6 @@ import json
 import multiprocessing
 from pathlib import Path
 import pickle
-from types import SimpleNamespace
 
 import numpy as np
 import pytest

@@ -19,16 +19,16 @@ import numpy as np
 
 from ..analysis.spectroscopy import (relative_ir_spectrum, relative_raman_spectrum,
                                      relative_sfg_spectrum)
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..cmd import PACMDDynamics, _integer, _scalar
-from ..dynamics import Dynamics, State
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..engine.cmd import PACMDDynamics, validate_integer as _integer, validate_scalar as _scalar
+from ..engine.dynamics import Dynamics, State
 from ..potentials import make_potential
 from ..potentials.base import evaluate_checked
 from ..potentials.python import import_object
-from ..properties import CallablePropertyModel, TorchScriptPropertyModel, validate_property_result
-from ..sampling_block import MAX_SAMPLING_STEPS, propagate_sampling_block
-from ..units import parse_quantity
-from ..io import file_sha256, fingerprint, jsonable, plugin_module, referenced_files
+from ..engine.properties import CallablePropertyModel, TorchScriptPropertyModel, validate_property_result
+from ..engine.sampling_block import MAX_SAMPLING_STEPS, propagate_sampling_block
+from ..core.units import parse_quantity
+from ..core.io import file_sha256, fingerprint, jsonable, plugin_module, referenced_files
 from .fes import _fingerprint, write_json
 
 
@@ -241,7 +241,7 @@ def resolve_spectroscopy(config, system):
         lag = _integer(options["max_lag"], "max_lag", 2)
         if lag >= frames:
             raise ValueError("spectroscopy.max_lag must be smaller than saved production frames")
-    from ..analysis.spectroscopy import _polarization_component
+    from ..analysis.spectroscopy import polarization_component as _polarization_component
     component = _polarization_component(table.get("sfg_component", "xxz"))
     options["sfg_component"] = "".join("xyz"[i] for i in component)
     options["laser_wavenumber_cm1"] = table.get("laser_wavenumber_cm1")
@@ -281,7 +281,7 @@ def _model_identity(spec):
 
 def _load_correction_model(options):
     """Read an atomic model while binding it to the expected content digest."""
-    from ..qcmd import FQCMDModel, HCMDModel
+    from ..engine.qcmd import FQCMDModel, HCMDModel
 
     prefix, label = _CORRECTION_MODELS[options["method"]]
     path = options[f"{prefix}_model_file"]
@@ -308,7 +308,7 @@ def _engines(config, system, potential, options, rng):
         if tag is None or not np.isclose(_scalar(tag, "centroid_pmf_beta_au"), config["beta"], rtol=1e-10, atol=0):
             raise ValueError("f-CMD requires a provider declaring matching metadata['centroid_pmf_beta_au']")
     if options["method"] in _CORRECTION_MODELS:
-        from ..qcmd import FQCMDPotential, HCMDPotential, fqcmd_base_identity
+        from ..engine.qcmd import FQCMDPotential, HCMDPotential, fqcmd_base_identity
 
         model = _load_correction_model(options)
         model.validate_system(system, config["beta"],

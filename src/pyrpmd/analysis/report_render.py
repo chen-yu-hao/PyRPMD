@@ -70,7 +70,7 @@ def _line_plot(ax, plot, data_path, *, legend=True, linewidth=1.25):
             raise ValueError("Line x and y must have equal lengths")
         error = _errors(series.get("yerr"), len(x))
         label = str(series.get("label", ""))
-        rows.extend((label, a, b, lo, hi) for a, b, lo, hi in zip(x, y, *error))
+        rows.extend((label, a, b, lo, hi) for a, b, lo, hi in zip(x, y, *error, strict=False))
         valid = np.isfinite(x) & np.isfinite(y)
         if plot.get("xscale") == "log":
             valid &= x > 0
@@ -192,7 +192,7 @@ def _bar_plot(ax, plot, data_path):
     ax.set_xticks(x, labels, rotation=30 if any(len(v) > 9 for v in labels) else 0,
                   ha="right" if any(len(v) > 9 for v in labels) else "center")
     _write_csv(data_path, ["label", "y", "error_minus", "error_plus"],
-               ((label, value, lo, hi) for label, value, lo, hi in zip(labels, y, *error)))
+               ((label, value, lo, hi) for label, value, lo, hi in zip(labels, y, *error, strict=False)))
 
 
 def render_figures(plots, output, *, formats=("png", "pdf"), dpi=300, style="jctc"):

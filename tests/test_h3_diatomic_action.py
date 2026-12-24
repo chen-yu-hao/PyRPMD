@@ -212,7 +212,7 @@ class BKMP2DiatomicActionTests(unittest.TestCase):
             with self.subTest(v=v):
                 left, right = orbit.turning_points_bohr
                 result, error = quad(
-                    lambda r: np.sqrt(max(0, 2*MU*(orbit.energy_hartree-self.model.values(r))))/np.pi,
+                    lambda r, orbit=orbit: np.sqrt(max(0, 2*MU*(orbit.energy_hartree-self.model.values(r))))/np.pi,
                     left, right, epsabs=1e-11, epsrel=1e-11, limit=150)
                 self.assertLess(error, 2e-10)
                 self.assertAlmostEqual(result, v+0.5, places=9)

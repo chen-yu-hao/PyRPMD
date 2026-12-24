@@ -11,11 +11,11 @@ from pathlib import Path
 import numpy as np
 
 from ..analysis.fes_result import FESResult
-from ..cv import RPMDrateCoordinate, make_cvs
-from ..io import file_sha256, fingerprint, jsonable
-from ..input import fes_method, rate_pmf_options
-from ..propagation import scientific_config
-from ..system import System
+from ..cv.cv import RPMDrateCoordinate, make_cvs
+from ..core.io import file_sha256, fingerprint, jsonable
+from ..config.input import fes_method, rate_pmf_options
+from ..engine.propagation import scientific_config
+from ..core.system import System
 
 
 _SOURCE_FILES = {
@@ -71,7 +71,7 @@ def _coordinate_identity(cv):
 
 def read_source(config, system):
     """Validate source provenance, ensemble, units and reaction coordinate."""
-    from .rate import rate_coordinate
+    from .rate_constraints import rate_coordinate
 
     paths = source_paths(rate_pmf_options(config)["source"])
     result = FESResult.read(paths["directory"])

@@ -3,7 +3,6 @@
 import copy
 import json
 
-import numpy as np
 import pytest
 
 from pyrpmd.checkpoint import atomic_savez, load_checkpoint

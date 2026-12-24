@@ -1,7 +1,5 @@
 """Fused loops must preserve numerical and callback semantics, not just speed."""
 from pathlib import Path
-import copy
-import ctypes
 import shutil
 import subprocess
 
@@ -9,7 +7,7 @@ import numpy as np
 import pytest
 
 from pyrpmd.dynamics import Dynamics, State, native_capabilities
-from pyrpmd.cv import Cartesian, CVStack, Distance
+from pyrpmd.cv import Cartesian, CVStack
 from pyrpmd.bias import UmbrellaBias
 from pyrpmd.potentials.cabi import CABIPotential
 from pyrpmd.propagation import NativeUnavailableError, scientific_config

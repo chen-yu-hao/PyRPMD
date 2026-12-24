@@ -1,6 +1,5 @@
 """Collinear H + H2 model used by benchmarks/h3_subspace (low-temperature RPMD test)."""
 
-import importlib.util
 import sys
 from pathlib import Path
 

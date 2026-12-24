@@ -16,14 +16,13 @@ import tomllib
 
 import numpy as np
 
-from ..checkpoint import atomic_savez
-from ..constants import ATOMIC_TIME_S
-from ..dynamics import CayleyIntegrator
-from ..io import file_sha256, jsonable, write_json
-from ..nonadiabatic import _positive_integer
-from ..potentials import make_potential
+from ..core.checkpoint import atomic_savez
+from ..core.constants import ATOMIC_TIME_S
+from ..engine.dynamics import CayleyIntegrator
+from ..core.io import file_sha256, jsonable, write_json
+from ..nonadiabatic.nonadiabatic import positive_integer as _positive_integer
 from ..potentials.python import import_object
-from ..thermal_nrpmd import ThermalNRPMDDynamics, ThermalNRPMDSampler, thermal_population_rate
+from ..nonadiabatic.thermal_nrpmd import ThermalNRPMDDynamics, ThermalNRPMDSampler, thermal_population_rate
 
 
 def _fields(value, allowed, label):
@@ -57,8 +56,8 @@ _BUILTIN_RATE_MODELS = frozenset((
 
 
 def _resolve_rate_potential(config, base_directory, checker):
-    from ..input import InputError
-    from ..nonadiabatic_input import _model as _build_builtin_model
+    from ..config.input import InputError
+    from ..config.nonadiabatic_input import model as _build_builtin_model
     from ..potentials.nonadiabatic_models import DiscreteSpinBoson
 
     has_potential = "potential" in config
@@ -261,7 +260,7 @@ def run_nonadiabatic_rate(input_or_mapping, output):
         raise ValueError("nonadiabatic rate output must be a new or empty directory")
     provenance = {"config": config}
     if config["potential"]["provider"] == "nonadiabatic_model":
-        from ..nonadiabatic_registry import potential_from_identity
+        from ..nonadiabatic.nonadiabatic_registry import potential_from_identity
         potential = potential_from_identity(config["potential"]["model"])
     else:
         from ..potentials.diabatic import DiabaticPythonPotential

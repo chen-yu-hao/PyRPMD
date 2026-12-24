@@ -7,6 +7,7 @@ No alternative ONNX graph writer or dynamics kernel is introduced here.
 from __future__ import annotations
 
 import json
+from copy import deepcopy
 from pathlib import Path
 import shutil
 import subprocess
@@ -167,10 +168,11 @@ def run_jaxpip_job(
     max_frames_per_call=None,
     allow_unvalidated=False,
     resume=False,
+    runner=None,
 ):
     """Inject a fitted JaxPIP PES (ONNX C-ABI or direct JAX-DLPack GPU) into a JobSpec."""
-    from ..input import JobSpec
-    from ..runner import run
+    from ..config.input import JobSpec
+    from .runner_hook import resolve_job_runner
 
     if job is None:
         raise ValueError("job is required")
@@ -207,4 +209,4 @@ def run_jaxpip_job(
         else (JobSpec.from_file(job) if isinstance(job, (str, Path)) else JobSpec.from_mapping(job))
     )
     spec.data["potential"] = potential_spec
-    return run(spec, output=output, resume=resume)
+    return resolve_job_runner(runner)(spec, output=output, resume=resume)

@@ -1,6 +1,6 @@
 """Precollision survival checks use sparse NVE blocks and a common PES zero."""
 
-from contextlib import chdir, redirect_stdout, redirect_stderr
+from contextlib import chdir, redirect_stdout
 import copy
 import ctypes
 import io
@@ -19,7 +19,6 @@ import numpy as np
 from pyrpmd.cli import main
 from pyrpmd.dynamics import Dynamics, native_capabilities
 from pyrpmd.initial_states import PreparedInitialEnsemble
-from pyrpmd.input import JobSpec
 from pyrpmd.potentials import PESResult, Potential, make_potential
 from pyrpmd.potentials.native import NativePESBinding
 from pyrpmd.workflows import state_selected

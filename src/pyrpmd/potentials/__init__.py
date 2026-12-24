@@ -2,54 +2,52 @@
 
 from collections.abc import Mapping
 import importlib
-import uuid
 
+import numpy as np
+
+from ..core.geometry import validate_cell_pbc
+from ..core.provenance import (
+    LIVE_POTENTIAL_PROVIDER as _LIVE_POTENTIAL_PROVIDER,
+    energy_convention_identity,
+    is_live_potential,
+)
 from .base import (
+    BackendUnavailableError,
     PESResult,
     Potential,
     PotentialError,
-    BackendUnavailableError,
+    TensorPESResult,
+    TensorPotential,
+    check_potential,
+    close_all,
     evaluate_checked,
     validate_result,
-    check_potential,
 )
 from .builtin import (
+    DoubleWellPotential,
     FreePotential,
     HarmonicPotential,
     MorsePairPotential,
-    DoubleWellPotential,
     PeriodicCosinePotential,
     _parse_builtin_quantity,
 )
-from .python import (
-    PythonPotential,
-    RPMDratePotential,
-    _parse_finite_diff_step,
-    import_object,
-    unit_factors,
+from .registry import (
+    BUILTIN_MODELS,
+    LIFECYCLE_SPEC_FIELDS,
+    PHYSICAL_SPEC_FIELDS,
+    POTENTIAL_SPEC_FIELDS,
+    ProviderSpec,
+    batched_ml_providers,
+    get_provider_spec,
+    potential_spec_fields,
 )
-from .cabi import CABIPotential, build_object
-from .jax_dlpack import JAXDLPackPotential, _normalize_device_request
-from .jaxpip import JaxPIPPotential
-from .batched_ml import BATCHED_ML_PROVIDERS as _BATCHED_ML_PROVIDERS
-from ..geometry import validate_cell_pbc
-import numpy as np
 
-
-_LIVE_POTENTIAL_PROVIDER = "live_python"
-
-_PHYSICAL_SPEC_FIELDS = frozenset(
-    "provider type name library manifest factory module function initializer initializer_params "
-    "with_dimensions model weights device dtype units derivative params abi_version periodic virial "
-    "trajectory_batch_safe max_batch_frames model_directory basis checkpoint kind alpha position_unit energy_unit "
-    "atomic_numbers charge multiplicity max_frames_per_call allow_unvalidated batched finite_diff_step "
-    "k center batch_independent".split()
-)
-_LIFECYCLE_SPEC_FIELDS = {
-    "committee": frozenset({"provider", "type", "members"}),
-    "delta": frozenset({"provider", "type", "reference", "correction", "contracted_beads", "nbeads"}),
-}
-_POTENTIAL_SPEC_FIELDS = _PHYSICAL_SPEC_FIELDS.union(*_LIFECYCLE_SPEC_FIELDS.values())
+_is_live_potential = is_live_potential
+_PHYSICAL_SPEC_FIELDS = PHYSICAL_SPEC_FIELDS
+_LIFECYCLE_SPEC_FIELDS = LIFECYCLE_SPEC_FIELDS
+_POTENTIAL_SPEC_FIELDS = POTENTIAL_SPEC_FIELDS
+_potential_spec_fields = potential_spec_fields
+_BATCHED_ML_PROVIDERS = batched_ml_providers()
 
 _BUILTIN_QUANTITY_FIELDS = {
     "harmonic": {
@@ -73,68 +71,36 @@ _BUILTIN_QUANTITY_FIELDS = {
 }
 
 
-class _LivePotentialSpec(Potential):
-    """Non-serializable wrapper for a live Potential or Python callable in serial JobSpecs."""
+from .base import LivePotentialSpec
+_LivePotentialSpec = LivePotentialSpec
 
-    def __init__(self, potential, *, runtime_id=None):
-        inner = potential.potential if isinstance(potential, _LivePotentialSpec) else potential
-        self.potential = inner
-        self.metadata = dict(getattr(inner, "metadata", {}) or {})
-        self._runtime_id = runtime_id or ("runtime:" + uuid.uuid4().hex)
-        target = getattr(inner, "obj", inner)
-        module = getattr(target, "__module__", type(target).__module__)
-        qualname = getattr(target, "__qualname__", type(target).__qualname__)
-        self._description = f"{module}:{qualname}"
 
-    def evaluate(self, x):
-        return self.potential.evaluate(x)
+def _system_attr(system, key, default=None):
+    if isinstance(system, dict):
+        return system.get(key, default)
+    return getattr(system, key, default)
 
-    def close(self):
-        # The caller owns the live Potential's lifetime; workflows borrow it.
-        pass
 
-    def get(self, key, default=None):
-        if key == "provider":
-            return self.metadata.get("provider", _LIVE_POTENTIAL_PROVIDER)
-        if key == "device":
-            dev = getattr(self.potential, "device", None)
-            if dev is not None:
-                return str(dev)
-            exec_dev = self.metadata.get("execution_device")
-            if isinstance(exec_dev, str) and (exec_dev == "cpu" or exec_dev.startswith("cuda")):
-                return exec_dev
-            return default
-        return default
+def _needs_periodic_python_wrap(potential, cell, pbc):
+    from .python import PythonPotential
 
-    def __contains__(self, key):
+    if isinstance(potential, PythonPotential) or (
+        type(potential) is FreePotential and "evaluate" not in potential.__dict__
+    ):
         return False
-
-    def __deepcopy__(self, memo):
-        return self
-
-    def __reduce__(self):
-        raise TypeError(
-            "Live in-memory Potential objects cannot be serialized across process/MPI workers; "
-            "use an importable factory or [potential] table"
-        )
-
-    def to_dict(self):
-        return {
-            "provider": _LIVE_POTENTIAL_PROVIDER,
-            "non_serializable": True,
-            "target": self._description,
-            "runtime_id": self._runtime_id,
-        }
-
-    def __getattr__(self, name):
-        return getattr(self.potential, name)
-
-
-def _is_live_potential(obj):
-    """Return True for a live Potential instance or Python callable (not a mapping or class)."""
-    if isinstance(obj, (Mapping, type)):
+    meta = getattr(potential, "metadata", {}) or {}
+    cfg_cell = getattr(potential, "cell", None)
+    cfg_pbc = getattr(potential, "pbc", None)
+    if meta.get("supports_pbc") is True:
         return False
-    return callable(getattr(obj, "evaluate", None)) or callable(obj)
+    if (
+        cfg_cell is not None
+        and cfg_pbc is not None
+        and np.array_equal(cfg_cell, cell)
+        and np.array_equal(cfg_pbc, pbc)
+    ):
+        return False
+    return True
 
 
 def as_potential(
@@ -150,7 +116,9 @@ def as_potential(
     finite_diff_step=None,
 ):
     """Return a Potential-like object with ``.evaluate(q)`` from a provider or callable."""
-    if isinstance(potential, _LivePotentialSpec):
+    from .python import PythonPotential
+
+    if isinstance(potential, LivePotentialSpec):
         potential = potential.potential
     if isinstance(potential, type):
         raise TypeError(
@@ -159,22 +127,8 @@ def as_potential(
     needs_periodic_wrap = False
     if (cell is not None or pbc is not None) and callable(getattr(potential, "evaluate", None)):
         val_cell, val_pbc = validate_cell_pbc(cell, pbc)
-        if bool(val_pbc.any()) and not isinstance(potential, PythonPotential) and not (
-            type(potential) is FreePotential and "evaluate" not in potential.__dict__
-        ):
-            meta = getattr(potential, "metadata", {}) or {}
-            cfg_cell = getattr(potential, "cell", None)
-            cfg_pbc = getattr(potential, "pbc", None)
-            if not (
-                meta.get("supports_pbc") is True
-                or (
-                    cfg_cell is not None
-                    and cfg_pbc is not None
-                    and np.array_equal(cfg_cell, val_cell)
-                    and np.array_equal(cfg_pbc, val_pbc)
-                )
-            ):
-                needs_periodic_wrap = True
+        if bool(val_pbc.any()):
+            needs_periodic_wrap = _needs_periodic_python_wrap(potential, val_cell, val_pbc)
     has_wrapper_options = (
         units is not None
         or position_unit is not None
@@ -223,6 +177,8 @@ def _resolve_builtin_params(model, spec):
 
 
 def _validate_live_periodic(provider, cell, pbc):
+    from .python import PythonPotential
+
     periodic = bool(pbc.any())
     if isinstance(provider, (HarmonicPotential, MorsePairPotential, DoubleWellPotential)):
         if periodic:
@@ -259,63 +215,7 @@ def _validate_live_periodic(provider, cell, pbc):
         )
 
 
-def _potential_spec_fields(kind):
-    """One input schema for nested providers; model-specific params stay opaque."""
-    return _LIFECYCLE_SPEC_FIELDS.get(kind, _PHYSICAL_SPEC_FIELDS)
-
-
-def energy_convention_identity(config):
-    """Identify the ASE energy convention without constructing a calculator.
-
-    All named ASE-backed adapters now request force-consistent free energy.
-    Conservatively distinguish every such run from older default-energy runs,
-    even if a particular calculator returns the same value for both. Opaque
-    Python factories remain responsible for declaring their own provenance.
-    """
-    potential = config.get("potential", {})
-    if config.get("resume") and (
-        isinstance(potential, _LivePotentialSpec)
-        or (isinstance(potential, dict) and potential.get("provider") == _LIVE_POTENTIAL_PROVIDER)
-    ):
-        from ..input_schema import InputError
-
-        raise InputError(
-            "Checkpoint resume is unsupported for non-serializable live Potential instances "
-            "or Python callables; use an importable factory or [potential] table for resumable runs"
-        )
-    if isinstance(potential, _LivePotentialSpec):
-        if potential.metadata.get("provider") in ("ase", "mace", "nequip", "fairchem"):
-            return "ase-force-consistent-v1"
-        return None
-    if isinstance(potential, dict) and potential.get(
-        "provider", potential.get("type")
-    ) in ("ase", "mace", "nequip", "fairchem"):
-        return "ase-force-consistent-v1"
-    if config.get("task") == "network":
-        # Resolved networks store effective PES specifications in path jobs;
-        # arbitrary plugin parameters are not potential declarations.
-        for job in config.get("network", {}).get("jobs", []):
-            if energy_convention_identity(job["config"]) is not None:
-                return "ase-force-consistent-v1"
-    return None
-
-
-def validate_periodic_spec(config, system=None, *, _nested=False):
-    """Reject statically incompatible cell/provider choices without loading PESs.
-
-    A Python factory's declared capability still needs provider construction;
-    this preflight never imports factories, opens sockets, or loads model data.
-    """
-    if not isinstance(config, dict):
-        if isinstance(config, _LivePotentialSpec) and system is not None:
-            get = system.get if isinstance(system, dict) else lambda key, default=None: getattr(system, key, default)
-            cell, pbc = validate_cell_pbc(get("cell"), get("pbc"))
-            _validate_live_periodic(config.potential, cell, pbc)
-        return
-    get = system.get if isinstance(system, dict) else lambda key, default=None: getattr(system, key, default)
-    _, pbc = validate_cell_pbc(get("cell"), get("pbc"))
-    periodic = bool(pbc.any())
-    kind = config.get("provider", config.get("type", "builtin"))
+def _validate_common_spec(config, kind, _nested):
     if kind == _LIVE_POTENTIAL_PROVIDER:
         raise PotentialError(
             "Non-serializable live Potential/callable specifications cannot be reconstructed "
@@ -323,9 +223,7 @@ def validate_periodic_spec(config, system=None, *, _nested=False):
         )
     if "batch_independent" in config:
         if kind != "torch":
-            raise PotentialError(
-                "potential.batch_independent is supported only for provider='torch'"
-            )
+            raise PotentialError("potential.batch_independent is supported only for provider='torch'")
         if not isinstance(config["batch_independent"], (bool, np.bool_)):
             raise PotentialError("Torch batch_independent must be a boolean")
     if any(key in config for key in ("k", "center")):
@@ -333,18 +231,16 @@ def validate_periodic_spec(config, system=None, *, _nested=False):
             kind == "builtin" and config.get("name", config.get("model", "harmonic")) == "harmonic"
         )
         if not is_harmonic:
-            raise PotentialError(
-                "potential.k and potential.center are supported only for harmonic potentials"
-            )
+            raise PotentialError("potential.k and potential.center are supported only for harmonic potentials")
     if kind == "python" and "batched" in config:
         batched = config["batched"]
         if not (isinstance(batched, (bool, np.bool_)) or batched == "auto"):
             raise PotentialError("python batched must be a boolean or 'auto'")
     if "finite_diff_step" in config:
         if kind != "python":
-            raise PotentialError(
-                "potential.finite_diff_step is supported only for provider='python'"
-            )
+            raise PotentialError("potential.finite_diff_step is supported only for provider='python'")
+        from .python import _parse_finite_diff_step
+
         try:
             _parse_finite_diff_step(config["finite_diff_step"])
         except ValueError as error:
@@ -357,153 +253,207 @@ def validate_periodic_spec(config, system=None, *, _nested=False):
             )
         if not isinstance(config["trajectory_batch_safe"], (bool, np.bool_)):
             raise PotentialError("potential.trajectory_batch_safe must be a boolean")
-    if _nested or kind in _LIFECYCLE_SPEC_FIELDS:
-        unknown = set(config) - _potential_spec_fields(kind)
+    if _nested or kind in LIFECYCLE_SPEC_FIELDS:
+        unknown = set(config) - potential_spec_fields(kind)
         if unknown:
             raise PotentialError(f"Unknown {kind} potential fields: {', '.join(sorted(map(str, unknown)))}")
-    if kind in ("committee", "delta"):
-        children = config.get("members") if kind == "committee" else [config.get("reference"), config.get("correction")]
-        if not isinstance(children, (list, tuple)) or len(children) < 2 or any(not isinstance(child, dict) for child in children):
-            raise PotentialError(f"{kind} requires complete nested potential specifications")
-        for child in children:
-            validate_periodic_spec(child, system, _nested=True)
-    if kind in ("cabi", "native") and config.get("abi_version") is not None:
-        version = config["abi_version"]
-        if isinstance(version, (bool, np.bool_)) or not isinstance(version, (int, np.integer)) or version not in (1, 2):
-            raise PotentialError("C ABI abi_version must be 1 or 2")
-    if kind == "torch":
-        if not isinstance(config.get("periodic", False), (bool, np.bool_)):
-            raise PotentialError("Torch periodic must be a boolean")
-        if config.get("virial", "auto") not in ("auto", "autograd", "provided", "none"):
-            raise PotentialError("Torch virial must be auto, autograd, provided, or none")
     if "max_batch_frames" in config and kind not in _BATCHED_ML_PROVIDERS:
-        raise PotentialError(
-            "potential.max_batch_frames is supported only for batched ML providers"
-        )
-    if kind in _BATCHED_ML_PROVIDERS:
-        params = config.get("params", {})
-        if not isinstance(params, dict):
-            raise PotentialError("batched ML params must be a mapping")
-        for key in ("dtype", "virial", "max_batch_frames"):
-            if key in config and key in params:
-                raise PotentialError(f"Specify {key} in potential.{key} or params.{key}, not both")
-        if config.get("dtype", params.get("dtype", "float64")) not in ("float32", "float64"):
-            raise PotentialError("batched ML dtype must be float32 or float64")
-        if not isinstance(config.get("virial", params.get("virial", False)), (bool, np.bool_)):
-            raise PotentialError("batched ML virial must be a boolean")
-        max_batch_frames = config.get("max_batch_frames", params.get("max_batch_frames"))
-        if max_batch_frames is not None and not (
-            isinstance(max_batch_frames, str) and max_batch_frames == "auto"
-        ) and (
+        raise PotentialError("potential.max_batch_frames is supported only for batched ML providers")
+
+
+def _validate_lifecycle_spec(config, kind, system, periodic, pbc):
+    children = (
+        config.get("members")
+        if kind == "committee"
+        else [config.get("reference"), config.get("correction")]
+    )
+    if (
+        not isinstance(children, (list, tuple))
+        or len(children) < 2
+        or any(not isinstance(child, dict) for child in children)
+    ):
+        raise PotentialError(f"{kind} requires complete nested potential specifications")
+    for child in children:
+        validate_periodic_spec(child, system, _nested=True)
+
+
+def _validate_cabi_spec(config, kind, system, periodic, pbc):
+    version = config.get("abi_version")
+    if version is not None and (
+        isinstance(version, (bool, np.bool_))
+        or not isinstance(version, (int, np.integer))
+        or version not in (1, 2)
+    ):
+        raise PotentialError("C ABI abi_version must be 1 or 2")
+    if periodic and version == 1:
+        raise PotentialError("C ABI v1 is nonperiodic; use a cell-aware C ABI v2 library")
+
+
+def _validate_torch_spec(config, kind, system, periodic, pbc):
+    if not isinstance(config.get("periodic", False), (bool, np.bool_)):
+        raise PotentialError("Torch periodic must be a boolean")
+    if config.get("virial", "auto") not in ("auto", "autograd", "provided", "none"):
+        raise PotentialError("Torch virial must be auto, autograd, provided, or none")
+    if periodic and config.get("periodic") is not True:
+        raise PotentialError("Periodic Torch models require potential.periodic=true and a cell/PBC contract")
+
+
+def _validate_batched_ml_spec(config, kind, system, periodic, pbc):
+    params = config.get("params", {})
+    if not isinstance(params, dict):
+        raise PotentialError("batched ML params must be a mapping")
+    for key in ("dtype", "virial", "max_batch_frames"):
+        if key in config and key in params:
+            raise PotentialError(f"Specify {key} in potential.{key} or params.{key}, not both")
+    if config.get("dtype", params.get("dtype", "float64")) not in ("float32", "float64"):
+        raise PotentialError("batched ML dtype must be float32 or float64")
+    if not isinstance(config.get("virial", params.get("virial", False)), (bool, np.bool_)):
+        raise PotentialError("batched ML virial must be a boolean")
+    max_batch_frames = config.get("max_batch_frames", params.get("max_batch_frames"))
+    if (
+        max_batch_frames is not None
+        and not (isinstance(max_batch_frames, str) and max_batch_frames == "auto")
+        and (
             isinstance(max_batch_frames, (bool, np.bool_))
             or not isinstance(max_batch_frames, (int, np.integer))
             or int(max_batch_frames) < 1
-        ):
-            raise PotentialError(
-                "batched ML max_batch_frames must be a positive integer or 'auto'"
-            )
-    if periodic and kind in ("rpmdrate", "f2py", "diabatic_python", "pyscf"):
-        raise PotentialError(
-            f"Provider {kind!r} has no periodic cell/PBC contract"
         )
-    if periodic and kind in ("cabi", "native") and config.get("abi_version") == 1:
-        raise PotentialError("C ABI v1 is nonperiodic; use a cell-aware C ABI v2 library")
-    if periodic and kind == "torch" and config.get("periodic") is not True:
-        raise PotentialError("Periodic Torch models require potential.periodic=true and a cell/PBC contract")
-    if kind == "jax-dlpack":
-        if not any(config.get(key) is not None for key in ("model", "factory", "function")):
-            raise PotentialError(
-                "jax-dlpack requires potential.model, potential.factory, or potential.function"
-            )
-        if config.get("factory") is not None and config.get("function") is not None:
-            raise PotentialError("Specify either potential.factory or potential.function, not both")
-        params = config.get("params", {})
-        if not isinstance(params, dict):
-            raise PotentialError("jax-dlpack params must be a mapping")
-        if "dtype" in config and "dtype" in params:
-            raise PotentialError("Specify dtype in potential.dtype or params.dtype, not both")
-        if config.get("dtype", params.get("dtype", "float64")) != "float64":
-            raise PotentialError("jax-dlpack requires float64 precision")
-        if "device" in config:
-            try:
-                _normalize_device_request(config["device"])
-            except ValueError as error:
-                raise PotentialError(str(error)) from error
-        if not isinstance(config.get("periodic", False), (bool, np.bool_)):
-            raise PotentialError("jax-dlpack periodic must be a boolean")
-        if periodic and config.get("periodic") is not True:
-            raise PotentialError(
-                "Periodic jax-dlpack models require potential.periodic=true and a cell/PBC contract"
-            )
-        if config.get("virial", "auto") not in ("auto", "autograd", "provided", "none"):
-            raise PotentialError("jax-dlpack virial must be auto, autograd, provided, or none")
-        if config.get("derivative", "force") not in ("force", "gradient"):
-            raise PotentialError("jax-dlpack derivative must be force or gradient")
-        batched = config.get("batched", "auto")
-        if not (isinstance(batched, (bool, np.bool_)) or batched == "auto"):
-            raise PotentialError("jax-dlpack batched must be a boolean or 'auto'")
-        chunk = config.get("max_frames_per_call")
-        if (chunk is not None and (isinstance(chunk, (bool, np.bool_))
-                                   or not isinstance(chunk, (int, np.integer)) or chunk < 1)):
-            raise PotentialError("jax-dlpack max_frames_per_call must be a positive integer")
-        if config.get("units") is not None and (
-            config.get("position_unit") is not None or config.get("energy_unit") is not None
-        ):
-            raise PotentialError("Specify either potential.units or position_unit/energy_unit, not both")
-        units = config.get("units")
-        if units is None and (
-            config.get("position_unit") is not None or config.get("energy_unit") is not None
-        ):
-            units = {
-                "positions": config.get("position_unit", "bohr"),
-                "energy": config.get("energy_unit", "hartree"),
-            }
-        try:
-            unit_factors(units)
-        except (ValueError, TypeError, AttributeError) as error:
-            raise PotentialError(str(error)) from error
-    if kind == "jaxpip":
-        if periodic:
-            raise PotentialError("JaxPIP production binding is nonperiodic")
-        if not (config.get("model_directory") or config.get("basis")):
-            raise PotentialError("JaxPIP requires potential.basis or potential.model_directory")
-        if not (config.get("model") or config.get("checkpoint")
-                or config.get("model_directory")):
-            raise PotentialError("JaxPIP requires potential.model/checkpoint or model_directory")
-        if config.get("kind", "linear") not in ("linear", "nn"):
-            raise PotentialError("JaxPIP kind must be linear or nn")
-        if not isinstance(config.get("allow_unvalidated", False), (bool, np.bool_)):
-            raise PotentialError("JaxPIP allow_unvalidated must be boolean")
-        chunk = config.get("max_frames_per_call")
-        if (chunk is not None and (isinstance(chunk, (bool, np.bool_))
-                                   or not isinstance(chunk, (int, np.integer)) or chunk < 1)):
-            raise PotentialError("JaxPIP max_frames_per_call must be a positive integer")
-    if periodic and kind in ("deepmd", "deepmd-batched") and not pbc.all():
+    ):
+        raise PotentialError("batched ML max_batch_frames must be a positive integer or 'auto'")
+    if periodic and kind == "deepmd-batched" and not pbc.all():
         raise PotentialError("DeePMD requires all or no periodic axes; partial PBC is unsupported")
-    if periodic and kind == "openmm" and not pbc.all():
-        raise PotentialError("OpenMM requires all or no periodic axes; partial PBC is unsupported")
-    if kind in ("openmm", "lammps") and "units" in config:
-        raise PotentialError(f"{kind} reads fixed engine units; potential.units is unsupported")
-    if kind in ("builtin", "free", "harmonic", "morse_pair", "double_well", "periodic_cosine"):
-        model = config.get("name", config.get("model", kind if kind != "builtin" else "harmonic"))
-        if periodic and model not in ("free", "periodic_cosine"):
-            raise PotentialError(f"Builtin {model!r} is nonperiodic; periodic cells require a cell-aware PES")
-        if model == "periodic_cosine" and not periodic:
-            raise PotentialError("periodic_cosine requires a periodic cell")
+
+
+def _validate_jax_dlpack_spec(config, kind, system, periodic, pbc):
+    from .jax_dlpack import normalize_device_request
+    from .python import unit_factors
+
+    if not any(config.get(key) is not None for key in ("model", "factory", "function")):
+        raise PotentialError("jax-dlpack requires potential.model, potential.factory, or potential.function")
+    if config.get("factory") is not None and config.get("function") is not None:
+        raise PotentialError("Specify either potential.factory or potential.function, not both")
+    params = config.get("params", {})
+    if not isinstance(params, dict):
+        raise PotentialError("jax-dlpack params must be a mapping")
+    if "dtype" in config and "dtype" in params:
+        raise PotentialError("Specify dtype in potential.dtype or params.dtype, not both")
+    if config.get("dtype", params.get("dtype", "float64")) != "float64":
+        raise PotentialError("jax-dlpack requires float64 precision")
+    if "device" in config:
         try:
-            _resolve_builtin_params(model, config)
+            normalize_device_request(config["device"])
         except ValueError as error:
             raise PotentialError(str(error)) from error
+    if not isinstance(config.get("periodic", False), (bool, np.bool_)):
+        raise PotentialError("jax-dlpack periodic must be a boolean")
+    if periodic and config.get("periodic") is not True:
+        raise PotentialError(
+            "Periodic jax-dlpack models require potential.periodic=true and a cell/PBC contract"
+        )
+    if config.get("virial", "auto") not in ("auto", "autograd", "provided", "none"):
+        raise PotentialError("jax-dlpack virial must be auto, autograd, provided, or none")
+    if config.get("derivative", "force") not in ("force", "gradient"):
+        raise PotentialError("jax-dlpack derivative must be force or gradient")
+    batched = config.get("batched", "auto")
+    if not (isinstance(batched, (bool, np.bool_)) or batched == "auto"):
+        raise PotentialError("jax-dlpack batched must be a boolean or 'auto'")
+    chunk = config.get("max_frames_per_call")
+    if chunk is not None and (
+        isinstance(chunk, (bool, np.bool_)) or not isinstance(chunk, (int, np.integer)) or chunk < 1
+    ):
+        raise PotentialError("jax-dlpack max_frames_per_call must be a positive integer")
+    if config.get("units") is not None and (
+        config.get("position_unit") is not None or config.get("energy_unit") is not None
+    ):
+        raise PotentialError("Specify either potential.units or position_unit/energy_unit, not both")
+    units = config.get("units")
+    if units is None and (config.get("position_unit") is not None or config.get("energy_unit") is not None):
+        units = {
+            "positions": config.get("position_unit", "bohr"),
+            "energy": config.get("energy_unit", "hartree"),
+        }
+    try:
+        unit_factors(units)
+    except (ValueError, TypeError, AttributeError) as error:
+        raise PotentialError(str(error)) from error
+
+
+def _validate_jaxpip_spec(config, kind, system, periodic, pbc):
+    if periodic:
+        raise PotentialError("JaxPIP production binding is nonperiodic")
+    if not (config.get("model_directory") or config.get("basis")):
+        raise PotentialError("JaxPIP requires potential.basis or potential.model_directory")
+    if not (config.get("model") or config.get("checkpoint") or config.get("model_directory")):
+        raise PotentialError("JaxPIP requires potential.model/checkpoint or model_directory")
+    if config.get("kind", "linear") not in ("linear", "nn"):
+        raise PotentialError("JaxPIP kind must be linear or nn")
+    if not isinstance(config.get("allow_unvalidated", False), (bool, np.bool_)):
+        raise PotentialError("JaxPIP allow_unvalidated must be boolean")
+    chunk = config.get("max_frames_per_call")
+    if chunk is not None and (
+        isinstance(chunk, (bool, np.bool_)) or not isinstance(chunk, (int, np.integer)) or chunk < 1
+    ):
+        raise PotentialError("JaxPIP max_frames_per_call must be a positive integer")
+
+
+def _validate_builtin_spec(config, kind, system, periodic, pbc):
+    model = config.get("name", config.get("model", kind if kind != "builtin" else "harmonic"))
+    if periodic and model not in ("free", "periodic_cosine"):
+        raise PotentialError(f"Builtin {model!r} is nonperiodic; periodic cells require a cell-aware PES")
+    if model == "periodic_cosine" and not periodic:
+        raise PotentialError("periodic_cosine requires a periodic cell")
+    try:
+        _resolve_builtin_params(model, config)
+    except ValueError as error:
+        raise PotentialError(str(error)) from error
+
+
+def _validate_periodic_registry_rules(config, kind, periodic, pbc):
+    spec_info = get_provider_spec(kind)
+    if spec_info is None:
+        return
+    if periodic and spec_info.supports_pbc is False and spec_info.name not in ("jaxpip",):
+        raise PotentialError(f"Provider {kind!r} has no periodic cell/PBC contract")
+    if periodic and spec_info.supports_pbc == "full_only" and not pbc.all():
+        label = "DeePMD" if kind.startswith("deepmd") else "OpenMM"
+        raise PotentialError(f"{label} requires all or no periodic axes; partial PBC is unsupported")
+    if kind in ("openmm", "lammps") and "units" in config:
+        raise PotentialError(f"{kind} reads fixed engine units; potential.units is unsupported")
+
+
+_SPEC_VALIDATORS = {
+    "committee": _validate_lifecycle_spec,
+    "delta": _validate_lifecycle_spec,
+    "cabi": _validate_cabi_spec,
+    "torch": _validate_torch_spec,
+    "jax-dlpack": _validate_jax_dlpack_spec,
+    "jaxpip": _validate_jaxpip_spec,
+    "builtin": _validate_builtin_spec,
+}
+
+
+def validate_periodic_spec(config, system=None, *, _nested=False):
+    """Reject statically incompatible cell/provider choices without loading PESs."""
+    if not isinstance(config, dict):
+        if isinstance(config, LivePotentialSpec) and system is not None:
+            cell, pbc = validate_cell_pbc(_system_attr(system, "cell"), _system_attr(system, "pbc"))
+            _validate_live_periodic(config.potential, cell, pbc)
+        return
+    _, pbc = validate_cell_pbc(_system_attr(system, "cell"), _system_attr(system, "pbc"))
+    periodic = bool(pbc.any())
+    kind = config.get("provider", config.get("type", "builtin"))
+    _validate_common_spec(config, kind, _nested)
+    _validate_periodic_registry_rules(config, kind, periodic, pbc)
+    spec_info = get_provider_spec(kind)
+    canonical = spec_info.name if spec_info is not None else kind
+    if canonical in _SPEC_VALIDATORS:
+        _SPEC_VALIDATORS[canonical](config, kind, system, periodic, pbc)
+    elif spec_info is not None and spec_info.is_batched_ml:
+        _validate_batched_ml_spec(config, kind, system, periodic, pbc)
 
 
 def make_potential(config, system=None):
-    """Construct and bind a provider with an explicit fixed-cell contract.
-
-    Python plugins may use provider-unit ``evaluate(q, *, cell, pbc)`` with
-    ``metadata['periodic']=True``, or a canonical-AU ``bind_system(system)``
-    callback with ``metadata['supports_pbc']=True``. Builtin periodic models,
-    ASE and i-PI preserve their own validated cell-aware interfaces.
-    """
+    """Construct and bind a provider with an explicit fixed-cell contract."""
     validate_periodic_spec(config, system)
     provider = _make_potential(config, system)
     try:
@@ -519,32 +469,15 @@ def make_potential(config, system=None):
     return provider
 
 
-def _make_potential(config, system=None):
-    """Create one process-local provider from a serializable specification.
+def _wrap_live_potential(config, cell, pbc):
+    from .python import PythonPotential
 
-    An already constructed provider/callable is accepted for serial Python jobs.
-    MPI/process workers should use importable factories or a native manifest.
-    """
-    def get(key, default=None):
-        return (
-            system.get(key, default)
-            if isinstance(system, dict)
-            else getattr(system, key, default)
-        )
-
-    cell, pbc = validate_cell_pbc(get("cell"), get("pbc"))
     periodic = bool(pbc.any())
-    if isinstance(config, _LivePotentialSpec):
+    if isinstance(config, LivePotentialSpec):
         _validate_live_periodic(config.potential, cell, pbc)
         inner = config.potential
-        if hasattr(inner, "evaluate") and periodic and not isinstance(inner, PythonPotential) and not (
-            type(inner) is FreePotential and "evaluate" not in inner.__dict__
-        ):
-            metadata = getattr(inner, "metadata", {}) or {}
-            cfg_cell = getattr(inner, "cell", None)
-            cfg_pbc = getattr(inner, "pbc", None)
-            if not (metadata.get("supports_pbc") is True or (cfg_cell is not None and cfg_pbc is not None)):
-                return PythonPotential(inner, cell=cell, pbc=pbc)
+        if hasattr(inner, "evaluate") and periodic and _needs_periodic_python_wrap(inner, cell, pbc):
+            return PythonPotential(inner, cell=cell, pbc=pbc)
         return config
     if hasattr(config, "evaluate"):
         if (
@@ -573,172 +506,281 @@ def _make_potential(config, system=None):
                 f"Expected a Potential instance or callable fn(q), got class {config.__name__!r}"
             )
         return PythonPotential(config, cell=cell, pbc=pbc, batched="auto")
-    if not isinstance(config, dict):
-        raise ValueError("potential must be a provider, callable, or mapping")
-    spec = dict(config)
-    kind = spec.get("provider", spec.get("type", "builtin"))
-    params = dict(spec.get("params", {}))
+    raise ValueError("potential must be a provider, callable, or mapping")
 
-    if kind in ("committee", "delta"):
-        from .lifecycle import CommitteePotential, DeltaLearningPotential, _close_all
-        providers = []
+
+def _build_composite(spec, kind, params, system, cell, pbc):
+    from .lifecycle import CommitteePotential, DeltaLearningPotential
+
+    providers = []
+    try:
+        children = spec["members"] if kind == "committee" else [spec["reference"], spec["correction"]]
+        for child in children:
+            providers.append(make_potential(child, system))
+        if kind == "committee":
+            return CommitteePotential(providers, owns_members=True)
+        combined = DeltaLearningPotential(*providers, owns_members=True)
+        if "contracted_beads" not in spec:
+            return combined
+        split = combined.split(spec["nbeads"], spec["contracted_beads"], owns_members=True)
+        combined.owns_members = False
+        return split
+    except BaseException:
         try:
-            children = spec["members"] if kind == "committee" else [spec["reference"], spec["correction"]]
-            for child in children:
-                providers.append(make_potential(child, system))
-            if kind == "committee":
-                return CommitteePotential(providers, owns_members=True)
-            combined = DeltaLearningPotential(*providers, owns_members=True)
-            if "contracted_beads" not in spec:
-                return combined
-            split = combined.split(spec["nbeads"], spec["contracted_beads"])
-            # The factory owns children while the generic SplitPotential API
-            # deliberately borrows them. Transfer close ownership explicitly.
-            split.close = combined.close
-            return split
+            close_all(providers)
         except BaseException:
-            try:
-                _close_all(providers)
-            except BaseException:
-                # Preserve the construction failure while still attempting
-                # every provider's cleanup, including after a failed close.
-                pass
-            raise
+            pass
+        raise
 
-    if kind in ("builtin", "free", "harmonic", "morse_pair", "double_well", "periodic_cosine"):
-        model = spec.get(
-            "name", spec.get("model", kind if kind != "builtin" else "harmonic")
-        )
-        resolved_params = _resolve_builtin_params(model, spec)
-        if model == "free":
-            return FreePotential()
-        if model == "periodic_cosine":
-            if "cell" in resolved_params or "pbc" in resolved_params:
-                raise ValueError("periodic_cosine obtains cell/PBC from System")
-            return PeriodicCosinePotential(cell=cell, pbc=pbc, **resolved_params)
-        if model == "harmonic":
-            return HarmonicPotential(**resolved_params)
-        if model == "morse_pair":
-            return MorsePairPotential(**resolved_params)
-        if model == "double_well":
-            return DoubleWellPotential(**resolved_params)
-        raise ValueError(f"unknown builtin PES {model}")
-    if kind == "native_periodic":
-        from ..native_ensemble import NativePeriodicPES
-        if params:
-            raise ValueError("native_periodic input does not accept opaque context parameters")
-        return NativePeriodicPES(spec["library"], spec.get("function", "evaluate"), len(get("masses")))
-    if kind == "diabatic_python":
-        from .diabatic import DiabaticPythonPotential
 
-        obj = import_object(spec["factory"])(**params) if "factory" in spec else import_object(spec["function"])
-        return DiabaticPythonPotential(obj, units=spec.get("units"), derivative=spec.get("derivative", "gradient"))
-    if kind == "python":
-        if "factory" in spec:
-            obj = import_object(spec["factory"])(**params)
-        elif "function" in spec:
-            obj = import_object(spec["function"])
-        else:
-            raise ValueError("Python PES requires factory or function")
-        try:
-            return PythonPotential(
-                obj,
-                units=spec.get("units"),
-                position_unit=spec.get("position_unit"),
-                energy_unit=spec.get("energy_unit"),
-                derivative=spec.get("derivative", "force"),
-                cell=cell,
-                pbc=pbc,
-                batched=spec.get("batched", "auto"),
-                finite_diff_step=spec.get("finite_diff_step"),
-            )
-        except BaseException:
-            # A constructed model may own a socket, accelerator or calculator.
-            # Constructor-level contract errors happen before make_potential's
-            # binding cleanup, so release factory-owned providers here too.
-            if "factory" in spec and callable(getattr(obj, "close", None)):
-                obj.close()
-            raise
-    if kind in ("rpmdrate", "f2py"):
-        return RPMDratePotential(
-            spec.get("module", spec.get("library")),
-            function=spec.get("function", "get_potential"),
-            initializer=spec.get("initializer", "initialize_potential"),
-            with_dimensions=spec.get("with_dimensions", False),
-            kwargs=params,
-            initializer_kwargs=spec.get("initializer_params"),
-            units=spec.get("units"),
-        )
-    if kind in ("cabi", "native"):
-        return CABIPotential(
-            spec["library"], config=params, system=system, manifest=spec.get("manifest"),
-            abi_version=spec.get("abi_version"),
-        )
-    if kind == "ase":
-        from .optional import ASEPotential
+def _build_builtin(spec, kind, params, system, cell, pbc):
+    model = spec.get("name", spec.get("model", kind if kind != "builtin" else "harmonic"))
+    resolved_params = _resolve_builtin_params(model, spec)
+    if model == "free":
+        return FreePotential()
+    if model == "periodic_cosine":
+        if "cell" in resolved_params or "pbc" in resolved_params:
+            raise ValueError("periodic_cosine obtains cell/PBC from System")
+        return PeriodicCosinePotential(cell=cell, pbc=pbc, **resolved_params)
+    if model == "harmonic":
+        return HarmonicPotential(**resolved_params)
+    if model == "morse_pair":
+        return MorsePairPotential(**resolved_params)
+    if model == "double_well":
+        return DoubleWellPotential(**resolved_params)
+    raise ValueError(f"unknown builtin PES {model}")
 
-        return ASEPotential(
-            get("symbols"), import_object(spec["factory"])(**params), cell=cell, pbc=pbc
-        )
-    if kind == "openmm":
-        from .openmm import OpenMMPotential
 
-        return OpenMMPotential(
-            spec.get("model"), get("symbols"), factory=spec.get("factory"),
-            device=spec.get("device", "cpu"), cell=cell, pbc=pbc, **params,
-        )
-    if kind == "lammps":
-        from .lammps import LAMMPSPotential
+def _build_native_periodic(spec, kind, params, system, cell, pbc):
+    from .native import make_native_periodic_pes
 
-        return LAMMPSPotential(
-            get("symbols"), spec.get("model"), factory=spec.get("factory"),
-            device=spec.get("device", "cpu"), cell=cell, pbc=pbc, **params,
-        )
-    if kind == "torch":
-        from .optional import TorchPotential
+    if params:
+        raise ValueError("native_periodic input does not accept opaque context parameters")
+    return make_native_periodic_pes(
+        spec["library"], spec.get("function", "evaluate"), len(_system_attr(system, "masses"))
+    )
 
-        return TorchPotential(
-            spec.get("model"),
-            factory=spec.get("factory"),
-            params=params,
-            device=spec.get("device", "auto"),
+
+def _build_diabatic_python(spec, kind, params, system, cell, pbc):
+    from .diabatic import DiabaticPythonPotential
+
+    importer = globals().get("import_object")
+    if importer is None:
+        from .python import import_object as importer
+    obj = importer(spec["factory"])(**params) if "factory" in spec else importer(spec["function"])
+    return DiabaticPythonPotential(obj, units=spec.get("units"), derivative=spec.get("derivative", "gradient"))
+
+
+def _build_python(spec, kind, params, system, cell, pbc):
+    importer = globals().get("import_object")
+    if importer is None:
+        from .python import import_object as importer
+    py_cls = globals().get("PythonPotential")
+    if py_cls is None:
+        from .python import PythonPotential as py_cls
+
+    if "factory" in spec:
+        obj = importer(spec["factory"])(**params)
+    elif "function" in spec:
+        obj = importer(spec["function"])
+    else:
+        raise ValueError("Python PES requires factory or function")
+    try:
+        return py_cls(
+            obj,
             units=spec.get("units"),
             position_unit=spec.get("position_unit"),
             energy_unit=spec.get("energy_unit"),
-            dtype=spec.get("dtype", params.get("dtype", "float64")),
-            cell=cell, pbc=pbc, periodic=spec.get("periodic", False),
-            virial=spec.get("virial", "auto"),
-            batch_independent=spec.get("batch_independent"),
+            derivative=spec.get("derivative", "force"),
+            cell=cell,
+            pbc=pbc,
+            batched=spec.get("batched", "auto"),
+            finite_diff_step=spec.get("finite_diff_step"),
         )
-    if kind == "jax-dlpack":
-        return JAXDLPackPotential.from_spec(spec, system=system)
-    if kind == "jaxpip":
-        return JaxPIPPotential.from_spec(spec, system=system)
-    if kind in ("mace", "nequip", "deepmd", "fairchem", "tblite", "xtb", "pyscf") or kind in _BATCHED_ML_PROVIDERS:
-        from .adapters import make_named_potential
+    except BaseException:
+        if "factory" in spec and callable(getattr(obj, "close", None)):
+            obj.close()
+        raise
 
-        if "units" in spec:
-            if kind not in ("deepmd", "deepmd-batched"):
-                raise ValueError(f"{kind} has fixed backend units; potential.units is unsupported")
-            if "units" in params:
-                raise ValueError("Specify DeePMD units in potential.units or params.units, not both")
-            params["units"] = spec["units"]
-        if kind in _BATCHED_ML_PROVIDERS:
-            for key in ("dtype", "virial", "max_batch_frames"):
-                if key in spec:
-                    params[key] = spec[key]
-        return make_named_potential(
-            kind, symbols=get("symbols"), model=spec.get("model"),
-            device=spec.get("device", "cpu"), params=params, cell=cell, pbc=pbc,
-            charge=get("charge", 0), multiplicity=get("multiplicity", 1),
-        )
-    if kind in ("ipi", "socket"):
-        from .socket import IPIPotential
 
-        if "cell" in params or "pbc" in params:
-            raise ValueError("i-PI cell/PBC are supplied by System, not potential.params")
-        return IPIPotential(**params, cell=cell, pbc=pbc)
-    raise ValueError(f"unknown PES provider {kind!r}")
+def _build_rpmdrate(spec, kind, params, system, cell, pbc):
+    from .python import RPMDratePotential
+
+    return RPMDratePotential(
+        spec.get("module", spec.get("library")),
+        function=spec.get("function", "get_potential"),
+        initializer=spec.get("initializer", "initialize_potential"),
+        with_dimensions=spec.get("with_dimensions", False),
+        kwargs=params,
+        initializer_kwargs=spec.get("initializer_params"),
+        units=spec.get("units"),
+    )
+
+
+def _build_cabi(spec, kind, params, system, cell, pbc):
+    from .cabi import CABIPotential
+
+    return CABIPotential(
+        spec["library"],
+        config=params,
+        system=system,
+        manifest=spec.get("manifest"),
+        abi_version=spec.get("abi_version"),
+    )
+
+
+def _build_ase(spec, kind, params, system, cell, pbc):
+    from .optional import ASEPotential
+    from .python import import_object
+
+    return ASEPotential(
+        _system_attr(system, "symbols"),
+        import_object(spec["factory"])(**params),
+        cell=cell,
+        pbc=pbc,
+    )
+
+
+def _build_openmm(spec, kind, params, system, cell, pbc):
+    from .openmm import OpenMMPotential
+
+    return OpenMMPotential(
+        spec.get("model"),
+        _system_attr(system, "symbols"),
+        factory=spec.get("factory"),
+        device=spec.get("device", "cpu"),
+        cell=cell,
+        pbc=pbc,
+        **params,
+    )
+
+
+def _build_lammps(spec, kind, params, system, cell, pbc):
+    from .lammps import LAMMPSPotential
+
+    return LAMMPSPotential(
+        _system_attr(system, "symbols"),
+        spec.get("model"),
+        factory=spec.get("factory"),
+        device=spec.get("device", "cpu"),
+        cell=cell,
+        pbc=pbc,
+        **params,
+    )
+
+
+def _build_torch(spec, kind, params, system, cell, pbc):
+    from .optional import TorchPotential
+
+    return TorchPotential(
+        spec.get("model"),
+        factory=spec.get("factory"),
+        params=params,
+        device=spec.get("device", "auto"),
+        units=spec.get("units"),
+        position_unit=spec.get("position_unit"),
+        energy_unit=spec.get("energy_unit"),
+        dtype=spec.get("dtype", params.get("dtype", "float64")),
+        cell=cell,
+        pbc=pbc,
+        periodic=spec.get("periodic", False),
+        virial=spec.get("virial", "auto"),
+        batch_independent=spec.get("batch_independent"),
+    )
+
+
+def _build_jax_dlpack(spec, kind, params, system, cell, pbc):
+    from .jax_dlpack import JAXDLPackPotential
+
+    return JAXDLPackPotential.from_spec(spec, system=system)
+
+
+def _build_jaxpip(spec, kind, params, system, cell, pbc):
+    from .jaxpip import JaxPIPPotential
+
+    return JaxPIPPotential.from_spec(spec, system=system)
+
+
+def _build_named_ml(spec, kind, params, system, cell, pbc):
+    from .adapters import make_named_potential
+
+    if "units" in spec:
+        if kind not in ("deepmd", "deepmd-batched"):
+            raise ValueError(f"{kind} has fixed backend units; potential.units is unsupported")
+        if "units" in params:
+            raise ValueError("Specify DeePMD units in potential.units or params.units, not both")
+        params["units"] = spec["units"]
+    if kind in _BATCHED_ML_PROVIDERS:
+        for key in ("dtype", "virial", "max_batch_frames"):
+            if key in spec:
+                params[key] = spec[key]
+    return make_named_potential(
+        kind,
+        symbols=_system_attr(system, "symbols"),
+        model=spec.get("model"),
+        device=spec.get("device", "cpu"),
+        params=params,
+        cell=cell,
+        pbc=pbc,
+        charge=_system_attr(system, "charge", 0),
+        multiplicity=_system_attr(system, "multiplicity", 1),
+    )
+
+
+def _build_ipi(spec, kind, params, system, cell, pbc):
+    from .socket import IPIPotential
+
+    if "cell" in params or "pbc" in params:
+        raise ValueError("i-PI cell/PBC are supplied by System, not potential.params")
+    return IPIPotential(**params, cell=cell, pbc=pbc)
+
+
+_POTENTIAL_BUILDERS = {
+    "committee": _build_composite,
+    "delta": _build_composite,
+    "builtin": _build_builtin,
+    "native_periodic": _build_native_periodic,
+    "diabatic_python": _build_diabatic_python,
+    "python": _build_python,
+    "rpmdrate": _build_rpmdrate,
+    "cabi": _build_cabi,
+    "ase": _build_ase,
+    "openmm": _build_openmm,
+    "lammps": _build_lammps,
+    "torch": _build_torch,
+    "jax-dlpack": _build_jax_dlpack,
+    "jaxpip": _build_jaxpip,
+    "mace": _build_named_ml,
+    "mace-batched": _build_named_ml,
+    "nequip": _build_named_ml,
+    "nequip-batched": _build_named_ml,
+    "allegro-batched": _build_named_ml,
+    "deepmd": _build_named_ml,
+    "deepmd-batched": _build_named_ml,
+    "fairchem": _build_named_ml,
+    "fairchem-batched": _build_named_ml,
+    "metatomic": _build_named_ml,
+    "metatomic-batched": _build_named_ml,
+    "tblite": _build_named_ml,
+    "pyscf": _build_named_ml,
+    "ipi": _build_ipi,
+}
+
+
+def _make_potential(config, system=None):
+    """Create one process-local provider from a serializable specification."""
+    cell, pbc = validate_cell_pbc(_system_attr(system, "cell"), _system_attr(system, "pbc"))
+    if not isinstance(config, dict):
+        return _wrap_live_potential(config, cell, pbc)
+    spec = dict(config)
+    kind = spec.get("provider", spec.get("type", "builtin"))
+    params = dict(spec.get("params", {}))
+    spec_info = get_provider_spec(kind)
+    canonical = spec_info.name if spec_info is not None else kind
+    builder = _POTENTIAL_BUILDERS.get(canonical)
+    if builder is None:
+        raise ValueError(f"unknown PES provider {kind!r}")
+    return builder(spec, kind, params, system, cell, pbc)
 
 
 def from_ase(
@@ -750,16 +792,8 @@ def from_ase(
     pbc=None,
     trajectory_batch_safe=None,
 ):
-    """Construct an :class:`ASEPotential` from ASE ``Atoms`` or ``(calculator, symbols=...)``.
-
-    Supports both:
-    - ``from_ase(atoms, calculator=None)``: reads symbols, cell (angstrom -> bohr)
-      and PBC via :meth:`System.from_ase`, using ``calculator`` or ``atoms.calc``.
-    - ``from_ase(calculator, symbols=[...], cell=..., pbc=...)`` or
-      ``from_ase(calculator=calc, symbols=[...], cell=..., pbc=...)``: constructs
-      an :class:`ASEPotential` directly from chemical symbols and a calculator.
-    """
-    from ..system import System
+    """Construct an :class:`ASEPotential` from ASE ``Atoms`` or ``(calculator, symbols=...)``."""
+    from ..core.system import System
     from .optional import ASEPotential
 
     if symbols is not None:
@@ -810,6 +844,18 @@ def from_ase(
 
 
 _LAZY_EXPORTS = {
+    "PythonPotential": ".python",
+    "RPMDratePotential": ".python",
+    "import_object": ".python",
+    "unit_factors": ".python",
+    "_parse_finite_diff_step": ".python",
+    "CABIPotential": ".cabi",
+    "build_object": ".cabi",
+    "JAXDLPackPotential": ".jax_dlpack",
+    "JAXDLPackConfig": ".jax_dlpack",
+    "normalize_device_request": ".jax_dlpack",
+    "_normalize_device_request": ".jax_dlpack",
+    "JaxPIPPotential": ".jaxpip",
     "ASEPotential": ".optional",
     "TorchPotential": ".optional",
     "make_workflow_torch_pes": ".torch_workflow",
@@ -825,12 +871,24 @@ _LAZY_EXPORTS = {
 
 __all__ = [
     "PESResult",
+    "TensorPESResult",
+    "TensorPotential",
     "Potential",
     "PotentialError",
     "BackendUnavailableError",
+    "ProviderSpec",
+    "BUILTIN_MODELS",
+    "LIFECYCLE_SPEC_FIELDS",
+    "PHYSICAL_SPEC_FIELDS",
+    "POTENTIAL_SPEC_FIELDS",
+    "LivePotentialSpec",
+    "is_live_potential",
+    "potential_spec_fields",
+    "energy_convention_identity",
     "evaluate_checked",
     "validate_result",
     "check_potential",
+    "close_all",
     "make_potential",
     "as_potential",
     "from_ase",
@@ -869,8 +927,10 @@ def __getattr__(name):
         value = getattr(module, name)
         globals()[name] = value
         return value
-    from . import batched_ml
-
+    batched_ml = importlib.import_module(".batched_ml", __name__)
+    if name == "batched_ml":
+        globals()[name] = batched_ml
+        return batched_ml
     if name in batched_ml.__all__:
         value = getattr(batched_ml, name)
         globals()[name] = value

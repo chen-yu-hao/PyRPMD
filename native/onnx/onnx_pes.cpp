@@ -89,10 +89,21 @@ void tensor_contract(const Ort::TypeInfo& type, const std::vector<int64_t>& expe
     for (size_t i=1; i<dims.size(); ++i)
         require(dims[i] == expected[i], "ONNX atom/Cartesian dimensions mismatch", PYRPMD_INVALID_CONFIG_V1);
 }
+bool ranges_overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) noexcept {
+    if (!a || !b || a_bytes == 0 || b_bytes == 0) return false;
+    const auto a0 = reinterpret_cast<uintptr_t>(a);
+    const auto b0 = reinterpret_cast<uintptr_t>(b);
+    return a0 <= b0 ? (b0 - a0) < a_bytes : (a0 - b0) < b_bytes;
+}
+Ort::Env& shared_ort_env() {
+    static Ort::Env env(ORT_LOGGING_LEVEL_WARNING, "pyrpmd-onnx");
+    static std::once_flag telemetry_once;
+    std::call_once(telemetry_once, [&] { env.DisableTelemetryEvents(); });
+    return env;
+}
 }
 
 struct pyrpmd_pes_context_v1 {
-    Ort::Env env{ORT_LOGGING_LEVEL_WARNING, "pyrpmd-onnx"};
     Ort::MemoryInfo memory{Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault)};
 #if PYRPMD_ONNX_HAS_CUDA_KERNELS
     // Declared before session so ORT destroys custom-op kernels before this domain.
@@ -129,7 +140,6 @@ struct pyrpmd_pes_context_v1 {
         const bool cpu_fallback = config.value("allow_cpu_fallback", false);
         const int threads = static_cast<int>(integer(config.value("intra_op_threads", json(1)), 1, 1024,
                                                       "intra_op_threads must be an integer in [1,1024]"));
-        env.DisableTelemetryEvents();
         Ort::SessionOptions options;
         options.SetIntraOpNumThreads(threads);
         options.SetInterOpNumThreads(1);
@@ -139,7 +149,11 @@ struct pyrpmd_pes_context_v1 {
         const bool has_cuda_provider =
             std::find(providers.begin(), providers.end(), "CUDAExecutionProvider") != providers.end();
         const bool float64_cuda_scatter_nd = (PYRPMD_ONNX_HAS_CUDA_KERNELS != 0) && has_cuda_provider;
+#ifdef _WIN32
+        const std::filesystem::path model_path = std::filesystem::u8path(model);
+#else
         const std::filesystem::path model_path(model);
+#endif
         pyrpmd_onnx::ScatterNDRewriteResult cuda_rewrite;
         bool cuda_device_memory_enabled = false;
         if (device != "cpu") {
@@ -210,9 +224,9 @@ struct pyrpmd_pes_context_v1 {
         }
         if (cuda_rewrite.rewritten) {
             session = std::make_unique<Ort::Session>(
-                env, cuda_rewrite.model_bytes.data(), cuda_rewrite.model_bytes.size(), options);
+                shared_ort_env(), cuda_rewrite.model_bytes.data(), cuda_rewrite.model_bytes.size(), options);
         } else {
-            session = std::make_unique<Ort::Session>(env, model_path.c_str(), options);
+            session = std::make_unique<Ort::Session>(shared_ort_env(), model_path.c_str(), options);
         }
 #if PYRPMD_ONNX_HAS_CUDA
         if (cuda) {
@@ -331,6 +345,23 @@ int32_t pyrpmd_pes_evaluate_v1(pyrpmd_pes_context_v1* c, const pyrpmd_pes_input_
             require(out->structure_message_stride > 0 && b <= INT64_MAX/out->structure_message_stride
                     && out->structure_messages_capacity >= b*out->structure_message_stride, "invalid frame message buffer");
         } else require(out->structure_message_stride == 0 && out->structure_messages_capacity == 0, "invalid omitted message buffer");
+        const size_t pos_bytes = static_cast<size_t>(count) * sizeof(double);
+        const size_t ene_bytes = static_cast<size_t>(b) * sizeof(double);
+        const size_t sta_bytes = static_cast<size_t>(b) * sizeof(pyrpmd_structure_status_v1);
+        const size_t msg_bytes = out->structure_messages
+            ? static_cast<size_t>(b * out->structure_message_stride) : 0;
+        require(!ranges_overlap(in->positions, pos_bytes, out->energies, ene_bytes)
+                && !ranges_overlap(in->positions, pos_bytes, out->forces, pos_bytes)
+                && !ranges_overlap(in->positions, pos_bytes, out->structure_status, sta_bytes)
+                && !ranges_overlap(in->positions, pos_bytes, out->structure_messages, msg_bytes)
+                && !ranges_overlap(out->energies, ene_bytes, out->forces, pos_bytes)
+                && !ranges_overlap(out->energies, ene_bytes, out->structure_status, sta_bytes)
+                && !ranges_overlap(out->energies, ene_bytes, out->structure_messages, msg_bytes)
+                && !ranges_overlap(out->forces, pos_bytes, out->structure_status, sta_bytes)
+                && !ranges_overlap(out->forces, pos_bytes, out->structure_messages, msg_bytes)
+                && !ranges_overlap(out->structure_status, sta_bytes, out->structure_messages, msg_bytes),
+                "host input and output tensor buffers must not overlap");
+
         std::lock_guard<std::mutex> lock(c->mutex);
         const double nan = std::numeric_limits<double>::quiet_NaN();
         std::fill_n(out->energies, b, nan);
@@ -339,31 +370,58 @@ int32_t pyrpmd_pes_evaluate_v1(pyrpmd_pes_context_v1* c, const pyrpmd_pes_input_
         for (int64_t k=0; k<b; ++k)
             if (out->structure_messages) out->structure_messages[k*out->structure_message_stride] = '\0';
         c->buffers(b, static_cast<size_t>(count));
-        for (int64_t i=0; i<count; ++i) {
-            const double x = in->positions[i] * c->coordinate_factor;
-            require(std::isfinite(x), "nonfinite input coordinate");
-            c->positions[static_cast<size_t>(i)] = x;
+        std::vector<uint8_t> frame_input_ok(static_cast<size_t>(b), 1);
+        bool any_valid = false;
+        const int64_t dof = 3 * n;
+        for (int64_t k=0; k<b; ++k) {
+            const auto offset = static_cast<size_t>(k * dof);
+            bool ok = true;
+            for (int64_t j=0; j<dof; ++j) {
+                const double raw_x = in->positions[offset + static_cast<size_t>(j)];
+                const double scaled_x = raw_x * c->coordinate_factor;
+                if (!std::isfinite(raw_x) || !std::isfinite(scaled_x)) ok = false;
+                c->positions[offset + static_cast<size_t>(j)] = ok ? scaled_x : 0.0;
+            }
+            if (!ok) {
+                frame_input_ok[static_cast<size_t>(k)] = 0;
+                std::fill_n(c->positions.data() + offset, static_cast<size_t>(dof), 0.0);
+            } else {
+                any_valid = true;
+            }
         }
-        const char* input_names[] = {c->input_name.c_str()};
-        const char* output_names[] = {c->energy_name.c_str(), c->force_name.c_str()};
-        // Synchronous host evaluation with preallocated host outputs.
-#if PYRPMD_ONNX_HAS_CUDA_KERNELS
-        if (c->scatter_nd_cuda) c->scatter_nd_cuda->ResetOutOfBoundsFlag();
-#endif
-        c->session->Run(Ort::RunOptions{nullptr}, input_names, &c->input, 1, output_names, c->outputs.data(), 2);
+        if (any_valid) {
+            const char* input_names[] = {c->input_name.c_str()};
+            const char* output_names[] = {c->energy_name.c_str(), c->force_name.c_str()};
+            // Synchronous host evaluation with preallocated host outputs.
 #if PYRPMD_ONNX_HAS_CUDA
-        if (c->cuda) c->cuda->sync_ort_stream();
+            if (c->cuda) c->cuda->sync_pending_finalize();
 #endif
 #if PYRPMD_ONNX_HAS_CUDA_KERNELS
-        if (c->scatter_nd_cuda && c->scatter_nd_cuda->ConsumeOutOfBoundsFlag())
-            throw Error(PYRPMD_BACKEND_FAILURE_V1, "CUDA ScatterND index out of bounds");
+            if (c->scatter_nd_cuda) c->scatter_nd_cuda->ResetOutOfBoundsFlag();
 #endif
+            c->session->Run(Ort::RunOptions{nullptr}, input_names, &c->input, 1, output_names, c->outputs.data(), 2);
+#if PYRPMD_ONNX_HAS_CUDA
+            if (c->cuda) c->cuda->sync_ort_stream();
+#endif
+#if PYRPMD_ONNX_HAS_CUDA_KERNELS
+            if (c->scatter_nd_cuda && c->scatter_nd_cuda->ConsumeOutOfBoundsFlag())
+                throw Error(PYRPMD_BACKEND_FAILURE_V1, "CUDA ScatterND index out of bounds");
+#endif
+        }
         const double ff = c->energy_factor * c->coordinate_factor;
         for (int64_t k=0; k<b; ++k) {
-            const auto offset = static_cast<size_t>(k*n*3);
+            if (!frame_input_ok[static_cast<size_t>(k)]) {
+                out->structure_status[k] = PYRPMD_STRUCTURE_NONFINITE_V1;
+                if (out->structure_messages) {
+                    pyrpmd_error_v1 msg{out->structure_messages+k*out->structure_message_stride, out->structure_message_stride, 0};
+                    diagnostic(&msg, "nonfinite input coordinate");
+                }
+                continue;
+            }
+            const auto offset = static_cast<size_t>(k*dof);
             const double energy = c->energy[static_cast<size_t>(k)] * c->energy_factor;
             bool good = std::isfinite(energy);
-            for (int64_t j=0; j<3*n; ++j) good = good && std::isfinite(c->force[offset+j] * ff);
+            for (int64_t j=0; j<dof; ++j) good = good && std::isfinite(c->force[offset+static_cast<size_t>(j)] * ff);
             if (!good) {
                 out->structure_status[k] = PYRPMD_STRUCTURE_NONFINITE_V1;
                 if (out->structure_messages) {
@@ -373,7 +431,7 @@ int32_t pyrpmd_pes_evaluate_v1(pyrpmd_pes_context_v1* c, const pyrpmd_pes_input_
                 continue;
             }
             out->energies[k] = energy;
-            for (int64_t j=0; j<3*n; ++j) out->forces[offset+j] = c->force[offset+j] * ff;
+            for (int64_t j=0; j<dof; ++j) out->forces[offset+static_cast<size_t>(j)] = c->force[offset+static_cast<size_t>(j)] * ff;
             out->structure_status[k] = PYRPMD_STRUCTURE_OK_V1;
         }
     });
@@ -443,8 +501,11 @@ int32_t pyrpmd_pes_evaluate_cuda_v1(void* raw_ctx, const pyrpmd_pes_cuda_input_v
             Ort::IoBinding* b;
             ~ClearGuard() noexcept {
                 if (b) {
-                    b->ClearBoundInputs();
-                    b->ClearBoundOutputs();
+                    try {
+                        b->ClearBoundInputs();
+                        b->ClearBoundOutputs();
+                    } catch (...) {
+                    }
                 }
             }
         } clear_guard{c->io_binding.get()};
@@ -454,11 +515,18 @@ int32_t pyrpmd_pes_evaluate_cuda_v1(void* raw_ctx, const pyrpmd_pes_cuda_input_v
         c->io_binding->BindInput(c->input_name.c_str(), in_tensor);
         c->io_binding->BindOutput(c->energy_name.c_str(), e_tensor);
         c->io_binding->BindOutput(c->force_name.c_str(), f_tensor);
+        const volatile int32_t* d_oob_flag = nullptr;
+#if PYRPMD_ONNX_HAS_CUDA_KERNELS
+        if (c->scatter_nd_cuda) {
+            c->scatter_nd_cuda->ResetOutOfBoundsFlagAsync(c->cuda->ort_stream());
+            d_oob_flag = c->scatter_nd_cuda->DeviceOutOfBoundsFlag();
+        }
+#endif
         c->session->Run(c->cuda_run_options, *c->io_binding);
 
         c->cuda->finalize_outputs_on_caller_stream(
             in->cuda_stream, in->d_positions, out->d_energies, out->d_forces,
-            out->d_structure_status, b, n, c->coordinate_factor, c->energy_factor);
+            out->d_structure_status, b, n, c->coordinate_factor, c->energy_factor, d_oob_flag);
 #endif
     });
 }

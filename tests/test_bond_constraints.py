@@ -1,5 +1,4 @@
 """Independent conservation, tangent-Gaussian and recovery gates for RATTLE."""
-import copy
 
 import numpy as np
 import pytest
@@ -7,9 +6,9 @@ import pytest
 from pyrpmd.bond_constraints import BondConstraints, ConstraintError, normalize_bond_constraints
 from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.input import InputError, JobSpec
-from pyrpmd.potentials import FreePotential, HarmonicPotential
+from pyrpmd.potentials import FreePotential
 from pyrpmd.system import System
-from pyrpmd.workflows.materials import _sample_replica, run_materials, resolve_materials
+from pyrpmd.workflows.materials import run_materials, resolve_materials
 
 
 def dimer(beads=3, dt=0.003, potential=None, **kwargs):

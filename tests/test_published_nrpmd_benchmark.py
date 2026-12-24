@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from pyrpmd.nonadiabatic import NRPMDState
-from pyrpmd.thermal_nrpmd import ThermalEnsemble, ThermalNRPMDDynamics, ThermalNRPMDSampler
+from pyrpmd.thermal_nrpmd import ThermalNRPMDDynamics, ThermalNRPMDSampler
 
 
 @pytest.fixture(scope="module")

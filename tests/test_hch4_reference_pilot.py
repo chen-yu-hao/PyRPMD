@@ -1,6 +1,4 @@
 """Analytic/synthetic checks only: this module never loads the external PES."""
-from dataclasses import replace
-import hashlib
 import json
 from pathlib import Path
 import sys
@@ -8,7 +6,6 @@ import sys
 import numpy as np
 import pytest
 from scipy.integrate import quad
-from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))

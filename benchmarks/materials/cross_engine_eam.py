@@ -156,7 +156,7 @@ def audit(model):
             "versions": {n: importlib.metadata.version(n) for n in ("numpy", "ase", "lammps")},
             "source_sha256": {p: hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in
                               ("benchmarks/materials/cross_engine_eam.py", "benchmarks/materials/ni_h_eam.py",
-                               "src/pyrpmd/potentials/lammps.py", "src/pyrpmd/constants.py")}}
+                               "src/pyrpmd/potentials/lammps.py", "src/pyrpmd/core/constants.py")}}
 
 
 def main():

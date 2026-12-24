@@ -13,8 +13,10 @@ import numpy as np
 from scipy.linalg import logm
 from scipy.optimize import linear_sum_assignment
 
+from ...core.errors import PyRPMDError
 
-class StateTrackingError(RuntimeError):
+
+class StateTrackingError(PyRPMDError, RuntimeError):
     """Raised when adjacent electronic subspaces cannot be tracked safely."""
 
 

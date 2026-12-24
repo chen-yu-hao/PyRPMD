@@ -8,7 +8,7 @@ from pyrpmd.biased_kinetics import estimate_biased_rate, rescale_biased_time
 from pyrpmd.cv import Cartesian
 from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.potentials import FreePotential, HarmonicPotential
-from pyrpmd.replica_exchange import ReplicaExchange, reduced_configurational_energy
+from pyrpmd.replica_exchange import ReplicaExchange
 from pyrpmd.retis import ReplicaExchangeTIS
 from pyrpmd.transition_interface import TISPath
 

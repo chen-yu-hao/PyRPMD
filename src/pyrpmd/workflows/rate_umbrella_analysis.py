@@ -52,7 +52,7 @@ def mbar_umbrella_diagnostics(estimate, streams, beta, min_count):
     original stream-level matrix; frame weights and stream order are unchanged.
     This is an algebraic expansion, not a second fit or bootstrap.
     """
-    from ..analysis.umbrella import _histogram
+    from ..analysis.umbrella import histogram as _histogram
 
     counts = np.asarray([len(s["samples"]) for s in streams])
     state_map = np.asarray(estimate["solver"]["stream_to_state"], dtype=int)
@@ -92,7 +92,7 @@ def mbar_umbrella_diagnostics(estimate, streams, beta, min_count):
 
 def write_rate_umbrella_diagnostics(sampled, data, system, method, *, solver=None):
     """Preserve sample/FES exports and adaptive provenance after rate analysis."""
-    from .fes import _write_fes, resolve_umbrellas
+    from ._umbrella_core import _write_fes, resolve_umbrellas
 
     config = sampled["sampling_config"]
     cv, _, _, _ = resolve_umbrellas(config, system)

@@ -9,26 +9,25 @@ from __future__ import annotations
 
 import argparse
 from copy import deepcopy
-import os
 from pathlib import Path
 import tempfile
 import tomllib
 
-from ..input import JobSpec, rate_pmf_stage
-from ..io import jsonable, referenced_files
-from ..precision import (
+from ..config.input import JobSpec, rate_pmf_stage
+from ..core.io import atomic_replace, jsonable, referenced_files
+from ..precision.precision import (
     CheckSchedule, FrozenProduction, NumericalRequirement, PrecisionSpec,
     PrecisionTarget, RateEvidence, SamplingDesign, ScientificIdentity,
     evidence_from_replicas, freeze_production,
 )
-from ..precision_execution import (
+from ..precision.precision_execution import (
     JobMeter, MeteredPotential, execution_lock, inside, job_execution_lock, read_json, read_sealed,
     write_sealed,
 )
-from ..precision_jobs import identity_from_config, materialize_rate_job, record_from_rate_job
-from ..precision_ledger import PrecisionLedgerError, _digest, _json_value
-from ..precision_planning import PrecisionController
-from ..system import System
+from ..precision.precision_jobs import identity_from_config, materialize_rate_job, record_from_rate_job
+from ..precision.precision_ledger import PrecisionLedgerError, payload_digest as _digest, validate_json_value as _json_value
+from ..precision.precision_planning import PrecisionController
+from ..core.system import System
 
 
 WORKFLOW_FORMAT = "PyRPMD.precision.workflow.v1"
@@ -72,7 +71,7 @@ def _request(value, identity):
     for item in numerical:
         item = _mapping(item, "numerical comparison")
         if item.get("axis") == "timestep" and isinstance(item.get("value"), str):
-            from ..units import parse_quantity
+            from ..core.units import parse_quantity
             item["value"] = parse_quantity(item["value"], "time")
         comparisons.append(NumericalRequirement(**item))
     checks = CheckSchedule(**_mapping(raw.get("checks"), "checks"))
@@ -104,7 +103,7 @@ def _restore_spec(value):
 
 def _validate_execution(config, system):
     from ..parallel import execution_plan
-    from ..parallel.execution import _optional_world
+    from ..parallel.execution import optional_world as _optional_world
     from .prepare import prepare_rate
 
     world = _optional_world()
@@ -268,7 +267,7 @@ def _initialize_job(root, directory, config, system):
     adopted as a job. The published input still records resume=False; normal
     run_resolved recovery thereafter preserves that fresh-production receipt.
     """
-    from ..runner import _initialize_output
+    from .run_state import initialize_output as _initialize_output
 
     if directory.exists():
         if not (directory / "manifest.json").is_file():
@@ -281,7 +280,7 @@ def _initialize_job(root, directory, config, system):
     config["output"]["directory"] = str(directory)
     config["resume"] = False
     _initialize_output(config, system, staging, resume=False)
-    os.replace(staging, directory)
+    atomic_replace(staging, directory)
 
 
 def _portable_record(directory, job, frozen):
@@ -290,8 +289,8 @@ def _portable_record(directory, job, frozen):
 
 
 def _execute_job(root, saved, frozen, plan, planned, system):
-    from ..parallel.execution import _task_potential_transform
-    from ..runner import run_resolved
+    from ..parallel.execution import task_potential_transform
+    run_resolved = _resolve_run_resolved()
 
     job = materialize_rate_job(saved["config"], system, frozen, planned["job_id"])
     directory = inside(root, "jobs", job["job_id"])
@@ -316,7 +315,7 @@ def _execute_job(root, saved, frozen, plan, planned, system):
     if not published:
         _initialize_job(root, directory, job["config"], system)
         try:
-            with _task_potential_transform(lambda provider: MeteredPotential(provider, meter)):
+            with task_potential_transform(lambda provider: MeteredPotential(provider, meter)):
                 run_resolved(job["config"], system, output=directory, resume=True)
         except (OSError, KeyboardInterrupt):
             # An interrupted filesystem/provider operation remains reconcilable.
@@ -559,7 +558,6 @@ def precision_status(directory):
 
 
 def _command(args):
-    from ..cli import _print
 
     try:
         if args.precision_command == "plan":
@@ -573,9 +571,9 @@ def _command(args):
         # existing execution remains running/reserved until the next run.
         if args.precision_command != "run":
             raise
-        _print({**precision_status(args.directory), "status": "interrupted"})
+        _print_json({**precision_status(args.directory), "status": "interrupted"})
         return 130
-    _print(result)
+    _print_json(result)
     return 0
 
 
@@ -593,6 +591,26 @@ def register_parser(commands):
     status = actions.add_parser("status", help="Read saved budget, progress and stop conclusions")
     status.add_argument("directory")
     for action in actions.choices.values():
-        action.set_defaults(_precision_handler=_command)
+        action.set_defaults(handler=_command, _precision_handler=_command)
         action.add_argument("--debug", action="store_true", default=argparse.SUPPRESS,
                             help="Show a traceback when a command fails")
+
+_RUN_RESOLVED_HOOK = None
+
+
+def register_run_resolved_handler(handler) -> None:
+    global _RUN_RESOLVED_HOOK
+    _RUN_RESOLVED_HOOK = handler
+
+
+def _resolve_run_resolved():
+    if _RUN_RESOLVED_HOOK is not None:
+        return _RUN_RESOLVED_HOOK
+    from importlib import import_module
+
+    return import_module("pyrpmd.app.runner").run_resolved
+
+
+def _print_json(data):
+    import json
+    print(json.dumps(data, indent=2, sort_keys=True, allow_nan=False, default=str))

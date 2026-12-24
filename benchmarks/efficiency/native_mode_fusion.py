@@ -54,7 +54,7 @@ def main():
                           rng_identical=True, force_evaluations=args.steps+1))
     root = Path(__file__).resolve().parents[2]
     source = {p: hashlib.sha256((root/p).read_bytes()).hexdigest()
-              for p in ("native/thermal.hpp", "native/thermal.cpp", "src/pyrpmd/native_ensemble.py")}
+              for p in ("native/thermal.hpp", "native/thermal.cpp", "src/pyrpmd/engine/native_ensemble.py")}
     report = dict(purpose="Mode-fusion microbenchmark on a cheap harmonic PES, not a chemistry speedup",
                   platform=platform.platform(), python=sys.version, numpy=np.__version__,
                   source_sha256=source, cases=cases)

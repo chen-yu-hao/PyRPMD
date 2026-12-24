@@ -14,10 +14,10 @@ import warnings
 
 import numpy as np
 
-from ..input_schema import InputError
-from ..input_subspace import rate_subspace_options
-from ..io import fingerprint, referenced_files, write_json
-from ..propagation import scientific_config
+from ..config.input_schema import InputError
+from ..config.input_subspace import rate_subspace_options
+from ..core.io import fingerprint, referenced_files, write_json
+from ..engine.propagation import scientific_config
 
 
 def validate_saved_rate(config, system, directory):
@@ -27,7 +27,7 @@ def validate_saved_rate(config, system, directory):
     identity is checked instead of requiring the old input's byte hash. Every
     other recorded model/source file must retain its manifest hash.
     """
-    from ..runner import _read_identity, _validate_resume_identity
+    from ..workflows.run_state import read_identity as _read_identity, validate_resume_identity as _validate_resume_identity
 
     root = Path(directory).resolve()
     manifest_path = root / "manifest.json"
@@ -58,7 +58,7 @@ def validate_saved_rate(config, system, directory):
 
 
 def _source_identity(root, options):
-    from ..analysis.subspace_pipeline import pipeline_identity
+    from .subspace.pipeline import pipeline_identity
 
     # Execution resources do not change factors, so they never invalidate a cache.
     return pipeline_identity(root, {k: v for k, v in options.items() if k != "execution"})
@@ -148,7 +148,7 @@ def postprocess_rate_subspace(config, directory, *, strict=False):
     result. Explicit stage-only calls re-raise after recording failure, so CLI
     scripts receive a nonzero exit status. Numerical solvers are not MPI jobs.
     """
-    from ..analysis.subspace_pipeline import run_subspace_pipeline
+    from .subspace.pipeline import run_subspace_pipeline
 
     options = rate_subspace_options(config)
     if options is None or not options["enabled"]:
@@ -238,7 +238,7 @@ def run_subspace_stage(config, system, directory):
     if options is None or not options["enabled"]:
         raise InputError("--stage subspace requires rate.subspace_correction.enabled=true")
     root = validate_saved_rate(config, system, directory)
-    from ..progress import RunProgress
+    from ..workflows.progress import RunProgress
 
     with RunProgress(root, {"task": "subspace", "resume": True}) as progress:
         status = postprocess_rate_subspace(config, root, strict=True)

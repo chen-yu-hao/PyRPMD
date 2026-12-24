@@ -151,7 +151,7 @@ def run_audit(output=None, samples=DEFAULT_SAMPLES):
       'audit_script_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
       'audit_implementation':'Exact archived inline numerical implementation with CLI/path wrapper; formulas, RNG order, chunk size and reductions preserved.',
       'benchmark_script_sha256':hashlib.sha256((root/'benchmarks/h3/state_selected_reproduction.py').read_bytes()).hexdigest(),
-      'sampler_sha256':hashlib.sha256((root/'src/pyrpmd/initial_states.py').read_bytes()).hexdigest(),
+      'sampler_sha256':hashlib.sha256((root/'src/pyrpmd/app/initial_states.py').read_bytes()).hexdigest(),
       'reference_json_sha256':hashlib.sha256((root/'runs/state_selected_reproduction/h2_reference.json').read_bytes()).hexdigest()},
      'cases':[]}
     started=time.perf_counter()

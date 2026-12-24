@@ -2,6 +2,23 @@ name: Ecosystem interoperability
 on:
   push:
   pull_request:
+    paths:
+      - 'src/pyrpmd/**'
+      - 'native/**'
+      - 'tests/test_openmm*'
+      - 'tests/test_lammps*'
+      - 'tests/test_t19_openmm*'
+      - 'tests/test_engine_subcommunicators.py'
+      - 'tests/test_trajectory_export.py'
+      - 'tests/test_bond_constraints.py'
+      - 'tests/test_constraint_workflow_guards.py'
+      - 'tests/test_qtip4pf_benchmark.py'
+      - 'tests/test_water_campaign.py'
+      - 'tests/test_literature_evidence.py'
+      - 'tests/mpi_engine_smoke.py'
+      - 'examples/potentials/**'
+      - 'pyproject.toml'
+      - '.github/workflows/ecosystem.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,7 +30,7 @@ concurrency:
 
 jobs:
   external-engines-and-readers:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
       OMP_NUM_THREADS: '1'
@@ -23,8 +40,10 @@ jobs:
       # verbs operations are unavailable to the MPICH wheel's UCX runtime.
       UCX_TLS: 'tcp,sm,self'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - name: Install actual engines and external trajectory readers

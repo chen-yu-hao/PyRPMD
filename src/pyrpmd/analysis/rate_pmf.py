@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 import copy
+from dataclasses import dataclass, replace
 import hashlib
 from itertools import islice
 import os
@@ -97,7 +98,7 @@ _WORKER_ACCELERATOR_CACHE = (None, None)
 
 def _advance_block_rng(counts, blocks, rng):
     """Advance ``rng`` identically to ``_block_resample`` without allocating indices."""
-    for n, block in zip(counts, blocks):
+    for n, block in zip(counts, blocks, strict=False):
         n_int = int(n)
         b = max(1, min(int(block), n_int))
         rng.integers(0, n_int, size=int(np.ceil(n_int / b)))
@@ -106,7 +107,7 @@ def _advance_block_rng(counts, blocks, rng):
 def _block_resample_indices(counts, blocks, offsets, rng):
     """Build circular-block resampled indices identically to ``_block_resample``."""
     parts = []
-    for n, block, start in zip(counts, blocks, offsets[:-1]):
+    for n, block, start in zip(counts, blocks, offsets[:-1], strict=False):
         n_int = int(n)
         b = max(1, min(int(block), n_int))
         starts = rng.integers(0, n_int, size=int(np.ceil(n_int / b)))
@@ -122,7 +123,7 @@ def _resample_indices_from_state(state, counts, blocks, offsets, resample):
         return _block_resample_indices(counts, blocks, offsets, rng)
     return np.concatenate([
         resample(np.arange(n), block, rng) + start
-        for n, block, start in zip(counts, blocks, offsets[:-1])
+        for n, block, start in zip(counts, blocks, offsets[:-1], strict=False)
     ])
 
 
@@ -409,7 +410,7 @@ class _BootstrapAccelerator:
             val_parts.append(vals_c)
             total_nnz += len(vals_c)
 
-            for e_idx, (eu, ev) in enumerate(zip(tree_u, tree_v)):
+            for e_idx, (eu, ev) in enumerate(zip(tree_u, tree_v, strict=False)):
                 prod = p_c[:, eu] * p_c[:, ev]
                 nz_e = np.flatnonzero(prod > _TREE_PAIR_EPS)
                 if len(nz_e):
@@ -434,7 +435,7 @@ class _BootstrapAccelerator:
         p_csr.has_canonical_format = True
 
         tree_pairs = []
-        for e_idx, (eu, ev) in enumerate(zip(tree_u, tree_v)):
+        for e_idx, (eu, ev) in enumerate(zip(tree_u, tree_v, strict=False)):
             if tree_idx_parts[e_idx]:
                 e_indices = np.concatenate(tree_idx_parts[e_idx])
                 e_vals = np.concatenate(tree_val_parts[e_idx])
@@ -654,7 +655,7 @@ def _mbar_bootstrap_draw(task):
                             [
                                 xb[start:stop]
                                 for start, stop in zip(
-                                    context["offsets"][:-1], context["offsets"][1:]
+                                    context["offsets"][:-1], context["offsets"][1:], strict=False
                                 )
                             ],
                             context["centers"],
@@ -878,89 +879,35 @@ def _rate_bootstrap_statistics(values, *, requested, attempted, block_status):
     return primary, supported, diagnostics
 
 
-def mbar_rate_pmf(
-    samples,
-    centers,
-    stiffness,
-    beta,
-    *,
-    xi_star=None,
-    reference=0.0,
-    bins=100,
-    ranges=None,
-    search_range=None,
-    bootstrap=40,
-    seed=0,
-    min_count=5,
-    overlap_threshold=1e-6,
-    measure="rate_flux",
-    compare_ui=False,
-    ui_points=401,
-    solver_options=None,
-    bootstrap_workers=None,
-    bootstrap_workers_source="default",
-    bootstrap_total_cores=None,
-    bootstrap_executor=None,
-    require_block_support=False,
-    min_weight_ess=DEFAULT_MIN_WEIGHT_ESS,
-    min_endpoint_ess=DEFAULT_MIN_ENDPOINT_ESS,
-    max_center_displacement_sigma=DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA,
-    _solve_mbar=solve_mbar,
-    _resample=_block_resample,
-    _integrate_ui=umbrella_integration,
-):
-    """Histogram-MBAR rate PMF in the *already sampled* rate-flux measure.
+@dataclass(frozen=True)
+class RatePMFConfig:
+    """Validated options bundle for :func:`mbar_rate_pmf`."""
 
-    Samples are independent time streams, each [N] or [N,1], in the common
-    ensemble exp(-beta*H_P/P)*f_xi*exp(-beta*W_i). Only beta*W_i is removed:
-    no additional P, metric, radial Jacobian, or physical-energy factor occurs.
-    Identical umbrella Hamiltonians are merged exactly for the MBAR equations;
-    circular block resampling remains independent within every original stream.
+    xi_star: float | None = None
+    reference: float = 0.0
+    bins: object = 100
+    ranges: object = None
+    search_range: object = None
+    bootstrap: int = 40
+    seed: int = 0
+    min_count: int = 5
+    overlap_threshold: float = 1e-6
+    measure: str = "rate_flux"
+    compare_ui: bool = False
+    ui_points: int = 401
+    solver_options: object = None
+    bootstrap_workers: int | None = None
+    bootstrap_workers_source: str = "default"
+    bootstrap_total_cores: int | None = None
+    bootstrap_executor: object = None
+    require_block_support: bool | int = False
+    min_weight_ess: float | None = DEFAULT_MIN_WEIGHT_ESS
+    min_endpoint_ess: float | None = DEFAULT_MIN_ENDPOINT_ESS
+    max_center_displacement_sigma: float | None = DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA
 
-    Endpoints are linearly interpolated in log histogram density between
-    neighboring supported bin centers. A masked gap anywhere between reference
-    and surface is rejected. Bin masses are accumulated from log weights, so
-    tiny but nonzero weights are never lost to underflow. The search range and
-    endpoints must lie within the histogram *centers*; they are never clipped
-    to the last center. With xi_star=None, select the unsmoothed maximum
-    bin center in search_range (default [reference,max(centers)]), requiring the
-    entire search interval to be supported. Each bootstrap keeps that surface
-    fixed; its uncertainty is conditional on this selection, not peak-location
-    uncertainty. Unsupported point estimates return ready=False; invalid input
-    raises ValueError. Missing uncertainties remain None/NaN, never zero. If
-    any bootstrap draw fails, primary errors are unavailable; surviving-draw
-    errors are retained only under explicit supported_draw labels.
 
-    Hard rate gates are separate from support: a Kish weight ESS below
-    ``min_weight_ess`` (evaluated PMF domain; global when no domain is
-    bracketed) or ``min_endpoint_ess`` (reference and dividing-surface bins),
-    or a stream whose mean lies more than ``max_center_displacement_sigma``
-    bias widths from its umbrella center, returns ready=False. The supported
-    curve and its would-be barrier remain available as explicitly diagnostic
-    values. Pass None to disable a gate.
-
-    compare_ui adds a cheap Gaussian-UI calculation on the *same* bootstrap
-    draws, exposing paired estimator differences without a second MBAR solve.
-    ``require_block_support`` (bool or integer minimum uncapped block count
-    >= 2; ``True`` uses the legacy 20-block floor) defers draws on short
-    correlated streams. The point estimate is unchanged, but uncertainty
-    remains unavailable; auto uses this to allocate more dynamics before
-    attempting a reliable error.
-    ``bootstrap_workers`` bounds a thread pool used for the independent MBAR
-    draws. The analysis API treats ``None`` (the default) and ``1`` as serial;
-    the workflow resolves an omitted input setting from
-    ``parallel.trajectory_workers`` before calling this function. An explicit
-    value greater than one opts into parallel dispatch. Umbrella parameters
-    and samples are shared between threads; each draw retains only indices,
-    target weights and bounded solver workspace. With ``bootstrap_executor``,
-    reuse an existing trajectory pool instead of starting local threads.
-    CPU affinity and a conservative memory estimate bound local workers;
-    an external executor owns its worker placement. The coordinator generates
-    circular-block indices in the original seeded order, so serial and
-    parallel runs consume identical resamples. Numerical convergence is not
-    physical or sampling convergence.
-    """
-    if measure != "rate_flux":
+def _validate_rate_pmf_inputs(samples, centers, stiffness, beta, cfg: RatePMFConfig):
+    if cfg.measure != "rate_flux":
         raise ValueError("mbar_rate_pmf requires samples in the rate_flux measure")
     arrays = []
     for sample in samples:
@@ -980,12 +927,7 @@ def mbar_rate_pmf(
     centers = centers.reshape(-1)
     stiffness = np.asarray(stiffness, float)
     if stiffness.shape not in (
-        (),
-        (1,),
-        (1, 1),
-        (len(arrays),),
-        (len(arrays), 1),
-        (len(arrays), 1, 1),
+        (), (1,), (1, 1), (len(arrays),), (len(arrays), 1), (len(arrays), 1, 1),
     ):
         raise ValueError("stiffness must be scalar or one scalar matrix per stream")
     if stiffness.size == 1:
@@ -1000,15 +942,15 @@ def mbar_rate_pmf(
         or np.any(stiffness <= 0)
         or not np.isfinite(beta)
         or beta <= 0
-        or not np.isfinite(reference)
+        or not np.isfinite(cfg.reference)
     ):
         raise ValueError(
             "invalid scalar umbrella centers, stiffness, beta, or reference"
         )
     for value, minimum, name in [
-        (bootstrap, 0, "bootstrap"),
-        (min_count, 1, "min_count"),
-        (ui_points, 2, "ui_points"),
+        (cfg.bootstrap, 0, "bootstrap"),
+        (cfg.min_count, 1, "min_count"),
+        (cfg.ui_points, 2, "ui_points"),
     ]:
         if (
             isinstance(value, (bool, np.bool_))
@@ -1016,45 +958,49 @@ def mbar_rate_pmf(
             or value < minimum
         ):
             raise ValueError(name + " must be an integer >= " + str(minimum))
-    if bootstrap == 1:
+    if cfg.bootstrap == 1:
         raise ValueError("bootstrap must be zero or >=2")
-    workers_requested = _resolve_bootstrap_workers(bootstrap_workers, bootstrap)
-    if bootstrap_total_cores is None:
+    workers_requested = _resolve_bootstrap_workers(cfg.bootstrap_workers, cfg.bootstrap)
+    if cfg.bootstrap_total_cores is None:
         total_cores = workers_requested
     elif (
-        isinstance(bootstrap_total_cores, (bool, np.bool_))
-        or not isinstance(bootstrap_total_cores, (int, np.integer))
-        or bootstrap_total_cores < 1
+        isinstance(cfg.bootstrap_total_cores, (bool, np.bool_))
+        or not isinstance(cfg.bootstrap_total_cores, (int, np.integer))
+        or cfg.bootstrap_total_cores < 1
     ):
         raise ValueError("bootstrap_total_cores must be a positive integer or None")
     else:
-        total_cores = int(bootstrap_total_cores)
-    if bootstrap_workers_source not in {"analysis", "parallel", "default", "mpi"}:
+        total_cores = int(cfg.bootstrap_total_cores)
+    if cfg.bootstrap_workers_source not in {"analysis", "parallel", "default", "mpi"}:
         raise ValueError(
             "bootstrap_workers_source must be analysis, parallel, default, or mpi"
         )
-    bootstrap_workers = min(workers_requested, int(bootstrap)) if bootstrap else 1
-    memory_capped = False
-    warnings = []
-    if xi_star is not None and not np.isfinite(xi_star):
+    bootstrap_workers = min(workers_requested, int(cfg.bootstrap)) if cfg.bootstrap else 1
+    if cfg.xi_star is not None and not np.isfinite(cfg.xi_star):
         raise ValueError("xi_star must be finite")
-    for value, name in ((min_weight_ess, "min_weight_ess"),
-                        (min_endpoint_ess, "min_endpoint_ess"),
-                        (max_center_displacement_sigma, "max_center_displacement_sigma")):
-        if value is not None and (isinstance(value, (bool, np.bool_))
-                                  or not np.isfinite(value) or value <= 0):
+    for value, name in (
+        (cfg.min_weight_ess, "min_weight_ess"),
+        (cfg.min_endpoint_ess, "min_endpoint_ess"),
+        (cfg.max_center_displacement_sigma, "max_center_displacement_sigma"),
+    ):
+        if value is not None and (
+            isinstance(value, (bool, np.bool_)) or not np.isfinite(value) or value <= 0
+        ):
             raise ValueError(name + " must be positive and finite, or None")
-    if isinstance(require_block_support, (bool, np.bool_)):
-        defer_on_limited_blocks = bool(require_block_support)
+    if isinstance(cfg.require_block_support, (bool, np.bool_)):
+        defer_on_limited_blocks = bool(cfg.require_block_support)
         block_min_blocks = 20
         group_replicas_for_block_support = False
-    elif isinstance(require_block_support, (int, np.integer)) and int(require_block_support) >= 2:
+    elif (
+        isinstance(cfg.require_block_support, (int, np.integer))
+        and int(cfg.require_block_support) >= 2
+    ):
         defer_on_limited_blocks = True
-        block_min_blocks = int(require_block_support)
+        block_min_blocks = int(cfg.require_block_support)
         group_replicas_for_block_support = True
     else:
         raise ValueError("require_block_support must be a boolean or an integer >= 2")
-    options = dict(solver_options or {})
+    options = dict(cfg.solver_options or {})
     if set(options) - {"tolerance", "max_iterations", "method", "backend", "threads"}:
         raise ValueError(
             "solver_options supports tolerance, max_iterations, method, backend and threads"
@@ -1062,6 +1008,27 @@ def mbar_rate_pmf(
     counts = np.asarray([len(a) for a in arrays])
     offsets = np.concatenate(([0], np.cumsum(counts)))
     x = np.concatenate(arrays)
+    edges, grid = _build_histogram_grid(x, cfg.bins, cfg.ranges)
+    return {
+        "arrays": arrays,
+        "centers": centers,
+        "stiffness": stiffness,
+        "counts": counts,
+        "offsets": offsets,
+        "x": x,
+        "edges": edges,
+        "grid": grid,
+        "options": options,
+        "workers_requested": workers_requested,
+        "total_cores": total_cores,
+        "bootstrap_workers": bootstrap_workers,
+        "defer_on_limited_blocks": defer_on_limited_blocks,
+        "block_min_blocks": block_min_blocks,
+        "group_replicas_for_block_support": group_replicas_for_block_support,
+    }
+
+
+def _build_histogram_grid(x, bins, ranges):
     raw_bins = np.asarray(bins)
     if raw_bins.ndim == 2 and raw_bins.shape[0] == 1:
         bins = raw_bins[0]
@@ -1077,11 +1044,7 @@ def mbar_rate_pmf(
         limits = np.asarray(
             [x.min(), x.max()] if ranges is None else ranges, float
         ).reshape(-1)
-        if (
-            limits.shape != (2,)
-            or not np.isfinite(limits).all()
-            or limits[1] <= limits[0]
-        ):
+        if limits.shape != (2,) or not np.isfinite(limits).all() or limits[1] <= limits[0]:
             raise ValueError("ranges must contain one finite increasing interval")
         edges = np.linspace(*limits, int(bins) + 1)
     else:
@@ -1093,7 +1056,24 @@ def mbar_rate_pmf(
             or np.any(np.diff(edges) <= 0)
         ):
             raise ValueError("explicit bins must contain >=4 increasing finite edges")
-    grid = 0.5 * (edges[1:] + edges[:-1])
+    return edges, 0.5 * (edges[1:] + edges[:-1])
+
+
+def _solve_point_estimate_pmf(state, beta, cfg: RatePMFConfig, _solve_mbar):
+    arrays = state["arrays"]
+    centers = state["centers"]
+    stiffness = state["stiffness"]
+    counts = state["counts"]
+    offsets = state["offsets"]
+    x = state["x"]
+    edges = state["edges"]
+    grid = state["grid"]
+    options = state["options"]
+    workers_requested = state["workers_requested"]
+    total_cores = state["total_cores"]
+    bootstrap_workers = state["bootstrap_workers"]
+    warnings = []
+
     representatives, state_map = _identical_rows(np.column_stack((centers, stiffness)))
     fit_counts = np.bincount(state_map, weights=counts).astype(int)
     u = umbrella_problem(
@@ -1103,17 +1083,15 @@ def mbar_rate_pmf(
         beta,
     )
     baseline_workers = bootstrap_workers
-    available_memory = (
-        _available_memory_bytes() if baseline_workers > 1 else None
-    )
+    available_memory = _available_memory_bytes() if baseline_workers > 1 else None
     bootstrap_workers = _cap_bootstrap_workers(
         workers_requested,
-        bootstrap,
+        cfg.bootstrap,
         u.nbytes,
         available_memory=available_memory,
     )
     memory_capped = bootstrap_workers < baseline_workers and available_memory is not None
-    if bootstrap_workers < baseline_workers and available_memory is not None:
+    if memory_capped:
         per_draw = max(1, int(4 * u.nbytes))
         reserved_memory = max(1, int(available_memory) // 2)
         worker_warning = (
@@ -1124,38 +1102,38 @@ def mbar_rate_pmf(
         )
         warnings.append(worker_warning)
         _warnings.warn(worker_warning, RuntimeWarning, stacklevel=2)
-    if bootstrap_executor is None:
-        affinity_cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    if cfg.bootstrap_executor is None:
+        affinity_cores = (
+            len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+        )
         bootstrap_workers = min(bootstrap_workers, total_cores, affinity_cores)
-    # An explicit resource budget also parallelizes the full-data fit. Keep
-    # the analysis API's implicit serial fit and explicitly requested threads.
-    options.setdefault("threads", total_cores if bootstrap_total_cores is not None else 1)
+    options.setdefault("threads", total_cores if cfg.bootstrap_total_cores is not None else 1)
     options["threads"] = min(options["threads"], total_cores)
-    fit = _solve_mbar(u, fit_counts, overlap_threshold=overlap_threshold,
-                     return_state_weights=False, **options)
+    fit = _solve_mbar(
+        u, fit_counts, overlap_threshold=cfg.overlap_threshold,
+        return_state_weights=False, **options,
+    )
     connected = len(np.unique(fit.components)) == 1
     absolute, density, log_density, count, mask = _log_free_energy(
-        x, fit, edges, beta, min_count
+        x, fit, edges, beta, cfg.min_count
     )
     free = absolute.copy()
     reason = None
-    search_endpoints = None
     if not fit.converged:
         reason = "mbar_not_converged"
     elif not connected:
         reason = "disconnected_overlap"
+
+    xi_star = cfg.xi_star
     selection = "fixed" if xi_star is not None else "maximum_supported_bin_center"
     auto_range = None
+    search_endpoints = None
     search_boundary_hit = False
     if xi_star is None:
         auto_range = np.asarray(
-            [reference, centers.max()] if search_range is None else search_range, float
+            [cfg.reference, centers.max()] if cfg.search_range is None else cfg.search_range, float
         )
-        if (
-            auto_range.shape != (2,)
-            or not np.isfinite(auto_range).all()
-            or auto_range[1] <= auto_range[0]
-        ):
+        if auto_range.shape != (2,) or not np.isfinite(auto_range).all() or auto_range[1] <= auto_range[0]:
             raise ValueError("search_range must be one finite increasing interval")
         low, low_reason = _rate_bracket(grid, mask, auto_range[0], "search_lower")
         high, high_reason = _rate_bracket(grid, mask, auto_range[1], "search_upper")
@@ -1167,9 +1145,7 @@ def mbar_rate_pmf(
         search_reason = low_reason or high_reason
         if search_reason is None and mask[low[0] : high[1] + 1].any():
             search_reason = "masked_search_interval"
-        eligible = np.flatnonzero(
-            (grid >= auto_range[0]) & (grid <= auto_range[1]) & ~mask
-        )
+        eligible = np.flatnonzero((grid >= auto_range[0]) & (grid <= auto_range[1]) & ~mask)
         if not len(eligible):
             search_reason = search_reason or "no_supported_search_centers"
         reason = reason or search_reason
@@ -1181,10 +1157,11 @@ def mbar_rate_pmf(
                 warnings.append(
                     "The unsmoothed maximum is at an edge of the search centers; inspect or extend the search range."
                 )
+
     reference_bracket = surface_bracket = None
     if xi_star is not None:
         reference_bracket, surface_bracket, endpoint_reason = _rate_support(
-            grid, mask, reference, xi_star
+            grid, mask, cfg.reference, xi_star
         )
         reason = reason or endpoint_reason
     supported = reason is None and xi_star is not None
@@ -1193,7 +1170,7 @@ def mbar_rate_pmf(
     domain_points = [
         float(pt)
         for pt in (
-            reference,
+            cfg.reference,
             xi_star,
             None if auto_range is None else float(auto_range[0]),
             None if auto_range is None else float(auto_range[1]),
@@ -1218,37 +1195,37 @@ def mbar_rate_pmf(
         domain_bins=domain_bins,
         center_range=(float(centers.min()), float(centers.max())),
     )
-    anomalies = window_anomalies(arrays, centers, stiffness, beta,
-                                 max_center_displacement_sigma)
-    endpoint_ess = [item["minimum_kish_ess"]
-                    for item in weights_report["endpoints"].values() if item is not None]
+    anomalies = window_anomalies(
+        arrays, centers, stiffness, beta, cfg.max_center_displacement_sigma
+    )
+    endpoint_ess = [
+        item["minimum_kish_ess"]
+        for item in weights_report["endpoints"].values()
+        if item is not None
+    ]
     effective_weight_ess = (
         weights_report["evaluated_domain_kish_ess"]
         if weights_report["evaluated_domain_kish_ess"] is not None
         else weights_report["global_kish_ess"]
     )
     weight_ess_scope = (
-        "evaluated_domain"
-        if weights_report["evaluated_domain_bins"] is not None
-        else "global"
+        "evaluated_domain" if weights_report["evaluated_domain_bins"] is not None else "global"
     )
     gates = [
-        {"name": "umbrella_stream_consistency",
-         "passed": not anomalies,
-         "threshold_sigma": max_center_displacement_sigma,
+        {"name": "umbrella_stream_consistency", "passed": not anomalies,
+         "threshold_sigma": cfg.max_center_displacement_sigma,
          "anomalous_streams": [a["stream"] for a in anomalies]},
         {"name": "global_weight_ess",
-         "passed": bool(min_weight_ess is None
-                        or effective_weight_ess >= min_weight_ess),
-         "value": effective_weight_ess,
-         "global_value": weights_report["global_kish_ess"],
-         "scope": weight_ess_scope,
-         "minimum": min_weight_ess},
+         "passed": bool(cfg.min_weight_ess is None or effective_weight_ess >= cfg.min_weight_ess),
+         "value": effective_weight_ess, "global_value": weights_report["global_kish_ess"],
+         "scope": weight_ess_scope, "minimum": cfg.min_weight_ess},
         {"name": "endpoint_weight_ess",
-         "passed": bool(min_endpoint_ess is None or not supported
-                        or min(endpoint_ess, default=0.0) >= min_endpoint_ess),
+         "passed": bool(
+             cfg.min_endpoint_ess is None or not supported
+             or min(endpoint_ess, default=0.0) >= cfg.min_endpoint_ess
+         ),
          "value": min(endpoint_ess) if endpoint_ess else None,
-         "minimum": min_endpoint_ess, "evaluated": supported},
+         "minimum": cfg.min_endpoint_ess, "evaluated": supported},
     ]
     gate_reason = None
     if anomalies:
@@ -1258,9 +1235,6 @@ def mbar_rate_pmf(
     elif not gates[2]["passed"]:
         gate_reason = "endpoint_weight_ess_collapse"
     if anomalies or (gate_reason and fit.converged and connected):
-        # A displaced stream is a state failure and the likely root cause of
-        # any overlap, weight or support failure; weight gates are reported
-        # ahead of the support failures they usually produce.
         reason = gate_reason
     ready = supported and reason is None
     barrier = diagnostic_barrier = None
@@ -1275,35 +1249,256 @@ def mbar_rate_pmf(
     if not fit.converged or not connected:
         free[:] = np.nan
         mask[:] = True
+
+    return {
+        **state,
+        "warnings": warnings,
+        "representatives": representatives,
+        "state_map": state_map,
+        "fit_counts": fit_counts,
+        "u": u,
+        "available_memory": available_memory,
+        "bootstrap_workers": bootstrap_workers,
+        "memory_capped": memory_capped,
+        "fit": fit,
+        "connected": connected,
+        "absolute": absolute,
+        "free": free,
+        "density": density,
+        "log_density": log_density,
+        "count": count,
+        "mask": mask,
+        "reason": reason,
+        "xi_star": xi_star,
+        "selection": selection,
+        "auto_range": auto_range,
+        "search_endpoints": search_endpoints,
+        "search_boundary_hit": search_boundary_hit,
+        "reference_bracket": reference_bracket,
+        "surface_bracket": surface_bracket,
+        "supported": supported,
+        "log_weights": log_weights,
+        "weights_report": weights_report,
+        "anomalies": anomalies,
+        "effective_weight_ess": effective_weight_ess,
+        "weight_ess_scope": weight_ess_scope,
+        "gates": gates,
+        "ready": ready,
+        "barrier": barrier,
+        "diagnostic_barrier": diagnostic_barrier,
+    }
+
+
+def _build_block_plan_and_ui(pe, beta, cfg: RatePMFConfig, _integrate_ui):
+    arrays = pe["arrays"]
+    centers = pe["centers"]
+    stiffness = pe["stiffness"]
+    counts = pe["counts"]
+    grid = pe["grid"]
     gs = np.asarray([cv_statistical_inefficiency(a) for a in arrays])
     block_plan = _bootstrap_block_plan(
-        counts,
-        gs,
-        min_blocks=block_min_blocks,
-        stream_groups=state_map if group_replicas_for_block_support else None,
+        counts, gs, min_blocks=pe["block_min_blocks"],
+        stream_groups=pe["state_map"] if pe["group_replicas_for_block_support"] else None,
     )
     block_plan["observables"] = CV_CORRELATION_OBSERVABLES
-    defer_bootstrap = defer_on_limited_blocks and block_plan["status"] != "finite_block_estimate"
+    defer_bootstrap = pe["defer_on_limited_blocks"] and block_plan["status"] != "finite_block_estimate"
     blocks = block_plan["block_lengths"]
-    warnings.extend(block_plan["warnings"])
+    pe["warnings"].extend(block_plan["warnings"])
     moments = []
     for i, a in enumerate(arrays):
         mean, std = float(a.mean()), float(a.std())
         z = (a - mean) / std if std else None
-        moments.append(
-            {
-                "stream": i,
-                "center": float(centers[i]),
-                "samples": len(a),
-                "mean": mean,
-                "standard_deviation": std,
-                "skewness": float(np.mean(z**3)) if z is not None else None,
-                "excess_kurtosis": float(np.mean(z**4) - 3) if z is not None else None,
-                "statistical_inefficiency": float(gs[i]),
-                "block_length": int(blocks[i]),
-                "estimated_effective_samples": float(counts[i] / gs[i]),
-            }
+        moments.append({
+            "stream": i, "center": float(centers[i]), "samples": len(a),
+            "mean": mean, "standard_deviation": std,
+            "skewness": float(np.mean(z**3)) if z is not None else None,
+            "excess_kurtosis": float(np.mean(z**4) - 3) if z is not None else None,
+            "statistical_inefficiency": float(gs[i]),
+            "block_length": int(blocks[i]),
+            "estimated_effective_samples": float(counts[i] / gs[i]),
+        })
+    ui = {"requested": bool(cfg.compare_ui), "ready": False, "reason": None}
+    ui_grid = None
+    if cfg.compare_ui and pe["ready"]:
+        lower = min(cfg.reference, pe["xi_star"])
+        upper = max(cfg.reference, pe["xi_star"], centers.max())
+        if lower == upper:
+            lower, upper = grid[0], grid[-1]
+        ui_grid = np.linspace(lower, upper, cfg.ui_points)
+        try:
+            ui_curve, _ = _integrate_ui(arrays, centers, stiffness, beta, ui_grid)
+            ui_barrier = float(
+                np.interp(pe["xi_star"], ui_grid, ui_curve)
+                - np.interp(cfg.reference, ui_grid, ui_curve)
+            )
+            ui.update(
+                ready=True, xi_star=pe["xi_star"], reference=cfg.reference,
+                free_energy_barrier_hartree=ui_barrier,
+                mbar_minus_ui_hartree=pe["barrier"] - ui_barrier,
+                xi=ui_grid,
+                free_energy=ui_curve - np.interp(cfg.reference, ui_grid, ui_curve),
+            )
+        except (ValueError, FloatingPointError) as exc:
+            ui["reason"] = "ui_fit_failed: " + str(exc)
+    return gs, block_plan, defer_bootstrap, blocks, moments, ui, ui_grid
+
+
+def _run_rate_pmf_bootstrap(pe, block_ctx, beta, cfg: RatePMFConfig, _solve_mbar, _resample, _integrate_ui):
+    _, block_plan, defer_bootstrap, blocks, _, ui, ui_grid = block_ctx
+    draws, endpoints, curves, records, failures = [], [], [], [], []
+    ui_draws, paired_mbar, differences, ui_failures = [], [], [], []
+    rng = np.random.default_rng(cfg.seed)
+    if not (pe["ready"] and not defer_bootstrap):
+        return draws, endpoints, curves, records, failures, ui_draws, paired_mbar, differences, ui_failures
+
+    u = pe["u"]
+    x = pe["x"]
+    counts = pe["counts"]
+    offsets = pe["offsets"]
+    edges = pe["edges"]
+    bootstrap_workers = pe["bootstrap_workers"]
+    bootstrap_executor = cfg.bootstrap_executor
+    cache_mem = (
+        pe["available_memory"] if pe["available_memory"] is not None else _available_memory_bytes()
+    )
+    cache_copies = int(bootstrap_workers) + 1 if bootstrap_executor is not None and bootstrap_workers > 1 else 1
+    max_cache_bytes = (
+        min(_MAX_CACHE_BYTES_HARD, max(0, int(cache_mem) // (8 * cache_copies)))
+        if cache_mem is not None
+        else _MAX_CACHE_BYTES_HARD // (2 * cache_copies)
+    )
+    options = pe["options"]
+    accelerator = None
+    if (
+        int(cfg.bootstrap) > 0
+        and _solve_mbar is solve_mbar
+        and options.get("method", "auto") == "auto"
+        and options.get("backend", "auto") != "native"
+    ):
+        accelerator = _BootstrapAccelerator.build(
+            u, pe["fit_counts"], pe["fit"].free_energies, pe["log_weights"],
+            pe["fit"].overlap, edges, cfg.overlap_threshold,
+            options.get("tolerance", 1e-9), options.get("max_iterations", 10000), max_cache_bytes,
         )
+    base_indices = None if _resample is _block_resample else [np.arange(n) for n in counts]
+    context = {
+        "u": u, "x": x, "fit_counts": pe["fit_counts"],
+        "overlap_threshold": cfg.overlap_threshold,
+        "initial_free_energies": pe["fit"].free_energies,
+        "solver_options": {
+            **options,
+            "threads": min(options.get("threads", 1), max(1, pe["total_cores"] // bootstrap_workers)),
+        },
+        "edges": edges, "beta": beta, "min_count": cfg.min_count,
+        "grid": pe["grid"], "reference": cfg.reference, "xi_star": pe["xi_star"],
+        "offsets": offsets, "centers": pe["centers"], "stiffness": pe["stiffness"],
+        "ui_ready": ui["ready"], "ui_grid": ui_grid,
+        "solve_mbar": _solve_mbar, "integrate_ui": _integrate_ui, "resample": _resample,
+        "counts": counts, "blocks": blocks, "accelerator": accelerator,
+    }
+    if accelerator is None and int(cfg.bootstrap) > 0 and 5 * len(x) <= max_cache_bytes:
+        b_idx, in_mask, all_in, l_widths, n_bins = _precompute_histogram_bins(x, edges)
+        context.update(
+            bin_idx=b_idx, inside_mask=in_mask, all_inside=all_in,
+            log_widths=l_widths, nbins=n_bins,
+        )
+
+    def tasks(compact=False):
+        for draw in range(int(cfg.bootstrap)):
+            if compact:
+                state = copy.deepcopy(rng.bit_generator.state)
+                if _resample is _block_resample:
+                    _advance_block_rng(counts, blocks, rng)
+                else:
+                    for base, block in zip(base_indices, blocks, strict=False):
+                        _resample(base, block, rng)
+                yield draw, state, context
+            else:
+                if _resample is _block_resample:
+                    indices = _block_resample_indices(counts, blocks, offsets, rng)
+                else:
+                    indices = np.concatenate([
+                        _resample(base, block, rng) + start
+                        for base, block, start in zip(base_indices, blocks, offsets[:-1], strict=False)
+                    ])
+                yield draw, indices, context
+
+    if bootstrap_executor is not None and bootstrap_workers > 1:
+        from ..parallel.execution import TaskExecutor, execution_plan
+
+        if type(bootstrap_executor) is TaskExecutor:
+            plan = execution_plan(bootstrap_executor.config)
+            if plan.backend == "process" and plan.trajectory_workers > bootstrap_workers:
+                scoped = TaskExecutor({
+                    "backend": "process", "mode": "serial",
+                    "trajectory_workers": int(bootstrap_workers),
+                    "threads_per_rank": int(plan.threads), "scheduling": plan.scheduling,
+                })
+                results = scoped.map(_mbar_bootstrap_draw, list(tasks(compact=True)))
+            elif plan.backend != "mpi" or plan.trajectory_workers <= bootstrap_workers:
+                results = bootstrap_executor.map(_mbar_bootstrap_draw, list(tasks(compact=True)))
+            else:
+                iterator = tasks(compact=True)
+                results = []
+                while batch := list(islice(iterator, bootstrap_workers)):
+                    results.extend(bootstrap_executor.map(_mbar_bootstrap_draw, batch))
+        else:
+            iterator = tasks(compact=True)
+            results = []
+            while batch := list(islice(iterator, bootstrap_workers)):
+                results.extend(bootstrap_executor.map(_mbar_bootstrap_draw, batch))
+    elif bootstrap_workers == 1:
+        if accelerator is not None:
+            with threadpool_limits(limits=1, user_api="blas"):
+                results = [_mbar_bootstrap_draw(task) for task in tasks()]
+        else:
+            results = [_mbar_bootstrap_draw(task) for task in tasks()]
+    else:
+        blas_threads = max(1, pe["total_cores"] // bootstrap_workers)
+        with threadpool_limits(limits=blas_threads, user_api="blas"):
+            results = _ordered_thread_map(
+                _mbar_bootstrap_draw, tasks(compact=_resample is _block_resample), bootstrap_workers,
+            )
+
+    for result in results:
+        record = result["record"]
+        records.append(record)
+        if record["valid"]:
+            endpoints.append(result["endpoints"])
+            draws.append(result["barrier"])
+            curves.append(result["curve"])
+            if result["ui_barrier"] is not None:
+                ui_draws.append(result["ui_barrier"])
+                paired_mbar.append(result["barrier"])
+                differences.append(result["ui_difference"])
+        if result["ui_failure"] is not None:
+            ui_failures.append(result["ui_failure"])
+        if not record["valid"]:
+            failures.append({key: value for key, value in record.items() if key != "valid"})
+    return draws, endpoints, curves, records, failures, ui_draws, paired_mbar, differences, ui_failures
+
+
+def _assemble_rate_pmf_report(pe, block_ctx, boot_ctx, cfg: RatePMFConfig):
+    gs, block_plan, defer_bootstrap, blocks, moments, ui, _ = block_ctx
+    draws, endpoints, curves, records, failures, ui_draws, paired_mbar, differences, ui_failures = boot_ctx
+    free = pe["free"]
+    mask = pe["mask"]
+    grid = pe["grid"]
+    edges = pe["edges"]
+    x = pe["x"]
+    offsets = pe["offsets"]
+    counts = pe["counts"]
+    log_weights = pe["log_weights"]
+    count = pe["count"]
+    density = pe["density"]
+    fit = pe["fit"]
+    gates = pe["gates"]
+    anomalies = pe["anomalies"]
+    weights_report = pe["weights_report"]
+    warnings = pe["warnings"]
+    reason = pe["reason"]
+    ready = pe["ready"]
+    xi_star = pe["xi_star"]
 
     def endpoint_details(bracket):
         if bracket is None:
@@ -1312,215 +1507,17 @@ def mbar_rate_pmf(
         for index in sorted(set(bracket[:2])):
             selected = (x >= edges[index]) & (x < edges[index + 1])
             lw = log_weights[selected]
-            items.append(
-                {
-                    "bin": index,
-                    "center": float(grid[index]),
-                    "raw_count": int(count[index]),
-                    "density": float(density[index]),
-                    "weighted_effective_samples_without_time_correction": kish_ess(lw),
-                    "contributing_streams": sum(
-                        bool(selected[start:stop].any())
-                        for start, stop in zip(offsets[:-1], offsets[1:])
-                    ),
-                }
-            )
+            items.append({
+                "bin": index, "center": float(grid[index]),
+                "raw_count": int(count[index]), "density": float(density[index]),
+                "weighted_effective_samples_without_time_correction": kish_ess(lw),
+                "contributing_streams": sum(
+                    bool(selected[start:stop].any())
+                    for start, stop in zip(offsets[:-1], offsets[1:], strict=False)
+                ),
+            })
         return {"bracket": list(bracket), "bins": items}
 
-    ui = {"requested": bool(compare_ui), "ready": False, "reason": None}
-    ui_grid = None
-    if compare_ui and ready:
-        lower, upper = min(reference, xi_star), max(reference, xi_star, centers.max())
-        if lower == upper:
-            lower, upper = grid[0], grid[-1]
-        ui_grid = np.linspace(lower, upper, ui_points)
-        try:
-            ui_curve, _ = _integrate_ui(
-                arrays, centers, stiffness, beta, ui_grid
-            )
-            ui_barrier = float(
-                np.interp(xi_star, ui_grid, ui_curve)
-                - np.interp(reference, ui_grid, ui_curve)
-            )
-            ui.update(
-                ready=True,
-                xi_star=xi_star,
-                reference=reference,
-                free_energy_barrier_hartree=ui_barrier,
-                mbar_minus_ui_hartree=barrier - ui_barrier,
-                xi=ui_grid,
-                free_energy=ui_curve - np.interp(reference, ui_grid, ui_curve),
-            )
-        except (ValueError, FloatingPointError) as exc:
-            ui["reason"] = "ui_fit_failed: " + str(exc)
-    draws, endpoints, curves, records, failures = [], [], [], [], []
-    ui_draws, paired_mbar, differences, ui_failures = [], [], [], []
-    rng = np.random.default_rng(seed)
-    if ready and not defer_bootstrap:
-        cache_mem = (
-            available_memory if available_memory is not None
-            else _available_memory_bytes()
-        )
-        # Multi-process executors keep a CSR copy in the parent plus one per
-        # worker process, so bound the per-process budget by total copies.
-        cache_copies = (
-            int(bootstrap_workers) + 1
-            if bootstrap_executor is not None and bootstrap_workers > 1
-            else 1
-        )
-        max_cache_bytes = (
-            min(_MAX_CACHE_BYTES_HARD, max(0, int(cache_mem) // (8 * cache_copies)))
-            if cache_mem is not None
-            else _MAX_CACHE_BYTES_HARD // (2 * cache_copies)
-        )
-        accelerator = None
-        if (
-            int(bootstrap) > 0
-            and _solve_mbar is solve_mbar
-            and options.get("method", "auto") == "auto"
-            and options.get("backend", "auto") != "native"
-        ):
-            accelerator = _BootstrapAccelerator.build(
-                u,
-                fit_counts,
-                fit.free_energies,
-                log_weights,
-                fit.overlap,
-                edges,
-                overlap_threshold,
-                options.get("tolerance", 1e-9),
-                options.get("max_iterations", 10000),
-                max_cache_bytes,
-            )
-        base_indices = None if _resample is _block_resample else [np.arange(n) for n in counts]
-        context = {
-            "u": u,
-            "x": x,
-            "fit_counts": fit_counts,
-            "overlap_threshold": overlap_threshold,
-            "initial_free_energies": fit.free_energies,
-            "solver_options": {**options, "threads": min(options.get("threads", 1),
-                                                          max(1, total_cores // bootstrap_workers))},
-            "edges": edges,
-            "beta": beta,
-            "min_count": min_count,
-            "grid": grid,
-            "reference": reference,
-            "xi_star": xi_star,
-            "offsets": offsets,
-            "centers": centers,
-            "stiffness": stiffness,
-            "ui_ready": ui["ready"],
-            "ui_grid": ui_grid,
-            "solve_mbar": _solve_mbar,
-            "integrate_ui": _integrate_ui,
-            "resample": _resample,
-            "counts": counts,
-            "blocks": blocks,
-            "accelerator": accelerator,
-        }
-        if accelerator is None and int(bootstrap) > 0 and 5 * len(x) <= max_cache_bytes:
-            b_idx, in_mask, all_in, l_widths, n_bins = _precompute_histogram_bins(x, edges)
-            context.update(
-                bin_idx=b_idx,
-                inside_mask=in_mask,
-                all_inside=all_in,
-                log_widths=l_widths,
-                nbins=n_bins,
-            )
-
-        def tasks(compact=False):
-            # Keep the existing single coordinator RNG stream and draw order.
-            # Only the expensive solve/histogram/UI work leaves the coordinator;
-            # at most one large index vector per worker is retained in memory.
-            for draw in range(int(bootstrap)):
-                if compact:
-                    state = copy.deepcopy(rng.bit_generator.state)
-                    if _resample is _block_resample:
-                        _advance_block_rng(counts, blocks, rng)
-                    else:
-                        for base, block in zip(base_indices, blocks):
-                            _resample(base, block, rng)
-                    yield draw, state, context
-                else:
-                    if _resample is _block_resample:
-                        indices = _block_resample_indices(counts, blocks, offsets, rng)
-                    else:
-                        indices = np.concatenate(
-                            [
-                                _resample(base, block, rng) + start
-                                for base, block, start in zip(base_indices, blocks, offsets[:-1])
-                            ]
-                        )
-                    yield draw, indices, context
-
-        if bootstrap_executor is not None and bootstrap_workers > 1:
-            # Reuse already allocated trajectory workers, including a managed
-            # pool whose coordinator is pinned to just one CPU. Submit compact
-            # RNG states; do not retain bootstrap*N sample indices.
-            from ..parallel.execution import TaskExecutor, execution_plan
-
-            if type(bootstrap_executor) is TaskExecutor:
-                plan = execution_plan(bootstrap_executor.config)
-                if plan.backend == "process" and plan.trajectory_workers > bootstrap_workers:
-                    # Bootstrap analysis is CPU-only; scope oversized process
-                    # pools (including bead/gpu trajectory configs) to the
-                    # capped worker count rather than spawning extra workers.
-                    compact_tasks = list(tasks(compact=True))
-                    scoped = TaskExecutor(
-                        {
-                            "backend": "process",
-                            "mode": "serial",
-                            "trajectory_workers": int(bootstrap_workers),
-                            "threads_per_rank": int(plan.threads),
-                            "scheduling": plan.scheduling,
-                        }
-                    )
-                    results = scoped.map(_mbar_bootstrap_draw, compact_tasks)
-                elif plan.backend != "mpi" or plan.trajectory_workers <= bootstrap_workers:
-                    compact_tasks = list(tasks(compact=True))
-                    results = bootstrap_executor.map(_mbar_bootstrap_draw, compact_tasks)
-                else:
-                    iterator = tasks(compact=True)
-                    results = []
-                    while batch := list(islice(iterator, bootstrap_workers)):
-                        results.extend(bootstrap_executor.map(_mbar_bootstrap_draw, batch))
-            else:
-                iterator = tasks(compact=True)
-                results = []
-                while batch := list(islice(iterator, bootstrap_workers)):
-                    results.extend(bootstrap_executor.map(_mbar_bootstrap_draw, batch))
-        elif bootstrap_workers == 1:
-            if accelerator is not None:
-                with threadpool_limits(limits=1, user_api="blas"):
-                    results = [_mbar_bootstrap_draw(task) for task in tasks()]
-            else:
-                results = [_mbar_bootstrap_draw(task) for task in tasks()]
-        else:
-            blas_threads = max(1, total_cores // bootstrap_workers)
-            with threadpool_limits(limits=blas_threads, user_api="blas"):
-                results = _ordered_thread_map(
-                    _mbar_bootstrap_draw,
-                    tasks(compact=_resample is _block_resample),
-                    bootstrap_workers,
-                )
-        for result in results:
-            record = result["record"]
-            records.append(record)
-            if record["valid"]:
-                endpoints.append(result["endpoints"])
-                draws.append(result["barrier"])
-                curves.append(result["curve"])
-                if result["ui_barrier"] is not None:
-                    ui_draws.append(result["ui_barrier"])
-                    paired_mbar.append(result["barrier"])
-                    differences.append(result["ui_difference"])
-            if result["ui_failure"] is not None:
-                ui_failures.append(result["ui_failure"])
-            if not record["valid"]:
-                failures.append(
-                    {key: value for key, value in record.items() if key != "valid"}
-                )
     curve_se = np.full_like(free, np.nan)
     curve_valid = np.zeros(len(grid), int)
     if curves:
@@ -1528,31 +1525,23 @@ def mbar_rate_pmf(
         curve_valid = np.isfinite(bcurves).sum(axis=0)
     if len(curves) >= 2:
         mean = np.divide(
-            np.nansum(bcurves, axis=0),
-            curve_valid,
-            out=np.zeros_like(free),
-            where=curve_valid > 0,
+            np.nansum(bcurves, axis=0), curve_valid,
+            out=np.zeros_like(free), where=curve_valid > 0,
         )
         square = np.nansum((bcurves - mean) ** 2, axis=0)
         variance = np.divide(
-            square,
-            curve_valid - 1,
-            out=np.full_like(free, np.nan),
-            where=curve_valid > 1,
+            square, curve_valid - 1, out=np.full_like(free, np.nan), where=curve_valid > 1,
         )
         curve_se = np.sqrt(variance)
-    # A bootstrap can promote an originally masked bin above min_count. It
-    # must not turn that unsupported point estimate into a reported error bar.
     curve_se[mask] = np.nan
     curve_valid[mask] = 0
     if block_plan["status"] == "unavailable":
         curve_se[:] = np.nan
     supported_curve_se = curve_se.copy()
     stats, supported_stats, uncertainty = _rate_bootstrap_statistics(
-        draws, requested=bootstrap, attempted=len(records),
-        block_status=block_plan["status"],
+        draws, requested=cfg.bootstrap, attempted=len(records), block_status=block_plan["status"],
     )
-    incomplete_curve_support = (~mask) & (curve_valid < bootstrap)
+    incomplete_curve_support = (~mask) & (curve_valid < cfg.bootstrap)
     curve_se[incomplete_curve_support] = np.nan
     failure_counts = {}
     for failure in failures:
@@ -1567,20 +1556,17 @@ def mbar_rate_pmf(
         )
     if not gates[1]["passed"]:
         warnings.append(
-            f"Reweighting collapsed: {weight_ess_scope} Kish weight ESS "
-            f"{effective_weight_ess:.3g} < {min_weight_ess:g}; "
+            f"Reweighting collapsed: {pe['weight_ess_scope']} Kish weight ESS "
+            f"{pe['effective_weight_ess']:.3g} < {cfg.min_weight_ess:g}; "
             "the log-domain curve is diagnostic only."
         )
-    elif (
-        min_weight_ess is not None
-        and weights_report["global_kish_ess"] < min_weight_ess
-    ):
+    elif cfg.min_weight_ess is not None and weights_report["global_kish_ess"] < cfg.min_weight_ess:
         warnings.append(
             f"Global Kish weight ESS ({weights_report['global_kish_ess']:.3g}) is below "
-            f"{min_weight_ess:g} due to outer-tail frames outside the evaluated PMF domain; "
-            f"evaluated-domain Kish ESS is {effective_weight_ess:.3g}."
+            f"{cfg.min_weight_ess:g} due to outer-tail frames outside the evaluated PMF domain; "
+            f"evaluated-domain Kish ESS is {pe['effective_weight_ess']:.3g}."
         )
-    if bootstrap and len(draws) < 2:
+    if cfg.bootstrap and len(draws) < 2:
         warnings.append(
             "Fewer than two valid bootstrap draws; the barrier uncertainty is unavailable."
         )
@@ -1604,31 +1590,29 @@ def mbar_rate_pmf(
         "Histogram PMF retains bin-width bias; uncertainty holds the selected surface fixed and is not proof of physical convergence."
     )
     ui.update(
-        paired_ui_bootstrap_barriers=ui_draws,
-        paired_mbar_bootstrap_barriers=paired_mbar,
+        paired_ui_bootstrap_barriers=ui_draws, paired_mbar_bootstrap_barriers=paired_mbar,
         paired_difference_bootstrap_hartree=differences,
         paired_difference_statistics=_rate_draw_statistics(differences),
-        ui_barrier_statistics=_rate_draw_statistics(ui_draws),
-        failures=ui_failures,
+        ui_barrier_statistics=_rate_draw_statistics(ui_draws), failures=ui_failures,
     )
     if ui["ready"]:
-        for key, values in (("paired_difference_statistics", differences),
-                            ("ui_barrier_statistics", ui_draws)):
-            primary, supported, paired_uncertainty = _rate_bootstrap_statistics(
-                values, requested=bootstrap, attempted=len(records),
-                block_status=block_plan["status"],
+        for key, values in (("paired_difference_statistics", differences), ("ui_barrier_statistics", ui_draws)):
+            primary, supported_u, paired_uncertainty = _rate_bootstrap_statistics(
+                values, requested=cfg.bootstrap, attempted=len(records), block_status=block_plan["status"],
             )
             ui[key] = primary
             if paired_uncertainty["bootstrap_rejected"]:
-                ui["supported_draw_" + key] = supported
+                ui["supported_draw_" + key] = supported_u
         ui["uncertainty"] = paired_uncertainty
+
+    bootstrap_workers = pe["bootstrap_workers"]
     return {
         "ready": ready,
         "status": "ready" if ready else reason,
         "xi_star": xi_star,
-        "reference": float(reference),
-        "free_energy_barrier_hartree": barrier,
-        "diagnostic_free_energy_barrier_hartree": None if ready else diagnostic_barrier,
+        "reference": float(cfg.reference),
+        "free_energy_barrier_hartree": pe["barrier"],
+        "diagnostic_free_energy_barrier_hartree": None if ready else pe["diagnostic_barrier"],
         "barrier_standard_error_hartree": stats["standard_error_hartree"],
         "barrier_percentile_95_ci_hartree": stats["percentile_95_ci_hartree"],
         "barrier_uncertainty": uncertainty,
@@ -1636,82 +1620,80 @@ def mbar_rate_pmf(
             "supported_draw_barrier_standard_error_hartree": supported_stats["standard_error_hartree"],
             "supported_draw_barrier_percentile_95_ci_hartree": supported_stats["percentile_95_ci_hartree"],
         } if failures else {}),
-        **({"supported_draw_standard_error": supported_curve_se}
-           if np.any(incomplete_curve_support) else {}),
+        **({"supported_draw_standard_error": supported_curve_se} if np.any(incomplete_curve_support) else {}),
         "pmf_bootstrap_barriers": draws,
-        "xi": grid,
-        "free_energy": free,
-        "standard_error": curve_se,
-        "mask": mask,
-        "edges": edges,
-        "density": density,
-        "log_density": log_density,
-        "raw_count": count,
-        "overlap_connected": connected,
-        "overlap": fit.overlap,
-        "components": fit.components,
-        "window_free_energies": fit.free_energies[state_map],
-        "weights": fit.weights,
-        "statistical_inefficiency": gs,
-        "effective_samples_per_stream": counts / gs,
-        "weight_ess": weights_report["global_kish_ess"],
-        "weight_diagnostics": weights_report,
-        "window_moments": moments,
-        "window_anomalies": anomalies,
-        "gates": gates,
+        "xi": grid, "free_energy": free, "standard_error": curve_se, "mask": mask, "edges": edges,
+        "density": density, "log_density": pe["log_density"], "raw_count": count,
+        "overlap_connected": pe["connected"], "overlap": fit.overlap, "components": fit.components,
+        "window_free_energies": fit.free_energies[pe["state_map"]], "weights": fit.weights,
+        "statistical_inefficiency": gs, "effective_samples_per_stream": counts / gs,
+        "weight_ess": weights_report["global_kish_ess"], "weight_diagnostics": weights_report,
+        "window_moments": moments, "window_anomalies": anomalies, "gates": gates,
         "support": {
-            "reference": endpoint_details(reference_bracket),
-            "dividing_surface": endpoint_details(surface_bracket),
-            "reference_endpoint": classify_point(grid, mask, reference),
+            "reference": endpoint_details(pe["reference_bracket"]),
+            "dividing_surface": endpoint_details(pe["surface_bracket"]),
+            "reference_endpoint": classify_point(grid, mask, cfg.reference),
             "dividing_surface_endpoint": (
                 classify_point(grid, mask, xi_star) if xi_star is not None else None
             ),
-            "search_range": auto_range.tolist() if auto_range is not None else None,
-            "search_endpoints": search_endpoints,
-            "search_boundary_hit": search_boundary_hit,
-            "histogram": histogram_report(edges),
-            "histogram_accumulation": "log_sum_exp",
-            "continuous_interval": supported,
-            "selection": selection,
-            "smoothing": "none",
-            "failure_reason": reason,
+            "search_range": pe["auto_range"].tolist() if pe["auto_range"] is not None else None,
+            "search_endpoints": pe["search_endpoints"],
+            "search_boundary_hit": pe["search_boundary_hit"],
+            "histogram": histogram_report(edges), "histogram_accumulation": "log_sum_exp",
+            "continuous_interval": pe["supported"], "selection": pe["selection"],
+            "smoothing": "none", "failure_reason": reason,
         },
         "solver": {
-            "converged": fit.converged,
-            "residual": float(fit.residual),
-            "unique_umbrella_hamiltonians": len(representatives),
-            "stream_to_state": state_map,
-            "overlap_indexing": "unique umbrella Hamiltonians",
-            "details": fit.diagnostics,
+            "converged": fit.converged, "residual": float(fit.residual),
+            "unique_umbrella_hamiltonians": len(pe["representatives"]),
+            "stream_to_state": pe["state_map"],
+            "overlap_indexing": "unique umbrella Hamiltonians", "details": fit.diagnostics,
         },
         "bootstrap": {
-            "requested": int(bootstrap),
-            "workers_requested": int(workers_requested),
+            "requested": int(cfg.bootstrap),
+            "workers_requested": int(pe["workers_requested"]),
             "workers": int(bootstrap_workers),
-            "workers_source": bootstrap_workers_source,
-            "memory_capped": bool(memory_capped),
-            "backend": ("executor" if bootstrap_executor is not None else "thread") if bootstrap_workers > 1 else "serial",
-            "attempted": len(records),
-            "valid": len(draws),
-            "valid_fraction": len(draws) / bootstrap if bootstrap else None,
-            "failures": failures,
-            "failure_counts": failure_counts,
-            "draws": records,
-            "skipped_reason": (reason if not ready else
-                               "insufficient_correlated_blocks" if defer_bootstrap else None),
+            "workers_source": cfg.bootstrap_workers_source,
+            "memory_capped": bool(pe["memory_capped"]),
+            "backend": ("executor" if cfg.bootstrap_executor is not None else "thread") if bootstrap_workers > 1 else "serial",
+            "attempted": len(records), "valid": len(draws),
+            "valid_fraction": len(draws) / cfg.bootstrap if cfg.bootstrap else None,
+            "failures": failures, "failure_counts": failure_counts, "draws": records,
+            "skipped_reason": (
+                reason if not ready else "insufficient_correlated_blocks" if defer_bootstrap else None
+            ),
             "endpoint_values_hartree": np.asarray(endpoints).reshape(-1, 2),
             "endpoint_covariance_hartree_squared": (
                 np.cov(np.asarray(endpoints).T, ddof=1) if len(endpoints) >= 2 else None
             ),
-            "curve_valid_draws": curve_valid,
-            "surface_held_fixed": True,
-            "block_lengths": blocks,
-            "block_plan": block_plan,
+            "curve_valid_draws": curve_valid, "surface_held_fixed": True,
+            "block_lengths": blocks, "block_plan": block_plan,
         },
-        "ui_comparison": ui,
-        "warnings": warnings,
-        "measure": "rate_flux",
-        "energy_unit": "hartree",
-        "estimator": "histogram_mbar",
-        "converged": False,
+        "ui_comparison": ui, "warnings": warnings,
+        "measure": "rate_flux", "energy_unit": "hartree",
+        "estimator": "histogram_mbar", "converged": False,
     }
+
+
+def mbar_rate_pmf(
+    samples,
+    centers,
+    stiffness,
+    beta,
+    *,
+    config: RatePMFConfig | None = None,
+    _solve_mbar=solve_mbar,
+    _resample=_block_resample,
+    _integrate_ui=umbrella_integration,
+    **options,
+):
+    """Histogram-MBAR rate PMF in the *already sampled* rate-flux measure."""
+    if config is not None:
+        cfg = replace(config, **options) if options else config
+    else:
+        cfg = RatePMFConfig(**options)
+    state = _validate_rate_pmf_inputs(samples, centers, stiffness, beta, cfg)
+    pe = _solve_point_estimate_pmf(state, beta, cfg, _solve_mbar)
+    block_ctx = _build_block_plan_and_ui(pe, beta, cfg, _integrate_ui)
+    boot_ctx = _run_rate_pmf_bootstrap(pe, block_ctx, beta, cfg, _solve_mbar, _resample, _integrate_ui)
+    return _assemble_rate_pmf_report(pe, block_ctx, boot_ctx, cfg)

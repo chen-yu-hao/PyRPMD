@@ -11,11 +11,13 @@ from pathlib import Path
 
 import numpy as np
 
-from ..batched import BatchedDynamics, BatchedState
-from ..dynamics import Dynamics
+from ..engine.batched import BatchedDynamics, BatchedState
+from ..engine.dynamics import Dynamics
 from ..parallel import task_potential
-from ..propagation import loop_options
-from . import rate
+from ..engine.propagation import loop_options
+from .common import _atomic_npz, _fingerprint, checked_integer
+from .rate_constraints import _normal, rate_coordinate
+from .rate_options import _pmf_method, _recrossing_dynamics, _recrossing_spec
 
 
 def _checkpoint(task):
@@ -23,7 +25,7 @@ def _checkpoint(task):
             / f"child_{task['chain']:04d}_{task['parent']:05d}_{task['pair']:04d}.npz")
 
 
-def _child_batch_task(tasks):
+def _child_batch_task(tasks, *, read_child_task=None):
     """Return the same ordered list of pair results as scalar child tasks.
 
     Each task retains its own ``SeedSequence([seed,307,chain,parent,pair])`` and
@@ -41,10 +43,10 @@ def _child_batch_task(tasks):
             "child_batch_pairs>1 uses Python PES orchestration with a vectorized ring kernel; "
             "set dynamics.loop_backend='auto' or 'python', or use scalar children"
         )
-    dynamics_name, _ = rate._recrossing_dynamics(config)
+    dynamics_name, _ = _recrossing_dynamics(config)
     if dynamics_name != "rpmd":
         raise ValueError("batched recrossing currently supports RPMD children only")
-    common = rate._fingerprint(config, system, {
+    common = _fingerprint(config, system, {
         "xi": tasks[0]["xi_star"], "child_steps": tasks[0]["child_steps"],
     })
     keys = set()
@@ -53,7 +55,7 @@ def _child_batch_task(tasks):
         if key in keys:
             raise ValueError("batched recrossing contains a duplicate child pair")
         keys.add(key)
-        candidate = rate._fingerprint(task["config"], task["system"], {
+        candidate = _fingerprint(task["config"], task["system"], {
             "xi": task["xi_star"], "child_steps": task["child_steps"],
         })
         if candidate != common or loop_options(task["config"]) != options:
@@ -62,16 +64,19 @@ def _child_batch_task(tasks):
     pending = []
     for i, task in enumerate(tasks):
         if _checkpoint(task).exists():
-            results[i] = rate._child_task(task)
+            if read_child_task is None:
+                import importlib
+                read_child_task = importlib.import_module("pyrpmd.workflows.rate_recrossing")._child_task
+            results[i] = read_child_task(task)
         else:
             pending.append((i, task))
     if not pending:
         return results
 
-    surface = rate.rate_coordinate(config, system).dividing_surface(tasks[0]["xi_star"])
-    method = rate._pmf_method(config)
-    nsteps = rate.checked_integer(tasks[0]["child_steps"], "batched child_steps")
-    block_steps = rate.checked_integer(options["block_steps"], "dynamics.block_steps")
+    surface = rate_coordinate(config, system).dividing_surface(tasks[0]["xi_star"])
+    method = _pmf_method(config)
+    nsteps = checked_integer(tasks[0]["child_steps"], "batched child_steps")
+    block_steps = checked_integer(options["block_steps"], "dynamics.block_steps")
     reuse = config.get("parallel", {}).get("reuse_potentials", True)
     from .surface_source import source_walls, parent_selector
     walls = source_walls(config, system)
@@ -103,8 +108,8 @@ def _child_batch_task(tasks):
             p = scalar.sample_momenta()
             scalar.integrator._check(np.ascontiguousarray(q, dtype=float), p)
             scalar._check_fixed(q, p)
-            constraint, gradient, metric = rate._normal(surface, q, system.masses)
-            tolerance = float(rate._recrossing_spec(config).get("constraint_tolerance", 1e-10))
+            constraint, gradient, metric = _normal(surface, q, system.masses)
+            tolerance = float(_recrossing_spec(config).get("constraint_tolerance", 1e-10))
             if abs(constraint) > max(1e-8, 10*tolerance):
                 raise ValueError("child starting configuration is not on the requested dividing surface")
             flux_scale = np.sqrt(metric / (2*np.pi*config["beta"]))
@@ -113,7 +118,7 @@ def _child_batch_task(tasks):
             momenta.extend((p, -p))
             weights.append(velocity/flux_scale)
             denominators.append(abs(velocity)/flux_scale)
-            identities.append(rate._fingerprint(config, system, {
+            identities.append(_fingerprint(config, system, {
                 "stage": "child", "chain": chain, "parent": parent, "pair": pair,
                 "xi": task["xi_star"], "child_steps": nsteps, "q": task["q"],
             }))
@@ -162,7 +167,7 @@ def _child_batch_task(tasks):
                 "endpoint_energy_error_kbt": endpoint_error_per_bead*config["beta"],
                 "propagation": propagation,
             }
-            rate._atomic_npz(
+            _atomic_npz(
                 _checkpoint(task), numerator=result["numerator"], denominator=result["denominator"],
                 energy_drift=result["energy_drift"],
                 endpoint_energy_error_hartree_per_bead=result["endpoint_energy_error_hartree_per_bead"],

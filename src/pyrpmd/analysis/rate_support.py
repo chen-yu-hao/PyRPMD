@@ -13,6 +13,15 @@ from __future__ import annotations
 import math
 
 import numpy as np
+
+from ..core.statistics import (  # noqa: F401
+    DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA,
+    DEFAULT_MIN_ENDPOINT_ESS,
+    DEFAULT_MIN_WEIGHT_ESS,
+    histogram_centers,
+    preflight_message,
+    uniform_edges,
+)
 from scipy.special import logsumexp
 
 HARTREE_TO_KCAL_MOL = 627.509474
@@ -24,17 +33,7 @@ HARTREE_TO_KCAL_MOL = 627.509474
 # the weights grow like exp(beta*K*(xi-c)^2/2), whose variance diverges, so
 # the floor only rejects collapse. The endpoint-bin ESS measures the support
 # that actually enters the barrier.
-DEFAULT_MIN_WEIGHT_ESS = 2.0
-DEFAULT_MIN_ENDPOINT_ESS = 2.0
-# A harmonic window of reduced stiffness beta*K has a bias-only width
-# sigma=1/sqrt(beta*K). A mean displaced by 20 sigma carries a reduced bias of
-# 200 kT at its own mean; ordinary PMF slopes shift the mean by F'(xi)/K.
-DEFAULT_MAX_CENTER_DISPLACEMENT_SIGMA = 20.0
 
-
-def histogram_centers(edges):
-    edges = np.asarray(edges, float)
-    return 0.5 * (edges[1:] + edges[:-1])
 
 
 def histogram_report(edges):
@@ -60,9 +59,7 @@ def histogram_report(edges):
     }
 
 
-def uniform_edges(bins, ranges):
-    lower, upper = (float(v) for v in ranges)
-    return np.linspace(lower, upper, int(bins) + 1)
+
 
 
 def classify_point(grid, mask, point, *, atol=1e-12):
@@ -120,33 +117,6 @@ def masked_runs(grid, mask, lower, upper):
                          "last_center": float(grid[stop])})
             start = None
     return runs
-
-
-def preflight_message(name, point, edges, *, option):
-    """Return an actionable error when ``point`` lies outside bin centers."""
-    centers = histogram_centers(edges)
-    if centers[0] - 1e-12 <= point <= centers[-1] + 1e-12:
-        return None
-    width = float(edges[1] - edges[0])
-    side = "below the first" if point < centers[0] else "above the last"
-    if point > centers[-1]:
-        needed = point + 0.5 * width
-        fix = (f"extend the upper histogram edge to at least {needed:.10g} "
-               f"(keeping the bin width {width:.6g} requires "
-               f"{math.ceil((needed - edges[0]) / width - 1e-9)} bins) or lower the endpoint "
-               f"to the last center {centers[-1]:.10g}")
-    else:
-        needed = point - 0.5 * width
-        fix = (f"extend the lower histogram edge to at most {needed:.10g} "
-               f"(keeping the bin width {width:.6g} requires "
-               f"{math.ceil((edges[-1] - needed) / width - 1e-9)} bins) or raise the endpoint "
-               f"to the first center {centers[0]:.10g}")
-    return (
-        f"{name}={point:.10g} lies {side} histogram bin center: {option} gives "
-        f"{len(centers)} bins on [{edges[0]:.10g}, {edges[-1]:.10g}] whose centers span "
-        f"[{centers[0]:.10g}, {centers[-1]:.10g}]. A histogram PMF is defined only at "
-        f"bin centers and is never clipped or extrapolated; {fix}."
-    )
 
 
 def log_histogram(x, log_weights, edges, min_count=1):
@@ -282,7 +252,7 @@ def weight_diagnostics(
     finite_mask = np.isfinite(lw)
     finite = lw[finite_mask]
     streams = []
-    for stream, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:])):
+    for stream, (start, stop) in enumerate(zip(offsets[:-1], offsets[1:], strict=False)):
         part = lw[start:stop]
         part_finite = part[np.isfinite(part)]
         streams.append({

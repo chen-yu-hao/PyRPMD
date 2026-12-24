@@ -25,8 +25,8 @@ from functools import partial
 
 import numpy as np
 
-from ..constants import ATOMIC_TIME_S, AU_TIME_FS, BOHR_M
-from ..validation import integer_count
+from ..core.constants import ATOMIC_TIME_S, AU_TIME_FS, BOHR_M
+from ..core.validation import integer_count
 
 DIFFUSION_AU_TO_M2_S = BOHR_M**2 / ATOMIC_TIME_S
 

@@ -205,8 +205,8 @@ def main():
         "archived_pcet_regression": result["pcet"]["max_rate_difference_percent"] < .07,
     }
     result["numerical_checks"] = checks
-    files = ["src/pyrpmd/adaptive_string.py", "src/pyrpmd/electrochemistry/diabatic.py", "src/pyrpmd/thermal_nrpmd.py",
-             "src/pyrpmd/nonadiabatic.py", "src/pyrpmd/pcet.py", "benchmarks/electrochemical_string/validate.py"]
+    files = ["src/pyrpmd/sampling/adaptive_string.py", "src/pyrpmd/electrochemistry/diabatic.py", "src/pyrpmd/nonadiabatic/thermal_nrpmd.py",
+             "src/pyrpmd/nonadiabatic/nonadiabatic.py", "src/pyrpmd/nonadiabatic/pcet.py", "benchmarks/electrochemical_string/validate.py"]
     result["source_sha256"] = {p: hashlib.sha256((ROOT/p).read_bytes()).hexdigest() for p in files}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(result, indent=2, allow_nan=False)+"\n")

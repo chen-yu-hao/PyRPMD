@@ -7,7 +7,7 @@ import pytest
 pytest.importorskip("pyrpmd._thermal")
 from pyrpmd.dynamics import CayleyIntegrator, Dynamics, State
 from pyrpmd.propagation import NativeUnavailableError
-from test_native_propagation import CompiledPotential, native_library
+from test_native_propagation import CompiledPotential, native_library  # noqa: F401
 
 
 def _dynamics(potential, thermostat="pile-l", nbeads=3):
@@ -35,7 +35,7 @@ def _advance(dynamics, state, api, backend):
 @pytest.mark.parametrize("scope", ["instance", "class"])
 @pytest.mark.parametrize("backend", ["auto", "native"])
 def test_composed_pile_half_step_override_is_never_bypassed(
-    native_library, monkeypatch, api, scope, backend,
+    native_library, monkeypatch, api, scope, backend,  # noqa: F811
 ):
     potential = CompiledPotential(native_library)
     dynamics = _dynamics(potential)
@@ -83,7 +83,7 @@ def test_composed_pile_half_step_override_is_never_bypassed(
     ("nhc", 3), ("trpmd", 1), ({"mode": "trpmd", "pile_scale": 0.}, 3),
 ])
 def test_unused_half_step_override_does_not_disable_native_execution(
-    native_library, monkeypatch, thermostat, nbeads,
+    native_library, monkeypatch, thermostat, nbeads,  # noqa: F811
 ):
     potential = CompiledPotential(native_library)
     dynamics = _dynamics(potential, thermostat, nbeads)

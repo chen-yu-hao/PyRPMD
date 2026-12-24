@@ -1192,7 +1192,7 @@ def test_windows_drive_plugin_reference_and_float32_checkpoint_inspect(tmp_path)
     assert r4.energy.shape == (4,)
 
     # Float32 Torch PIMD checkpoint inspection must accept 4-byte state arrays
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     from pyrpmd.potentials import HarmonicPotential
 
     pimd_fp32 = {

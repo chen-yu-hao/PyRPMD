@@ -7,9 +7,9 @@ import math
 import numpy as np
 import pytest
 
-from pyrpmd.dynamics import Dynamics, State, native_capabilities
+from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.engine import ForceSplitting, PropagationPlan
-from pyrpmd.potentials import FreePotential, HarmonicPotential, PESResult
+from pyrpmd.potentials import HarmonicPotential
 from pyrpmd.potentials.contraction import SplitPotential
 
 spec = importlib.util.spec_from_file_location('mixed_reference', Path(__file__).parents[1] / 'benchmarks/mixed_sampling_validation.py')

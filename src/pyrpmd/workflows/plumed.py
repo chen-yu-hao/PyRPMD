@@ -3,7 +3,6 @@ from __future__ import annotations
 
 from contextlib import chdir
 from collections.abc import Mapping
-from copy import deepcopy
 import json
 import math
 import os
@@ -11,21 +10,21 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-from ..warm_start import initial_ring
+from ..workflows.warm_start import initial_ring
 
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..dynamics import Dynamics, State
-from ..plumed import PlumedBias, file_restart_plan
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..engine.dynamics import Dynamics, State
+from ..cv.plumed import PlumedBias, file_restart_plan
 from ..potentials import make_potential
-from ..propagation import loop_options, scientific_config
-from ..io import fingerprint, fingerprint_payload, referenced_files, write_json
+from ..engine.propagation import loop_options, scientific_config
+from ..core.io import atomic_replace, fingerprint, fingerprint_payload, referenced_files, write_json
 
 
 FIELDS = {"file", "input", "kernel", "charges", "restart"}
 
 
 def resolve_plumed_job(data, *, base_directory=None, input_path=None):
-    from ..input import JobSpec, InputError, _copy_job_data, _path
+    from ..config.input import JobSpec, InputError, copy_job_data as _copy_job_data, path as _path
     base = Path(base_directory or ".").resolve()
     if not isinstance(data, Mapping) or data.get("task") != "plumed":
         raise InputError("resolve_plumed_job requires task='plumed'")
@@ -209,7 +208,7 @@ def _restore_files(work, contents):
                 stream.write(data)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temporary, path)
+            atomic_replace(temporary, path)
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
@@ -298,7 +297,7 @@ def _read_file_checkpoint(snapshot, identity, shape, config, plan):
     if not isinstance(manifest, list) or len(manifest) != len(expected_manifest):
         raise ValueError("PLUMED checkpoint file inventory changed")
     contents = {}
-    for actual, expected in zip(manifest, expected_manifest):
+    for actual, expected in zip(manifest, expected_manifest, strict=False):
         if (not isinstance(actual, dict) or set(actual) != {"path", "array", "present"}
                 or any(actual[key] != value for key, value in expected.items())
                 or type(actual["present"]) is not bool):

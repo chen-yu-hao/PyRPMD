@@ -10,10 +10,10 @@ from typing import Any
 
 import numpy as np
 
-from ..input import InputError, JobSpec
-from ..io import file_sha256, fingerprint_payload, jsonable
-from ..units import parse_quantity
-from ..validation import nonnegative_integer, positive_integer
+from ..config.input import InputError, JobSpec
+from ..core.io import file_sha256, fingerprint_payload, jsonable
+from ..core.units import parse_quantity
+from ..core.validation import nonnegative_integer, positive_integer
 from ..vtst import (
     MEPOptions, VTSTError, compute_vtst, fragment_species_from_path_endpoint,
     trace_mep, validate_reaction_path_endpoints,
@@ -349,5 +349,5 @@ def register_parser(commands: Any) -> Any:
     parser.add_argument("--reaction-degeneracy", type=int, default=1)
     parser.add_argument("--tunnelling-points", type=int, default=64)
     parser.add_argument("--bond-scale", type=float)
-    parser.set_defaults(_vtst_handler=_command)
+    parser.set_defaults(handler=_command, _vtst_handler=_command)
     return parser

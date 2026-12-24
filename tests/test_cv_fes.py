@@ -10,7 +10,7 @@ from pyrpmd.cv import (
     CVStack,
 )
 from pyrpmd.bias import UmbrellaBias, FluxMetricBias
-from pyrpmd.analysis.fes import reconstruct_fes, solve_mbar, statistical_inefficiency
+from pyrpmd.analysis.fes import reconstruct_fes, statistical_inefficiency
 
 
 class CVTests(unittest.TestCase):

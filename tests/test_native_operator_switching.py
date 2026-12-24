@@ -5,7 +5,7 @@ import pytest
 pytest.importorskip("pyrpmd._thermal")
 from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.native_ensemble import NativeEnsemble
-from test_native_propagation import native_library, CompiledPotential
+from test_native_propagation import CompiledPotential, native_library  # noqa: F401
 
 
 THERMOSTATS = ["none", "pile-l", "pile-g", "svr", "langevin", "ffl", "nhc",
@@ -31,7 +31,7 @@ def dyn(potential, thermostat, integrator):
 
 @pytest.mark.parametrize("thermostat", THERMOSTATS)
 @pytest.mark.parametrize("integrator", ["cayley-bcb", "normal-mode-bab"])
-def test_native_and_python_operators_match(native_library, thermostat, integrator):
+def test_native_and_python_operators_match(native_library, thermostat, integrator):  # noqa: F811
     a = dyn(CompiledPotential(native_library), thermostat, integrator)
     b = dyn(CompiledPotential(native_library), thermostat, integrator)
     q, p = config()
@@ -45,7 +45,7 @@ def test_native_and_python_operators_match(native_library, thermostat, integrato
 
 
 @pytest.mark.parametrize("thermostat", THERMOSTATS[1:])
-def test_alternating_backends_preserves_one_bath_stream(native_library, thermostat):
+def test_alternating_backends_preserves_one_bath_stream(native_library, thermostat):  # noqa: F811
     a = dyn(CompiledPotential(native_library), thermostat, "cayley-bcb")
     b = dyn(CompiledPotential(native_library), thermostat, "cayley-bcb")
     q, p = config()
@@ -94,7 +94,7 @@ def test_bath_transfer_rejects_incompatible_parameters_atomically():
 
 
 @pytest.mark.parametrize("thermostat", ["pile-l", "svr", "nhc", {"mode": "nm-gle", "gle": {"A": [[1., 2.], [-2., 1.]]}}])
-def test_backend_switch_checkpoint_resumes_in_fresh_dynamics(native_library, thermostat):
+def test_backend_switch_checkpoint_resumes_in_fresh_dynamics(native_library, thermostat):  # noqa: F811
     a = dyn(CompiledPotential(native_library), thermostat, "cayley-bcb")
     q, p = config()
     state = State(q, p)
@@ -128,7 +128,7 @@ def test_nhc_bath_state_transfer_allows_half_duration_helper():
 
 
 @pytest.mark.parametrize("thermostat", ["pile-l", "nhc"])
-def test_composed_whole_block_uses_one_native_loop(native_library, thermostat, monkeypatch):
+def test_composed_whole_block_uses_one_native_loop(native_library, thermostat, monkeypatch):  # noqa: F811
     a = dyn(CompiledPotential(native_library), thermostat, "cayley-bcb")
     b = dyn(CompiledPotential(native_library), thermostat, "cayley-bcb")
     q, p = config()
@@ -154,7 +154,7 @@ def test_composed_whole_block_uses_one_native_loop(native_library, thermostat, m
 
 
 @pytest.mark.parametrize("thermostat", ["pile-l", "nhc"])
-def test_composed_prefix_keeps_arbitrary_mask_and_diagnostics_native(native_library, thermostat, monkeypatch):
+def test_composed_prefix_keeps_arbitrary_mask_and_diagnostics_native(native_library, thermostat, monkeypatch):  # noqa: F811
     a = dyn(CompiledPotential(native_library), thermostat, "cayley-bcb")
     b = dyn(CompiledPotential(native_library), thermostat, "cayley-bcb")
     q, p = config()

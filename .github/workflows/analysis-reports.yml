@@ -3,6 +3,14 @@ name: Analysis reports
 on:
   push:
   pull_request:
+    paths:
+      - 'src/pyrpmd/**'
+      - 'benchmarks/analysis_reports/**'
+      - 'examples/manual/quickstart.inp'
+      - 'tests/test_report*.py'
+      - 'tests/test_auto_rate*.py'
+      - 'pyproject.toml'
+      - '.github/workflows/analysis-reports.yml'
   workflow_dispatch:
 
 permissions:
@@ -16,7 +24,7 @@ concurrency:
 
 jobs:
   figures:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -27,8 +35,10 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       MPLBACKEND: Agg
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -e '.[test,plots]'
@@ -37,7 +47,7 @@ jobs:
         run: |
           python -m benchmarks.analysis_reports.validate --output "$RUNNER_TEMP/analysis-validation" --formats png pdf svg --style nature
           pyrpmd run examples/manual/quickstart.inp --output "$RUNNER_TEMP/analysis-1d" --report --report-style nature
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: analysis-report-examples-py${{ matrix.python }}

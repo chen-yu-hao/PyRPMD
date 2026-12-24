@@ -5,7 +5,7 @@ import json
 import numpy as np
 import pytest
 
-from pyrpmd import JobSpec, run, prepare, resume_run, analyze_run
+from pyrpmd import run, prepare, resume_run, analyze_run
 from pyrpmd.checkpoint import atomic_savez, load_checkpoint, CheckpointError
 from pyrpmd.nonadiabatic import NRPMDDynamics
 from pyrpmd.surface_hopping import RPSHDynamics

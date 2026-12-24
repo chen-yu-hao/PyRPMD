@@ -190,8 +190,8 @@ def bundle_native(build, files, symbols, destination, *, charge=0, spin=0, timeo
             raise ValueError("embedded files require short names and NUL-free text")
     if not {"model.key", "start.xyz"} <= set(files):
         raise ValueError("native model requires model.key and start.xyz")
-    from ..system import _Z
-    numbers = [_Z[s] for s in symbols]
+    from ..core.system import ATOMIC_NUMBERS
+    numbers = [ATOMIC_NUMBERS[s] for s in symbols]
     identity = {"natoms": len(symbols), "symbols": list(symbols), "atomic_numbers": numbers,
                 "charge": charge, "multiplicity": spin + 1}
     destination.mkdir(parents=True)

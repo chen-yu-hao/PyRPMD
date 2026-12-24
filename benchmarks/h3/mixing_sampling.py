@@ -149,8 +149,8 @@ def initial_paths(centers, beads, rinf=30.):
 
 
 def provenance(library):
-    paths = [Path(__file__), ROOT/'src/pyrpmd/cv.py', ROOT/'src/pyrpmd/bias.py',
-             ROOT/'src/pyrpmd/constants.py', ROOT/'src/pyrpmd/analysis/fes.py',
+    paths = [Path(__file__), ROOT/'src/pyrpmd/cv/cv.py', ROOT/'src/pyrpmd/cv/bias.py',
+             ROOT/'src/pyrpmd/core/constants.py', ROOT/'src/pyrpmd/analysis/fes.py',
              ROOT/'benchmarks/h3/pes.py', ROOT/'benchmarks/h3/classical_tst.py']
     return {str(p.relative_to(ROOT)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths} | {
         'bkmp2_library': hashlib.sha256(Path(library).read_bytes()).hexdigest()}

@@ -13,70 +13,38 @@ import pytest
 
 _OMITTED = pytest.StashKey[set[Path]]()
 
-# Observed in the first Windows library job, with runtime causes checked in
-# source: https://github.com/chen-yu-hao/PyRPMD/actions/runs/41476577723/job/125383616891
-# T01 changes test infrastructure only. Keep these failures visible as explicit
-# platform limitations until separate runtime fixes restore their contracts.
-# Keys without a parameter suffix cover all parameters of that exact test only.
-_WINDOWS_LIMITATIONS = (
-    (
-        "Windows native trajectory publication fsyncs a read-only descriptor "
-        "and raises EBADF; native_ensemble.py needs a separate runtime fix",
-        frozenset({
-            "test_condensed_phase_ensembles.py::test_native_pressure_metadata_matches_saved_momenta_not_configured_temperature",
-            "test_mixed_workflows.py::test_mixed_native_pimd_actual_input_journal_and_restart",
-            "test_native_ensemble_portability.py::test_native_streaming_unicode_path",
-            "test_native_ensembles.py::test_npt_exact_restart_and_streaming",
-            "test_native_ensembles.py::test_stream_zero_frames_and_no_overwrite",
-            "test_native_ensembles.py::test_cli_streams_and_resumes_without_python_step_loop",
-            "test_native_pimd_followup.py::test_native_moments_and_offset_clock",
-            "test_native_pimd_followup.py::test_publication_failure_rolls_back_state_and_does_not_leave_file[link]",
-            "test_native_pimd_followup.py::test_publication_failure_rolls_back_state_and_does_not_leave_file[load]",
-            "test_native_pimd_followup.py::test_concurrent_output_is_not_overwritten_or_removed",
-            "test_native_pimd_followup.py::test_standard_workflow_is_native_and_chunk_independent",
-            "test_native_pimd_followup.py::test_standard_npt_workflow",
-            "test_native_pimd_followup.py::test_native_workflow_committed_prefix_recovery",
-            "test_native_pimd_followup.py::test_native_workflow_corrupt_record_rejected",
-            "test_native_pimd_followup.py::test_native_workflow_process_replicas",
-            "test_native_pimd_followup.py::test_compiled_periodic_provider_preflight_and_native_workflow",
-            "test_native_pimd_followup.py::test_fixed_atoms_work_only_in_native_nvt",
-            "test_native_pimd_followup.py::test_standard_native_workflow_calls_once_per_checkpoint_not_save",
-            "test_native_pimd_nhc_metadata.py::test_native_nhc_resolved_scheme_matches_executor_and_summary",
-        }),
-    ),
-    (
-        "Windows archived rate-generation keys use backslashes but the report "
-        "reader looks up POSIX keys; generation-source lookup needs a runtime fix",
-        frozenset({
-            "test_rate_extension_artifacts.py::test_archived_sample_prefix_survives_a_later_pending_generation",
-            "test_report_rate_pmf_stage.py::test_independent_pmf_report_reads_published_generation_prefix_after_later_extension",
-        }),
-    ),
-    (
-        "Windows simultaneous os.replace calls for one JSON destination can "
-        "raise WinError 5; concurrent publication needs a separate runtime fix",
-        frozenset({
-            "test_atomic_json.py::test_independent_json_writers_do_not_share_a_temporary_file",
-        }),
-    ),
-)
-
-
-def _platform_skip_reason(node: str, platform: str) -> str | None:
-    if platform == "win32":
-        for reason, affected in _WINDOWS_LIMITATIONS:
-            if node in affected or node.split("[", 1)[0] in affected:
-                return reason
-    return None
-
 
 def _benchmark_name(name: str) -> bool:
     return name == "benchmarks" or name.startswith("benchmarks.")
 
 
 def _benchmark_path(node: ast.AST) -> bool:
-    return (isinstance(node, ast.Constant) and isinstance(node.value, str)
-            and node.value.startswith(("benchmarks/", "benchmarks\\")))
+    if not (isinstance(node, ast.Constant) and isinstance(node.value, str)):
+        return False
+    value = node.value
+    return (
+        value in ("docs/validation", "docs\\validation")
+        or value.startswith(("benchmarks/", "benchmarks\\", "docs/validation/", "docs\\validation\\"))
+    )
+
+
+def _ends_with_docs(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value == "docs" or node.value.endswith(("/docs", "\\docs"))
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return _ends_with_docs(node.right)
+    if isinstance(node, ast.Call) and node.args:
+        return _ends_with_docs(node.args[-1])
+    return False
+
+
+def _validation_div(node: ast.BinOp) -> bool:
+    if not (isinstance(node.right, ast.Constant) and isinstance(node.right.value, str)):
+        return False
+    right = node.right.value
+    if right != "validation" and not right.startswith(("validation/", "validation\\")):
+        return False
+    return _ends_with_docs(node.left)
 
 
 @lru_cache(maxsize=None)
@@ -99,10 +67,12 @@ def _module_dependencies(path: Path) -> tuple[bool, frozenset[Path]]:
         elif isinstance(node, (ast.Assign, ast.AnnAssign)):
             campaign |= _benchmark_path(node.value)
         elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
-            # Also recognize ROOT / "benchmarks" / "family" / "driver.py".
-            campaign |= any(_benchmark_path(part) or
-                            (isinstance(part, ast.Constant) and part.value == "benchmarks")
-                            for part in (node.left, node.right))
+            # Also recognize ROOT / "benchmarks" / "family" / "driver.py" and ROOT / "docs" / "validation".
+            campaign |= _validation_div(node) or any(
+                _benchmark_path(part) or
+                (isinstance(part, ast.Constant) and part.value == "benchmarks")
+                for part in (node.left, node.right)
+            )
         elif isinstance(node, ast.Call) and node.args:
             campaign |= any(_benchmark_path(argument) for argument in node.args)
             function = node.func
@@ -158,16 +128,6 @@ def pytest_pycollect_makemodule(module_path, parent):
         module.add_marker(pytest.mark.campaign)
         return module
     return None
-
-
-def pytest_collection_modifyitems(items):
-    for item in items:
-        if "::" not in item.nodeid:
-            continue
-        node = item.path.name + "::" + item.nodeid.split("::", 1)[1]
-        reason = _platform_skip_reason(node, sys.platform)
-        if reason is not None:
-            item.add_marker(pytest.mark.skip(reason=reason))
 
 
 def pytest_terminal_summary(terminalreporter, config):

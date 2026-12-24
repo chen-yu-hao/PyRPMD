@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from benchmarks.water.campaign import Config, FixedWaterCache, run, verify_manifest
+from benchmarks.water.campaign import Config, FixedWaterCache, run
 from benchmarks.water.analyze_campaign import analyze, literature_diffusion_reference, rdf_oxygen, replay_compact
 from pyrpmd.potentials.base import PESResult
 

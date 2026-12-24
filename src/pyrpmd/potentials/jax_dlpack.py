@@ -9,16 +9,15 @@ ONNX export gaps, and non-default stream hazards.
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 import functools
+from typing import Any
 import importlib.metadata
-from pathlib import Path
-import re
-import sys
 import threading
 
 import numpy as np
 
-from ..geometry import validate_cell_pbc
+from ..core.geometry import validate_cell_pbc
 from .base import (
     BackendUnavailableError,
     PESResult,
@@ -30,38 +29,9 @@ from .base import (
 from .python import import_object, unit_factors
 
 
-_DEVICE_PATTERN = re.compile(r"(?:cpu|cuda(?::[0-9]+)?)\Z")
+from ..core.potential_spec import normalize_device_request as _normalize_device_request  # noqa: F401
 
-
-def _normalize_device_request(device):
-    """Validate and canonicalize ``cpu``, ``cuda``, or ``cuda:<index>``."""
-    if isinstance(device, (bool, np.bool_)) or device is None:
-        raise ValueError("JAX DLPack device must be cpu, cuda or cuda:<index>")
-    torch_mod = sys.modules.get("torch")
-    if torch_mod is not None and isinstance(device, torch_mod.device):
-        if device.type not in ("cpu", "cuda") or (
-            device.type == "cpu" and device.index not in (None, 0)
-        ):
-            raise ValueError("JAX DLPack device must be cpu, cuda or cuda:<index>")
-        text = "cpu" if device.type == "cpu" else (
-            f"cuda:{torch_mod.cuda.current_device()}"
-            if device.index is None and torch_mod.cuda.is_available()
-            else ("cuda:0" if device.index is None else f"cuda:{device.index}")
-        )
-    elif isinstance(device, str):
-        if not _DEVICE_PATTERN.fullmatch(device):
-            raise ValueError("JAX DLPack device must be cpu, cuda or cuda:<index>")
-        if device == "cuda":
-            if torch_mod is not None and torch_mod.cuda.is_available():
-                text = f"cuda:{torch_mod.cuda.current_device()}"
-            else:
-                text = "cuda:0"
-        else:
-            text = device
-    else:
-        raise ValueError("JAX DLPack device must be cpu, cuda or cuda:<index>")
-    return text
-
+normalize_device_request = _normalize_device_request
 
 def _load_jax_runtime(device, *, backend_label="jax-dlpack"):
     """Import JAX, enforce ``float64``, and resolve the requested JAX device."""
@@ -147,7 +117,7 @@ def _invoke_periodic(fn, q, cell, pbc):
         try:
             return fn(q, cell=cell, pbc=pbc)
         except TypeError:
-            raise first_error
+            raise first_error from None
 
 
 class _TorchDLPackProducer:
@@ -480,33 +450,64 @@ def _inspect_output_spec(out, *, expected_energy_shapes, expected_force_shape,
     }
 
 
+@dataclass(frozen=True)
+class JAXDLPackConfig:
+    """Typed configuration for :class:`JAXDLPackPotential`."""
+
+    factory: Any = None
+    function: Any = None
+    params: Any = None
+    device: str = "cpu"
+    dtype: str = "float64"
+    units: Any = None
+    position_unit: str | None = None
+    energy_unit: str | None = None
+    derivative: str = "force"
+    batched: bool | str = "auto"
+    periodic: bool = False
+    virial: str = "auto"
+    cell: Any = None
+    pbc: Any = None
+    max_frames_per_call: int | None = None
+    atomic_numbers: Any = None
+    charge: int = 0
+    multiplicity: int = 1
+    _provider_name: str = "jax-dlpack"
+
+
 class JAXDLPackPotential(Potential):
-    """First-class zero-copy JAX potential provider with NumPy and TorchPES APIs."""
+    """First-class zero-copy JAX potential provider with NumPy and TensorPotential APIs."""
 
     def __init__(
         self,
         model=None,
         *,
-        factory=None,
-        function=None,
-        params=None,
-        device="cpu",
-        dtype="float64",
-        units=None,
-        position_unit=None,
-        energy_unit=None,
-        derivative="force",
-        batched="auto",
-        periodic=False,
-        virial="auto",
-        cell=None,
-        pbc=None,
-        max_frames_per_call=None,
-        atomic_numbers=None,
-        charge=0,
-        multiplicity=1,
-        _provider_name="jax-dlpack",
+        config: JAXDLPackConfig | None = None,
+        **kwargs,
     ):
+        if config is None:
+            config = JAXDLPackConfig(**kwargs)
+        elif kwargs:
+            raise TypeError("pass either config=JAXDLPackConfig(...) or keyword options, not both")
+        factory = config.factory
+        function = config.function
+        params = config.params
+        device = config.device
+        dtype = config.dtype
+        units = config.units
+        position_unit = config.position_unit
+        energy_unit = config.energy_unit
+        derivative = config.derivative
+        batched = config.batched
+        periodic = config.periodic
+        virial = config.virial
+        cell = config.cell
+        pbc = config.pbc
+        max_frames_per_call = config.max_frames_per_call
+        atomic_numbers = config.atomic_numbers
+        charge = config.charge
+        multiplicity = config.multiplicity
+        _provider_name = config._provider_name
         if dtype != "float64":
             raise ValueError("jax-dlpack requires float64 precision; no implicit conversion")
         if not isinstance(periodic, (bool, np.bool_)):
@@ -1048,7 +1049,7 @@ class JAXDLPackPotential(Potential):
                 provider_name=self._provider_name,
                 owner=self,
             )
-        from ..torch_backend import TorchPES
+        from .torch_workflow import make_module_torch_pes
 
         torch_virial = (
             "none"
@@ -1059,7 +1060,7 @@ class JAXDLPackPotential(Potential):
                 else "auto"
             )
         )
-        result = TorchPES(
+        result = make_module_torch_pes(
             self._torch_module,
             device=self.device,
             length_factor=self.length_factor,
@@ -1100,4 +1101,4 @@ class JAXDLPackPotential(Potential):
             close_fn()
 
 
-__all__ = ["JAXDLPackPotential"]
+__all__ = ["JAXDLPackConfig", "JAXDLPackPotential"]

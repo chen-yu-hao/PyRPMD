@@ -34,7 +34,7 @@ def run(*, counts=(100, 1000, 10000), queries=100, repeats=5):
         "platform": platform.platform(), "queries_per_repeat": queries,
         "repeats": repeats, "seed": 17031,
         "timing_statistic": "median of repeats; perf_counter wall time and process_time CPU time",
-        "bias_source_sha256": hashlib.sha256((root / "src/pyrpmd/bias.py").read_bytes()).hexdigest(),
+        "bias_source_sha256": hashlib.sha256((root / "src/pyrpmd/cv/bias.py").read_bytes()).hexdigest(),
         "benchmark_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "scope": "CPU bias only; excludes PES/integrator, IO, checkpoint and molecular convergence",
         "results": [],

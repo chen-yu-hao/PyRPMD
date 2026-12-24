@@ -15,9 +15,9 @@ import re
 
 import numpy as np
 
-from ..checkpoint import load_checkpoint
-from ..constants import ATOMIC_TIME_S, KB_AU
-from ..units import unit_factor
+from ..core.checkpoint import load_checkpoint
+from ..core.constants import ATOMIC_TIME_S, KB_AU
+from ..core.units import unit_factor
 
 
 _TIME_FS = ATOMIC_TIME_S / 1e-15
@@ -339,14 +339,14 @@ def _electronic(summary, result, prefix, label):
 
 def _materials_stream(path, root, result):
     """Read only committed chunks, retaining small plot histories and provenance."""
-    from ..trajectory import _descriptor, _walk_reverse
+    from ..core.trajectory import descriptor as trajectory_descriptor, walk_reverse
 
     path = _safe_path(path, root)
     before = _snapshot(path)
     saved = json.loads(path.read_text())
     if not isinstance(saved, dict) or saved.get("format") != "PyRPMD.materials-trajectory-stream.v1":
         raise ValueError("Unsupported materials trajectory stream manifest")
-    descriptor = _descriptor(saved["trajectory"])
+    descriptor = trajectory_descriptor(saved["trajectory"])
     metadata = saved.get("metadata")
     if not isinstance(metadata, dict):
         raise ValueError("Materials trajectory metadata must be a mapping")
@@ -360,7 +360,7 @@ def _materials_stream(path, root, result):
     _verify_snapshot(path, before, result)
     result["sources"].append(path)
     steps, observables, radii = [], [], []
-    for digest, _, chunk in _walk_reverse(path.parent, descriptor, fields):
+    for digest, _, chunk in walk_reverse(path.parent, descriptor, fields):
         source = _snapshot(path.parent / (digest + ".npz"))
         if source["sha256"] != digest:
             raise ValueError("Materials trajectory chunk changed during analysis")

@@ -1,14 +1,15 @@
 name: Installed source and platform wheel
 on:
   push:
-    branches: [main, 'feat/**', 'integration/**']
+    branches: [main]
     paths: ['src/**', 'native/**', 'tests/**', 'examples/**', 'docs/**', 'tools/export_jaxpip_onnx.py', 'tools/requirements-jaxpip-export.txt', 'pyproject.toml', 'setup.py', 'MANIFEST.in', '.github/workflows/packages.yml']
   pull_request:
+    paths: ['src/**', 'native/**', 'tests/**', 'examples/**', 'docs/**', 'tools/export_jaxpip_onnx.py', 'tools/requirements-jaxpip-export.txt', 'pyproject.toml', 'setup.py', 'MANIFEST.in', 'CHANGELOG.md', 'CITATION.cff', 'LICENSE', 'THIRD_PARTY_NOTICES.md', '.github/workflows/packages.yml']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: packages-${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 defaults:
   run:
@@ -37,10 +38,10 @@ jobs:
       OPENBLAS_NUM_THREADS: '1'
       MKL_NUM_THREADS: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
       - name: Build sdist and native platform wheel
@@ -67,12 +68,12 @@ jobs:
           roots = [p for p in target.iterdir() if p.is_dir()]
           assert len(roots) == 1, roots
           required = [
-              'src/pyrpmd/reactions.py', 'src/pyrpmd/checkpoint.py',
-              'src/pyrpmd/scaffold.py', 'src/pyrpmd/templates/quickstart.inp',
+              'src/pyrpmd/nonadiabatic/reactions.py', 'src/pyrpmd/core/checkpoint.py',
+              'src/pyrpmd/app/scaffold.py', 'src/pyrpmd/templates/quickstart.inp',
               'src/pyrpmd/workflows/network.py',
               'src/pyrpmd/workflows/adaptive_umbrella.py',
               'src/pyrpmd/workflows/metadynamics.py',
-              'src/pyrpmd/pcet.py', 'src/pyrpmd/pcet_input.py',
+              'src/pyrpmd/nonadiabatic/pcet.py', 'src/pyrpmd/config/pcet_input.py',
               'src/pyrpmd/workflows/pcet.py',
               'native/fused.hpp', 'native/propagation.h', 'native/ring_fft.h',
               'benchmarks/efficiency/audit_optimization.py',
@@ -166,7 +167,6 @@ jobs:
               'benchmarks/brhcl/wrapper.f90', 'benchmarks/brhcl/exports.map',
               'benchmarks/fes_methods/ogre_models.c',
               'benchmarks/pmf_accuracy/render_validation.py',
-              'docs/validation/brhcl-multichannel-2026-10-30/evidence/pytest-full.xml',
               'examples/network/two_entrances.py',
               'examples/rate/toy_exchange.py',
               'examples/fes/adaptive_harmonic.inp',
@@ -191,16 +191,16 @@ jobs:
           with zipfile.ZipFile(wheels[0]) as archive:
               names = archive.namelist()
               assert 'pyrpmd/templates/quickstart.inp' in names
-              for module in ('_native', '_thermal'):
+              for module in ('_native', '_thermal', '_electronic', '_subspace', '_mbar'):
                   assert any(n.startswith('pyrpmd/' + module) and n.endswith(('.so', '.pyd'))
                              for n in names), module
-              for header in ('pes_api_v1.h', 'pes_api_v2.h', 'thermal_pes.h'):
+              for header in ('pes_api_v1.h', 'pes_api_v2.h', 'pes_api_cuda_v1.h', 'thermal_pes.h'):
                   assert any(n.endswith('/include/pyrpmd/' + header) for n in names), header
               for name in ('bridge.cpp', 'worker.f90', 'pes_api_v1.h'):
                   assert 'pyrpmd/pesgen/_native/' + name in names, name
               for name in ('jaxpip_data.py', 'jaxpip_fit.py', 'jaxpip_export.py'):
                   assert 'pyrpmd/pesgen/' + name in names, name
-              for notice in ('LICENSE', 'THIRD_PARTY_NOTICES.md', 'native/thermal-NOTICE.md'):
+              for notice in ('LICENSE', 'THIRD_PARTY_NOTICES.md', 'native/thermal-NOTICE.md', 'src/pyrpmd/potentials/_licenses/chempotpy-APACHE-2.0.txt'):
                   assert any(n.endswith('.dist-info/licenses/' + notice) for n in names), notice
           assert not wheels[0].name.endswith('none-any.whl'), wheels[0]
           receipt = {
@@ -230,7 +230,7 @@ jobs:
             --source-root "$PACKAGE_SOURCE" --output "$RUNNER_TEMP/pyrpmd-sdist-smoke"
       - name: Retain distributions and installation evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: packages-${{ matrix.os }}-py${{ matrix.python }}
           path: |

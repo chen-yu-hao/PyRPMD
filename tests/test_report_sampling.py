@@ -1,7 +1,6 @@
 """Saved sampling diagnostics with independent unit and statistics checks."""
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest

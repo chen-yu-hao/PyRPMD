@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import copy
+from pathlib import Path
 import time
 from typing import Any
 
@@ -63,7 +63,7 @@ class ExcitedStateProvider(_ProviderConfigurationMixin, _ProviderPersistenceMixi
     def evaluate(self, q, *, previous_q=None, previous_context=None):
         # Import lazily so the backend package can be inspected without loading
         # the full dynamics stack.
-        from ...adiabatic import AdiabaticResult
+        from ..nonadiabatic_types import AdiabaticResult
         from ..base import coordinates
 
         coordinates_batch = coordinates(q)
@@ -317,35 +317,11 @@ class ExcitedStateProvider(_ProviderConfigurationMixin, _ProviderPersistenceMixi
                         f"{self.backend.name} raised {type(exc).__name__}: {exc}"
                     )
         finally:
-            cleanup_error: OSError | None = None
-            if call_path is not None:
-                try:
-                    self._scratch.finish_call(
-                        call_path, success=bool(np.all(statuses == 0))
-                    )
-                except OSError as exc:
-                    cleanup_error = exc
-            if cleanup_error is not None:
-                successful = statuses == 0
-                statuses[successful] = int(ExcitedStateStatus.SCRATCH_ERROR)
-                for bead in np.flatnonzero(successful):
-                    messages[bead] = (
-                        f"cannot clean excited-state scratch {call_path}: {cleanup_error}"
-                    )
-                    energies[bead] = np.nan
-                    gradients[bead] = np.nan
-                    coupling_values[bead] = None
-                    overlap_values[bead] = None
-                    contexts[bead] = None
-            wall = time.perf_counter() - wall_start
-            with self._lock:
-                self._frames += nbeads
-                failures = int(np.count_nonzero(statuses))
-                self._failures += failures
-                self._wall_seconds += wall
-                self._backend_seconds += backend_seconds
-                for status in statuses:
-                    self._status_counts[ExcitedStateStatus(int(status)).name] += 1
+            self._finish_evaluate_call(
+                call_path, statuses, messages, energies, gradients,
+                coupling_values, overlap_values, contexts,
+                nbeads, wall_start, backend_seconds,
+            )
 
         couplings = None
         if all(value is not None for value in coupling_values):
@@ -362,3 +338,39 @@ class ExcitedStateProvider(_ProviderConfigurationMixin, _ProviderPersistenceMixi
             tuple(contexts),
             tuple(messages),
         )
+
+
+    def _finish_evaluate_call(
+        self, call_path, statuses, messages, energies, gradients,
+        coupling_values, overlap_values, contexts,
+        nbeads, wall_start, backend_seconds,
+    ) -> None:
+        cleanup_error: OSError | None = None
+        if call_path is not None:
+            try:
+                self._scratch.finish_call(
+                    call_path, success=bool(np.all(statuses == 0))
+                )
+            except OSError as exc:
+                cleanup_error = exc
+        if cleanup_error is not None:
+            successful = statuses == 0
+            statuses[successful] = int(ExcitedStateStatus.SCRATCH_ERROR)
+            for bead in np.flatnonzero(successful):
+                messages[bead] = (
+                    f"cannot clean excited-state scratch {call_path}: {cleanup_error}"
+                )
+                energies[bead] = np.nan
+                gradients[bead] = np.nan
+                coupling_values[bead] = None
+                overlap_values[bead] = None
+                contexts[bead] = None
+        wall = time.perf_counter() - wall_start
+        with self._lock:
+            self._frames += nbeads
+            failures = int(np.count_nonzero(statuses))
+            self._failures += failures
+            self._wall_seconds += wall
+            self._backend_seconds += backend_seconds
+            for status in statuses:
+                self._status_counts[ExcitedStateStatus(int(status)).name] += 1

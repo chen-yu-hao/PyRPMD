@@ -246,7 +246,7 @@ def test_selected_fixed_energy_summary_has_independent_wilson_interval():
 @pytest.mark.parametrize("method,beads,policy", [
     ("ne_rpmd", 32, None), ("qct", 1, "preserve_actions"),
 ])
-def test_selected_workflow_uses_existing_native_collision_driver(tmp_path, native_library, method, beads, policy):
+def test_selected_workflow_uses_existing_native_collision_driver(tmp_path, native_library, method, beads, policy):  # noqa: F811
     # Same compiled fixture as the established collision-driver integration test.
     from test_native_propagation import CompiledPotential
 

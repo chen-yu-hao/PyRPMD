@@ -8,14 +8,14 @@ from pathlib import Path
 
 import numpy as np
 
-from ..checkpoint import atomic_savez as _atomic_npz, load_checkpoint
-from ..dynamics import Dynamics, State
-from ..momentum_refresh import plan_refresh
+from ..core.checkpoint import atomic_savez as _atomic_npz, load_checkpoint
+from ..engine.dynamics import Dynamics, State
+from ..engine.momentum_refresh import plan_refresh
 from ..parallel import task_potential
-from ..propagation import PropagationError, loop_options
-from ..sampling_block import propagate_sampling_block
-from ..io import fingerprint as _fingerprint
-from ..validation import checked_integer
+from ..engine.propagation import PropagationError, loop_options
+from ..engine.sampling_block import propagate_sampling_block
+from ..core.io import fingerprint as _fingerprint
+from ..core.validation import checked_integer
 from .rate_constraints import rate_coordinate, _normal, project_positions, project_momenta
 from .rate_options import _pmf_method, _recrossing_spec, _recrossing_dynamics, _parent_thermostat
 from .sampling import AndersenSchedule

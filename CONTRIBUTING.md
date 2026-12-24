@@ -10,7 +10,7 @@ the failure and its scientific consequence.
 
 ```bash
 python -m pip install -e '.[test]'
-python setup.py build_ext --inplace
+python -m pip install --no-build-isolation --no-deps -e .
 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 python -m pytest -q -m 'not campaign'
 ```
 

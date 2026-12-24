@@ -19,48 +19,53 @@ import json
 from functools import partial
 from pathlib import Path
 
-from pyrpmd.checkpoint import save_metadata_npz as _atomic_npz
-from pyrpmd.dynamics import Dynamics, State
-from pyrpmd.io import jsonable, write_json
-from pyrpmd.parallel import execution_plan, make_task_potential, run_tasks, root_call
-from pyrpmd.trajectory_batch import map_trajectory_tasks, trajectory_batch_size
-from pyrpmd.validation import checked_integer as _integer
+from pyrpmd.core.checkpoint import save_metadata_npz as _atomic_npz
+from pyrpmd.engine.dynamics import Dynamics, State as State
+from pyrpmd.core.io import jsonable, write_json
+from pyrpmd.parallel import execution_plan, make_task_potential, root_call, run_tasks as run_tasks
+from pyrpmd.engine.trajectory_batch import map_trajectory_tasks, trajectory_batch_size
+from pyrpmd.core.validation import checked_integer as _integer
 from . import drpmd_analysis, drpmd_sampling, drpmd_trajectory
 from .drpmd_records import (
     PARENT_KIND, ParentRecordLedger, load_parent_checkpoint, matches_parent_allocation,
 )
-from .drpmd_analysis import RATE_AU_TO_CM3_S, _electronic_summary, _wilson, summarize
+from .drpmd_analysis import (
+    RATE_AU_TO_CM3_S,
+    _electronic_summary as _electronic_summary,
+    _wilson as _wilson,
+    summarize,
+)
 from .drpmd_classification import (
     ConnectivityClassifier,
     PilotConnectivityClassifier,
-    _CONNECTIVITY_CLASSIFIER_METHODS,
-    _PILOT_CLASSIFIER_METHODS,
-    _STATUSES,
-    _bond_components,
-    _canonical_formula,
-    _centroid_bonds,
-    _connectivity_pair_data,
-    _formula_counts,
+    _CONNECTIVITY_CLASSIFIER_METHODS as _CONNECTIVITY_CLASSIFIER_METHODS,
+    _PILOT_CLASSIFIER_METHODS as _PILOT_CLASSIFIER_METHODS,
+    _STATUSES as _STATUSES,
+    _bond_components as _bond_components,
+    _canonical_formula as _canonical_formula,
+    _centroid_bonds as _centroid_bonds,
+    _connectivity_pair_data as _connectivity_pair_data,
+    _formula_counts as _formula_counts,
     _make_classifier,
-    _normalize_label,
-    _original_classifier_methods,
+    _normalize_label as _normalize_label,
+    _original_classifier_methods as _original_classifier_methods,
     formula,
     resolve_pilot_outcomes,
 )
 from .drpmd_persistence import (
-    _checkpoint_clock_matches,
-    _dependency_fingerprints,
-    _load_npz,
-    _mapping_arrays,
+    _checkpoint_clock_matches as _checkpoint_clock_matches,
+    _dependency_fingerprints as _dependency_fingerprints,
+    _load_npz as _load_npz,
+    _mapping_arrays as _mapping_arrays,
     _physics_hash,
-    _restore_rng,
-    _rng_state,
+    _restore_rng as _restore_rng,
+    _rng_state as _rng_state,
 )
 from .drpmd_sampling import (
     KB,
-    _field,
+    _field as _field,
     _positive,
-    _rotation,
+    _rotation as _rotation,
     fragment_com,
     fragment_velocity,
     launch_collision,
@@ -223,7 +228,7 @@ def run_drpmd(config, system, output, executor=None):
     from .sampling import validate_andersen_schedule
     validate_andersen_schedule(config, "drpmd")
     boundary = system if isinstance(system, dict) else system.to_dict()
-    from ..geometry import validate_cell_pbc
+    from ..core.geometry import validate_cell_pbc
     _, pbc = validate_cell_pbc(boundary.get("cell"), getattr(system, "pbc", boundary.get("pbc")))
     if pbc.any() or boundary.get("fixed_atoms"):
         raise ValueError("Gas-phase dRPMD does not support periodic/fixed-atom systems; use a surface workflow")
@@ -236,11 +241,11 @@ def run_drpmd(config, system, output, executor=None):
         if config["collision"].get("sampling") != "fixed_energy":
             raise ValueError("State-selected scattering requires collision.sampling='fixed_energy'")
         _positive(config["collision"].get("energy_au"), "collision.energy_au")
-        from pyrpmd.initial_states import prepare_initial_ensemble
+        from pyrpmd.engine.initial_states import prepare_initial_ensemble
         prepare_initial_ensemble(config["initial_ensemble"], system, config["beads"], config["beta"])
     if ("nonadiabatic" in config
             or config.get("potential", {}).get("provider", config.get("potential", {}).get("type")) == "diabatic_python"):
-        from pyrpmd.input import validate_nonadiabatic
+        from pyrpmd.config.input import validate_nonadiabatic
         config.setdefault("task", "drpmd")
         validate_nonadiabatic(config, system=system)
         if set(config.get("outcomes", {}).get("channels", {})) & {"total_reaction", "nonreactive"}:

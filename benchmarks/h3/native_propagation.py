@@ -272,7 +272,7 @@ def main():
     report={"schema":"pyrpmd.native-production-study.v1","passed":False,"physical_convergence":False,
             "source_commit":source_commit(),
             "environment":{"python":sys.version,"platform":platform.platform(),"affinity":sorted(os.sched_getaffinity(0)) if hasattr(os,"sched_getaffinity") else None},
-            "source_sha256":{str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [ROOT/"native/cayley.cpp",ROOT/"native/fused.hpp",ROOT/"native/propagation.h",ROOT/"src/pyrpmd/propagation.py",ROOT/"src/pyrpmd/block_propagation.py",ROOT/"src/pyrpmd/potentials/native.py",ROOT/"src/pyrpmd/workflows/rate.py",ROOT/"src/pyrpmd/workflows/drpmd.py",Path(__file__)]}}
+            "source_sha256":{str(p.relative_to(ROOT)):hashlib.sha256(p.read_bytes()).hexdigest() for p in [ROOT/"native/cayley.cpp",ROOT/"native/fused.hpp",ROOT/"native/propagation.h",ROOT/"src/pyrpmd/engine/propagation.py",ROOT/"src/pyrpmd/engine/block_propagation.py",ROOT/"src/pyrpmd/potentials/native.py",ROOT/"src/pyrpmd/workflows/rate.py",ROOT/"src/pyrpmd/workflows/drpmd.py",Path(__file__)]}}
     args.output.parent.mkdir(parents=True,exist_ok=True)
     try:
         report["core"]=core_study(args.steps,args.repeats)

@@ -84,9 +84,9 @@ def test_radial_jacobian_is_in_thermal_measure_not_a_second_fixman_bias():
         draws = np.interp(rng.random(samples), cdf, radius)
         y_mean = kappa * center[1] / (spring + kappa)
         values.append(np.column_stack((draws, rng.normal(y_mean, np.sqrt(1 / (beta * (spring + kappa))), samples))))
-        def weight(r):
+        def weight(r, center=center):
             return r * np.exp(-beta * (.5 * spring * r*r + .5 * kappa * (r - center[0])**2))
-        mean_radius = quad(lambda r: r * weight(r), 0, 5, epsabs=1e-12)[0] / quad(weight, 0, 5, epsabs=1e-12)[0]
+        mean_radius = quad(lambda r, weight=weight: r * weight(r), 0, 5, epsabs=1e-12)[0] / quad(weight, 0, 5, epsabs=1e-12)[0]
         exact.append(kappa * (center - [mean_radius, y_mean]))
     metrics = np.broadcast_to(np.eye(2), (3, samples, 2, 2))
     stats = restrained_string_statistics(images, values, metrics, kappa, block_size=100)
@@ -117,7 +117,7 @@ def test_thermal_string_relaxes_entropic_valley_and_integrates_free_energy():
     assert np.max(np.abs(result.images[:, 1] - y0)) < 1e-5
     reference = []
     for x_i, y_i in result.images:
-        integral = quad(lambda z: np.exp(-beta * ((x_i*x_i - 1)**2 +
+        integral = quad(lambda z, x_i=x_i, y_i=y_i: np.exp(-beta * ((x_i*x_i - 1)**2 +
                               transverse*y_i*y_i/2 + np.exp(coupling*y_i)*z*z/2)), -np.inf, np.inf)[0]
         reference.append(-np.log(integral) / beta)
     reference = np.array(reference) - reference[0]

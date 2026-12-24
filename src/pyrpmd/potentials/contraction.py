@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..validation import positive_integer as _positive_integer
-from .base import PESResult, Potential, PotentialError, coordinates, validate_result
+from ..core.validation import positive_integer as _positive_integer
+from .base import PESResult, Potential, PotentialError, close_all, coordinates, validate_result
 
 
 def _set_component_cells(owner, providers, cell):
@@ -21,7 +21,7 @@ def _set_component_cells(owner, providers, cell):
     ordinary NPT potential. Check all callbacks before changing any component.
     A provider remains responsible for side effects of its own failed callback.
     """
-    from ..geometry import validate_cell_pbc
+    from ..core.geometry import validate_cell_pbc
     cell, _ = validate_cell_pbc(cell, [True, True, True])
     if cell is None:
         raise PotentialError("composite NPT potential requires a finite periodic cell")
@@ -181,9 +181,10 @@ class SplitPotential(Potential):
     bead-resolved physical observables of the uncontracted target potential.
     """
 
-    def __init__(self, fast, slow, nbeads, contracted_beads=None):
+    def __init__(self, fast, slow, nbeads, contracted_beads=None, *, owns_members=False):
         self.fast = _component(fast, "fast")
         self.slow = _component(slow, "slow")
+        self.owns_members = bool(owns_members)
         self.contraction = RingPolymerContraction(
             nbeads, nbeads if contracted_beads is None else contracted_beads
         )
@@ -204,6 +205,11 @@ class SplitPotential(Potential):
     def set_cell(self, cell):
         """Bind both components to the same cell before a pressure evaluation."""
         _set_component_cells(self, (self.fast, self.slow), cell)
+
+    def close(self):
+        if self.owns_members:
+            self.owns_members = False
+            close_all((self.fast, self.slow))
 
     def _coordinates(self, positions):
         q = coordinates(positions)

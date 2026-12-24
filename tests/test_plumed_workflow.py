@@ -14,7 +14,7 @@ import pytest
 
 from pyrpmd.checkpoint import load_checkpoint
 from pyrpmd.constants import KB_AU
-from pyrpmd.input import InputError, JobSpec
+from pyrpmd.input import InputError
 from pyrpmd.io import referenced_files
 from pyrpmd.workflows.plumed import resolve_plumed_job, run_plumed
 

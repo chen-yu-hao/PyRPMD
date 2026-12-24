@@ -60,7 +60,7 @@ def run(output, *, device="cpu", allow_cpu_fallback=False, exporter_python=None)
             result.check_returncode()
         # Use a fresh process for conversion, keeping this JAX reference clean.
         @eqx.filter_jit
-        def reference(q):
+        def reference(q, model=model):
             return jax.vmap(model.get_energy_and_forces)(q)
         start = time.perf_counter()
         pes = CABIPotential(library, {"model": str(onnx_file.resolve()), "device": device,

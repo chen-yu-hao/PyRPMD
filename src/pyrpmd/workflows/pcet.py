@@ -17,10 +17,10 @@ import tempfile
 
 import numpy as np
 
-from ..constants import EV_TO_AU
-from ..io import fingerprint, jsonable, write_json
-from ..pcet import ISOTOPE_MASSES_AU, golden_rule_rates, solve_proton
-from ..pcet_input import PCETModelIdentity, sample_proton_potential
+from ..core.constants import EV_TO_AU
+from ..core.io import atomic_replace, fingerprint, jsonable, write_json
+from ..nonadiabatic.pcet import ISOTOPE_MASSES_AU, golden_rule_rates, solve_proton
+from ..config.pcet_input import PCETModelIdentity, sample_proton_potential
 
 
 _RATE_FIELDS = ("reduction_rate_s", "oxidation_rate_s")
@@ -157,7 +157,7 @@ def _compare_rates(reference, refined, numerics):
 def _convergence(base, grid_result, state_result, pair, pcet):
     numerics = pcet["numerics"]
     population = {}
-    for name, spectrum in zip(("oxidized", "reduced"), pair):
+    for name, spectrum in zip(("oxidized", "reduced"), pair, strict=False):
         p = np.asarray(base[name + "_population"])
         boundary = np.asarray(spectrum.boundary_probabilities)
         population[name] = {
@@ -246,7 +246,7 @@ def _atomic_arrays(path, arrays):
             np.savez_compressed(handle, **arrays)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        atomic_replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -266,7 +266,7 @@ def _write_rates(path, rows):
             writer.writerows(rows)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        atomic_replace(temporary, path)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -309,7 +309,7 @@ def _run(config, model, output):
     for isotope in pcet["isotopes"]:
         pairs[isotope] = _solve_pair(model, isotope, states)
         summaries[isotope] = {}
-        for name, spectrum in zip(("oxidized", "reduced"), pairs[isotope]):
+        for name, spectrum in zip(("oxidized", "reduced"), pairs[isotope], strict=False):
             summaries[isotope][name] = _spectrum_summary(spectrum)
             prefix = isotope + "_" + name + "_"
             for field in ("grid_au", "potential_au", "energies_au", "wavefunctions", "boundary_probabilities"):

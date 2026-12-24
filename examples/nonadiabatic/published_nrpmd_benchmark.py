@@ -380,9 +380,10 @@ def _write_json(path, value):
 
 
 def _identity(config):
-    root = Path(thermal_module.__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[2]
     paths = [Path(__file__).resolve()]+[root/"src/pyrpmd"/name for name in
-             ("thermal_nrpmd.py", "nonadiabatic.py", "dynamics.py", "analysis/fes.py")]
+             ("nonadiabatic/thermal_nrpmd.py", "nonadiabatic/nonadiabatic.py",
+              "engine/dynamics.py", "analysis/fes.py")]
     return {"config": asdict(config), "source_sha256":
             {str(path.relative_to(root)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}}
 

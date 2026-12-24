@@ -96,12 +96,12 @@ def check_dynamic_cache(directory):
                           ("opt-out", {"reuse": False}),
                           ("owned", {"leave_owned": True})):
         path = Path(directory) / name
-        root_call(lambda: (path / "cached").mkdir(parents=True))
-        root_call(lambda: (path / "owned").mkdir())
+        root_call(lambda path=path: (path / "cached").mkdir(parents=True))
+        root_call(lambda path=path: (path / "owned").mkdir())
         tasks = [dict(index=i, directory=str(path), **options) for i in range(6)]
         results = run_tasks(cached_task, tasks, PARALLEL)
 
-        def verify():
+        def verify(results=results, options=options, path=path, name=name):
             np.testing.assert_allclose([row[0] for row in results], 18 * np.arange(6.0) ** 2)
             reusable = not options.get("stateful", False) and options.get("reuse", True)
             for rank in range(1, 5):
@@ -122,7 +122,7 @@ def check_dynamic_cache(directory):
         ("close", {"fail_close": True}, "controlled cached close failure"),
     ):
         path = Path(directory) / ("failed-" + failure)
-        root_call(lambda: (path / "cached").mkdir(parents=True))
+        root_call(lambda path=path: (path / "cached").mkdir(parents=True))
         tasks = [dict(index=i, directory=str(path), **options) for i in range(2)]
         try:
             run_tasks(cached_task, tasks, PARALLEL)
@@ -130,7 +130,7 @@ def check_dynamic_cache(directory):
             assert message in str(exc), str(exc)
         else:
             raise AssertionError("Cached provider failure was not collective")
-        root_call(lambda: check(
+        root_call(lambda path=path: check(
             all((path / "cached" / f"lifecycle-{rank}").read_text().splitlines()
                 == ["open", "close"] for rank in range(1, 5)),
             "A failed dynamic task must release every bead provider exactly once"))

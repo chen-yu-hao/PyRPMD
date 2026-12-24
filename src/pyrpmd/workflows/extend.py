@@ -13,17 +13,16 @@ import json
 import math
 import os
 from pathlib import Path
-import sys
 
 import numpy as np
 
 from .. import __version__
-from ..dynamics import Dynamics, State
-from ..input import InputError
-from ..io import fingerprint, referenced_files, write_json
+from ..engine.dynamics import Dynamics, State
+from ..config.input import InputError
+from ..core.io import fingerprint, referenced_files, scoped_sys_path, write_json
 from ..parallel import execution_plan, make_task_potential, root_call, run_tasks
-from ..propagation import loop_options, scientific_config
-from ..units import time_steps
+from ..engine.propagation import loop_options, scientific_config
+from ..core.units import time_steps
 from . import drpmd
 from .drpmd_records import ParentRecordLedger, load_parent_checkpoint, matches_parent_allocation
 
@@ -108,7 +107,7 @@ def _checkpoint(path, record, physics_hash, target, dt):
 
 
 def _prepare_extension(directory, max_time):
-    from ..runner import _read_identity
+    from ..workflows.run_state import read_identity as _read_identity
 
     path = Path(directory)
     config = json.loads((path / "input" / "resolved.json").read_text())
@@ -117,19 +116,18 @@ def _prepare_extension(directory, max_time):
     if config.get("nonadiabatic"):
         raise InputError("Nonadiabatic trajectory extension is not implemented")
     system = _read_identity(config, path)
-    if config.get("_base_directory") and config["_base_directory"] not in sys.path:
-        sys.path.insert(0, config["_base_directory"])
-    _authenticate(config, system, path)
-    target = time_steps(max_time, config["dt_au"])
-    original = config["collision"]["max_steps"]
-    if target <= original:
-        raise InputError("The new total max-time must exceed the original trajectory budget")
-    n = config["collision"]["trajectories"]
-    # Only legacy thermal runs omit parents from the saved input.
-    parent_count = drpmd.resolve_parent_count(config, legacy=True)
-    # Hash BEFORE changing max_steps. This also rechecks local model/classifier
-    # dependencies which enter dRPMD's more specific trajectory identity.
-    physics_hash = drpmd._physics_hash(config, system, parent_count)
+    with scoped_sys_path(config.get("_base_directory")):
+        _authenticate(config, system, path)
+        target = time_steps(max_time, config["dt_au"])
+        original = config["collision"]["max_steps"]
+        if target <= original:
+            raise InputError("The new total max-time must exceed the original trajectory budget")
+        n = config["collision"]["trajectories"]
+        # Only legacy thermal runs omit parents from the saved input.
+        parent_count = drpmd.resolve_parent_count(config, legacy=True)
+        # Hash BEFORE changing max_steps. This also rechecks local model/classifier
+        # dependencies which enter dRPMD's more specific trajectory identity.
+        physics_hash = drpmd._physics_hash(config, system, parent_count)
     summary_file = path / "results" / "summary.json"
     previous_summary = json.loads(summary_file.read_text()) if summary_file.is_file() else {}
     cached = {record["trajectory_id"]: record for record in previous_summary.get("records", [])}
@@ -192,7 +190,7 @@ def _prepare_extension(directory, max_time):
             raise InputError("Extension ledger does not match this run")
         budgets = [item.get("max_steps") for item in ledger["requests"]]
         if (any(type(value) is not int or value <= original for value in budgets)
-                or any(a >= b for a, b in zip(budgets, budgets[1:]))
+                or any(a >= b for a, b in zip(budgets, budgets[1:], strict=False))
                 or any(item.get("status") not in ("running", "completed", "superseded")
                        for item in ledger["requests"])):
             raise InputError("Extension ledger contains an invalid budget history")
@@ -254,37 +252,36 @@ def _prepare_extension(directory, max_time):
 
 def _extend_parent(task):
     config, system, out = task["config"], task["system"], Path(task["output"])
-    if config.get("_base_directory") and config["_base_directory"] not in sys.path:
-        sys.path.insert(0, config["_base_directory"])
-    potential = make_task_potential(config["potential"], system)
-    try:
-        plan = execution_plan(config.get("parallel"))
-        dynamics = Dynamics(
-            potential, np.asarray(drpmd._field(system, "masses"), dtype=float),
-            config["beta"], config["beads"], config["dt_au"],
-            seed=np.random.SeedSequence([int(config.get("seed", 0)), 3, task["parent_id"]]),
-            native=config.get("native", config.get("dynamics", {}).get("native", True)),
-            threads=plan.threads, **loop_options(config),
-        )
-        classifier = drpmd._make_classifier(config, system)
-        updated = []
-        for previous in task["records"]:
-            state = _checkpoint(out, previous, task["physics_hash"],
-                                config["collision"]["max_steps"], config["dt_au"])
-            current = drpmd._trajectory(
-                dynamics, state, classifier, config, out,
-                previous["trajectory_id"], task["parent_id"], previous["launch"],
-                task["physics_hash"], True, extend_unresolved=True,
+    with scoped_sys_path(config.get("_base_directory")):
+        potential = make_task_potential(config["potential"], system)
+        try:
+            plan = execution_plan(config.get("parallel"))
+            dynamics = Dynamics(
+                potential, np.asarray(drpmd._field(system, "masses"), dtype=float),
+                config["beta"], config["beads"], config["dt_au"],
+                seed=np.random.SeedSequence([int(config.get("seed", 0)), 3, task["parent_id"]]),
+                native=config.get("native", config.get("dynamics", {}).get("native", True)),
+                threads=plan.threads, **loop_options(config),
             )
-            # Preserve initial-state and parent-sampling metadata carried by
-            # earlier workflow versions outside the core trajectory function.
-            current = {**previous, **current}
-            drpmd._atomic_json(out / "trajectories" / f"trajectory-{current['trajectory_id']:08d}.json", current)
-            updated.append(current)
-        return updated
-    finally:
-        if hasattr(potential, "close"):
-            potential.close()
+            classifier = drpmd._make_classifier(config, system)
+            updated = []
+            for previous in task["records"]:
+                state = _checkpoint(out, previous, task["physics_hash"],
+                                    config["collision"]["max_steps"], config["dt_au"])
+                current = drpmd._trajectory(
+                    dynamics, state, classifier, config, out,
+                    previous["trajectory_id"], task["parent_id"], previous["launch"],
+                    task["physics_hash"], True, extend_unresolved=True,
+                )
+                # Preserve initial-state and parent-sampling metadata carried by
+                # earlier workflow versions outside the core trajectory function.
+                current = {**previous, **current}
+                drpmd._atomic_json(out / "trajectories" / f"trajectory-{current['trajectory_id']:08d}.json", current)
+                updated.append(current)
+            return updated
+        finally:
+            if hasattr(potential, "close"):
+                potential.close()
 
 
 def _finish_extension(prepared, results):
@@ -330,7 +327,7 @@ def extend_drpmd(directory, *, max_time):
     root_call(_lock, path)
     try:
         prepared = root_call(_prepare_extension, path, max_time)
-        from ..progress import RunProgress
+        from ..workflows.progress import RunProgress
 
         reporting = copy.deepcopy(prepared["config"])
         reporting["resume"] = True

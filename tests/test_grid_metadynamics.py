@@ -1,7 +1,6 @@
 """Independent grid-bias accuracy, conservation, event and restart checks."""
 
 import copy
-import json
 
 import numpy as np
 import pytest

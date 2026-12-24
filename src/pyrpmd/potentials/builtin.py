@@ -2,12 +2,12 @@
 
 import math
 import numpy as np
-from .base import Potential, PESResult, PotentialError, _fast_pes_result, coordinates
-from ..geometry import validate_cell_pbc
+from .base import Potential, PotentialError, _fast_pes_result, coordinates, normalize_torch_dtype, register_self_validating_potential
+from ..core.geometry import validate_cell_pbc
 
 
 def _parse_builtin_quantity(value, dimension, *, allow_array=False):
-    from ..units import parse_quantity
+    from ..core.units import parse_quantity
 
     if isinstance(value, str):
         return parse_quantity(value, dimension)
@@ -62,6 +62,25 @@ def _needs_quantity_parse(value):
     return False
 
 
+def _snapshot_builtin_array(value, name, *, shape=None, nonnegative=False):
+    raw = np.asarray(value)
+    if (
+        raw.dtype.kind not in "fiu"
+        or np.iscomplexobj(raw)
+        or not np.isfinite(raw).all()
+        or (shape is not None and raw.shape != shape)
+        or (nonnegative and np.any(raw < 0))
+    ):
+        raise ValueError(f"invalid tensor workflow {name} parameters")
+    return np.array(raw, dtype=np.float64, copy=True)
+
+
+def _builtin_torch_target(torch, dtype, device):
+    target_dtype = normalize_torch_dtype(dtype)
+    target_device = torch.device("cpu" if device is None else device)
+    return target_dtype, target_device
+
+
 def _ensure_builtin_finite(energy, forces):
     # IEEE-754 sum of finite values is finite (unless sum overflows float64,
     # in which case we fall back to exact elementwise checks); any NaN or
@@ -105,7 +124,7 @@ class _BuiltinPotential(Potential):
         Direct callers can provide it explicitly, or omit it after evaluate().
         Only the exact, unmodified built-in evaluator is eligible.
         """
-        from ._builtin_native import builtin_binding
+        from .native import builtin_binding
         return builtin_binding(self, natoms)
 
 
@@ -133,6 +152,23 @@ class FreePotential(_BuiltinPotential):
     def set_cell(self, cell):
         """The free-particle energy is cell independent; retain a validated cell."""
         self.cell, self.pbc = validate_cell_pbc(cell, [True, True, True])
+
+    def as_torch_module(self, dtype=None, device="cpu"):
+        import torch
+
+        target_dtype, target_device = _builtin_torch_target(torch, dtype, device)
+
+        class _FreeTorchModule(torch.nn.Module):
+            metadata = {"batch_independent": True, "analytic_forces": True, "analytic_virial": True}
+
+            def forward(self, q, cell=None, pbc=None):
+                return {
+                    "energy": q.new_zeros(len(q)),
+                    "forces": torch.zeros_like(q),
+                    "virial": q.new_zeros((len(q), 3, 3)),
+                }
+
+        return _FreeTorchModule().to(device=target_device, dtype=target_dtype).eval()
 
 
 class PeriodicCosinePotential(_BuiltinPotential):
@@ -206,6 +242,79 @@ class PeriodicCosinePotential(_BuiltinPotential):
         _ensure_builtin_finite(e, forces)
         return _fast_pes_result(e, forces)
 
+    def as_torch_module(self, dtype=None, device="cpu"):
+        import torch
+
+        target_dtype, target_device = _builtin_torch_target(torch, dtype, device)
+        provider = self
+
+        class _PeriodicCosineTorchModule(torch.nn.Module):
+            metadata = {"batch_independent": True, "analytic_forces": True}
+
+            def __init__(self):
+                super().__init__()
+                for name, shape in (("height", (3,)), ("inverse", (3, 3)), ("perpendicular", (3, 3))):
+                    value = _snapshot_builtin_array(
+                        getattr(provider, name),
+                        "periodic cosine " + name,
+                        shape=shape,
+                        nonnegative=name == "height",
+                    )
+                    self.register_buffer(name, torch.from_numpy(value))
+                repeats = np.asarray(provider.repeats)
+                if repeats.shape != (3,) or repeats.dtype.kind not in "iu" or np.any(repeats < 1):
+                    raise ValueError("periodic cosine repeats must be three positive integers")
+                self.register_buffer("repeats", torch.from_numpy(repeats.astype(np.float64)))
+                confinement = _snapshot_builtin_array(
+                    provider.confinement,
+                    "periodic cosine confinement",
+                    shape=(),
+                    nonnegative=True,
+                )
+                self.confinement = float(confinement)
+                self.maximum_atom = None
+                atoms = None
+                if provider.atoms is not None:
+                    raw_atoms = np.asarray(provider.atoms)
+                    if (
+                        raw_atoms.ndim != 1
+                        or raw_atoms.dtype.kind not in "iu"
+                        or not len(raw_atoms)
+                        or np.any(raw_atoms < 0)
+                        or len(np.unique(raw_atoms)) != len(raw_atoms)
+                        or np.any(raw_atoms > np.iinfo(np.int64).max)
+                    ):
+                        raise ValueError("periodic cosine atoms must be distinct nonnegative indices")
+                    self.maximum_atom = int(raw_atoms.max())
+                    atoms = torch.from_numpy(raw_atoms.astype(np.int64, copy=True))
+                self.register_buffer("atoms", atoms)
+
+            def forward(self, q, cell=None, pbc=None):
+                if self.maximum_atom is not None and self.maximum_atom >= q.shape[1]:
+                    raise ValueError("periodic_cosine atom index out of range")
+                selected = q if self.atoms is None else q[:, self.atoms]
+                phase = 2 * torch.pi * (selected @ self.inverse) * self.repeats
+                energy = 0.5 * (self.height * (1 - torch.cos(phase))).sum((1, 2))
+                gradient = torch.pi * self.height * self.repeats * torch.sin(phase)
+                force = -gradient @ self.inverse.T
+                if self.confinement:
+                    perpendicular = selected @ self.perpendicular
+                    energy = energy + 0.5 * self.confinement * perpendicular.square().sum((1, 2))
+                    force = force - self.confinement * perpendicular
+                if self.atoms is not None:
+                    full = torch.zeros_like(q)
+                    full[:, self.atoms] = force
+                    force = full
+                return energy, force
+
+        mod = _PeriodicCosineTorchModule()
+        for name in ("height", "inverse", "perpendicular", "repeats"):
+            buf = getattr(mod, name)
+            setattr(mod, name, buf.to(device=target_device, dtype=target_dtype))
+        if mod.atoms is not None:
+            mod.atoms = mod.atoms.to(device=target_device)
+        return mod.eval()
+
 
 class HarmonicPotential(_BuiltinPotential):
     _base_metadata = {
@@ -244,6 +353,38 @@ class HarmonicPotential(_BuiltinPotential):
             e = np.ascontiguousarray(e)
         _ensure_builtin_finite(e, f)
         return _fast_pes_result(e, f)
+
+    def as_torch_module(self, dtype=None, device="cpu"):
+        import torch
+
+        target_dtype, target_device = _builtin_torch_target(torch, dtype, device)
+        provider = self
+
+        class _HarmonicTorchModule(torch.nn.Module):
+            metadata = {"batch_independent": True, "analytic_forces": True}
+
+            def __init__(self):
+                super().__init__()
+                for name in ("k", "center"):
+                    value = _snapshot_builtin_array(
+                        getattr(provider, name),
+                        "harmonic " + name,
+                        nonnegative=name == "k",
+                    )
+                    if value.ndim > 2:
+                        raise ValueError("tensor harmonic parameters cannot depend on the frame axis")
+                    self.register_buffer(name, torch.from_numpy(value))
+
+            def forward(self, q):
+                try:
+                    k = torch.broadcast_to(self.k, q.shape[1:])
+                    center = torch.broadcast_to(self.center, q.shape[1:])
+                except RuntimeError as error:
+                    raise ValueError("harmonic k and center must broadcast to [atoms,3]") from error
+                difference = q - center
+                return 0.5 * (k * difference.square()).sum((1, 2)), -k * difference
+
+        return _HarmonicTorchModule().to(device=target_device, dtype=target_dtype).eval()
 
 
 class MorsePairPotential(_BuiltinPotential):
@@ -291,6 +432,58 @@ class MorsePairPotential(_BuiltinPotential):
         f[:, b] = -fa
         _ensure_builtin_finite(v, f)
         return _fast_pes_result(np.ascontiguousarray(v, dtype=np.float64), f)
+
+    def as_torch_module(self, dtype=None, device="cpu"):
+        import torch
+
+        target_dtype, target_device = _builtin_torch_target(torch, dtype, device)
+        provider = self
+
+        class _MorsePairTorchModule(torch.nn.Module):
+            metadata = {"batch_independent": True, "analytic_forces": True}
+
+            def __init__(self):
+                super().__init__()
+                atoms = tuple(provider.atoms)
+                if (
+                    len(atoms) != 2
+                    or len(set(atoms)) != 2
+                    or any(
+                        isinstance(i, (bool, np.bool_)) or not isinstance(i, (int, np.integer)) or int(i) < 0
+                        for i in atoms
+                    )
+                ):
+                    raise ValueError("invalid tensor workflow morse_pair atoms")
+                self.atom_a, self.atom_b = int(atoms[0]), int(atoms[1])
+                self.depth = float(_snapshot_builtin_array(provider.depth, "morse_pair depth", shape=()))
+                self.alpha = float(_snapshot_builtin_array(provider.alpha, "morse_pair alpha", shape=()))
+                self.equilibrium = float(
+                    _snapshot_builtin_array(provider.equilibrium, "morse_pair equilibrium", shape=())
+                )
+                if min(self.depth, self.alpha, self.equilibrium) <= 0.0:
+                    raise ValueError("invalid tensor workflow morse_pair parameters")
+
+            def forward(self, q):
+                if max(self.atom_a, self.atom_b) >= q.shape[1]:
+                    raise ValueError("morse_pair atom index out of range")
+                d = q[:, self.atom_a] - q[:, self.atom_b]
+                r = torch.linalg.norm(d, dim=1)
+                valid = r > 1e-14
+                safe_r = torch.where(valid, r, torch.ones_like(r))
+                exp_term = torch.exp(-self.alpha * (safe_r - self.equilibrium))
+                one_minus_e = 1.0 - exp_term
+                v = self.depth * (one_minus_e * one_minus_e)
+                dv = 2.0 * self.depth * self.alpha * exp_term * one_minus_e
+                fa = -dv[:, None] * d / safe_r[:, None]
+                nan_v = torch.full_like(v, float("nan"))
+                v = torch.where(valid, v, nan_v)
+                fa = torch.where(valid[:, None], fa, torch.full_like(fa, float("nan")))
+                f = torch.zeros_like(q)
+                f[:, self.atom_a] = fa
+                f[:, self.atom_b] = -fa
+                return v, f
+
+        return _MorsePairTorchModule().to(device=target_device, dtype=target_dtype).eval()
 
 
 class DoubleWellPotential(_BuiltinPotential):
@@ -341,6 +534,51 @@ class DoubleWellPotential(_BuiltinPotential):
         _ensure_builtin_finite(e, f)
         return _fast_pes_result(e, f)
 
+    def as_torch_module(self, dtype=None, device="cpu"):
+        import torch
+
+        target_dtype, target_device = _builtin_torch_target(torch, dtype, device)
+        provider = self
+
+        class _DoubleWellTorchModule(torch.nn.Module):
+            metadata = {"batch_independent": True, "analytic_forces": True}
+
+            def __init__(self):
+                super().__init__()
+                self.height = float(_snapshot_builtin_array(provider.height, "double_well height", shape=()))
+                self.width = float(_snapshot_builtin_array(provider.width, "double_well width", shape=()))
+                self.confinement = float(
+                    _snapshot_builtin_array(provider.confinement, "double_well confinement", shape=(), nonnegative=True)
+                )
+                atom, axis = provider.atom, provider.axis
+                if (
+                    isinstance(atom, (bool, np.bool_))
+                    or not isinstance(atom, (int, np.integer))
+                    or int(atom) < 0
+                    or isinstance(axis, (bool, np.bool_))
+                    or not isinstance(axis, (int, np.integer))
+                    or int(axis) not in (0, 1, 2)
+                    or self.height <= 0.0
+                    or self.width <= 0.0
+                ):
+                    raise ValueError("invalid tensor workflow double_well parameters")
+                self.atom = int(atom)
+                self.axis = int(axis)
+
+            def forward(self, q):
+                if self.atom >= q.shape[1]:
+                    raise ValueError("double_well atom index out of range")
+                qa = q[:, self.atom, self.axis]
+                y = qa / self.width
+                y2m1 = y * y - 1.0
+                v = self.height * (y2m1 * y2m1)
+                f = -self.confinement * q
+                vv = 0.5 * self.confinement * (q.square().sum(dim=(1, 2)) - qa * qa)
+                f[:, self.atom, self.axis] = -4.0 * self.height * y * y2m1 / self.width
+                return v + vv, f
+
+        return _DoubleWellTorchModule().to(device=target_device, dtype=target_dtype).eval()
+
 
 # Capture at provider-module import, before any optional batch dispatcher is
 # loaded. Class-level scientific overrides must not acquire an implicit promise
@@ -349,3 +587,64 @@ _BUILTIN_EVALUATE = {kind: kind.evaluate for kind in (
     FreePotential, HarmonicPotential, MorsePairPotential,
     DoubleWellPotential, PeriodicCosinePotential,
 )}
+
+BUILTIN_EVALUATE = _BUILTIN_EVALUATE
+for _cls, _eval_fn in _BUILTIN_EVALUATE.items():
+    register_self_validating_potential(_cls, _eval_fn)
+
+
+def _builtin_params_free(potential, natoms):
+    return "free", {}
+
+
+def _builtin_params_harmonic(potential, natoms):
+    parameters = {}
+    for name in ("k", "center"):
+        value = np.asarray(getattr(potential, name))
+        if value.ndim > 2:
+            from .native import native_unavailable_error
+            raise native_unavailable_error("native harmonic parameters cannot depend on the frame axis")
+        parameters[name] = np.broadcast_to(value, (natoms, 3)).ravel().tolist()
+    return "harmonic", parameters
+
+
+def _builtin_params_morse(potential, natoms):
+    return "morse_pair", {
+        "atoms": np.asarray(potential.atoms).tolist(), "depth": potential.depth,
+        "alpha": potential.alpha, "equilibrium": potential.equilibrium,
+    }
+
+
+def _builtin_params_double_well(potential, natoms):
+    return "double_well", {
+        name: getattr(potential, name)
+        for name in ("height", "width", "atom", "axis", "confinement")
+    }
+
+
+def _builtin_params_periodic_cosine(potential, natoms):
+    return "periodic_cosine", {
+        "inverse": np.asarray(potential.inverse).ravel().tolist(),
+        "height": np.asarray(potential.height).tolist(),
+        "repeats": np.asarray(potential.repeats).tolist(),
+        "perpendicular": np.asarray(potential.perpendicular).ravel().tolist(),
+        "atoms": None if potential.atoms is None else np.asarray(potential.atoms).tolist(),
+        "confinement": potential.confinement,
+    }
+
+
+from .native import register_builtin_adapter as _register_builtin_adapter
+for _cls, _pfn, _is_harm in (
+    (FreePotential, _builtin_params_free, False),
+    (HarmonicPotential, _builtin_params_harmonic, True),
+    (MorsePairPotential, _builtin_params_morse, False),
+    (DoubleWellPotential, _builtin_params_double_well, False),
+    (PeriodicCosinePotential, _builtin_params_periodic_cosine, False),
+):
+    _register_builtin_adapter(
+        _cls,
+        evaluate_fn=_BUILTIN_EVALUATE[_cls],
+        native_binding_fn=_BUILTIN_NATIVE_BINDING,
+        parameters_fn=_pfn,
+        is_harmonic=_is_harm,
+    )

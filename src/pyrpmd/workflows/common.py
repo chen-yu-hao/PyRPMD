@@ -10,14 +10,12 @@ import hashlib
 import json
 from collections.abc import Mapping
 
-import numpy as np
 
-from ..checkpoint import atomic_savez
-from ..cv import make_cvs
-from ..io import fingerprint as _stream_fingerprint
-from ..io import report_jsonable as jsonable, write_report_json as write_json
-from ..validation import checked_integer
-from ..units import DIMS, unit_factor
+from ..core.checkpoint import atomic_savez
+from ..cv.cv import make_cvs
+from ..core.io import fingerprint as _stream_fingerprint, report_jsonable as jsonable, write_report_json as write_json
+from ..core.validation import checked_integer
+from ..core.units import DIMS, unit_factor
 def _legacy_fingerprint(config, system, extras):
     return _stream_fingerprint(config, system, extras)
 
@@ -33,31 +31,12 @@ def _dimension(unit):
         "hartree": DIMS["energy"],
         "dimensionless": DIMS["dimensionless"],
     }[unit]
-FES_DIMENSIONS = {"umbrella": (1, 2, 3), "metadynamics": (1, 2, 3), "opes": (1, 2),
-                  "abf": (1, 2), "eabf": (1, 2), "steered": (1, 2), "ves": (1, 2)}
-
-
-def fes_method(config):
-    """Return the scientific method, including the two historical task aliases."""
-    task = config.get("task", "fes")
-    table = config.get("fes", {})
-    if not isinstance(table, Mapping):
-        raise ValueError("fes must be a table")
-    default = task if task in ("metadynamics", "opes") else "umbrella"
-    if "task" not in config and "method" not in table:
-        # Direct Python workflows historically did not require a task key.
-        # Their selected bias table still identifies the physical algorithm.
-        selected = [name for name in FES_DIMENSIONS if name in config]
-        if len(selected) > 1:
-            raise ValueError("FES configuration must select exactly one method")
-        if selected:
-            default = selected[0]
-    method = table.get("method", default)
-    if not isinstance(method, str) or method not in FES_DIMENSIONS:
-        raise ValueError("fes.method must be one of " + ", ".join(FES_DIMENSIONS))
-    if task in ("metadynamics", "opes") and method != task:
-        raise ValueError(f"task='{task}' conflicts with fes.method='{method}'")
-    return method
+from ..core.dynamics_options import (  # noqa: F401
+    FES_DIMENSIONS,
+    fes_method,
+    legacy_metadynamics_sampling,
+    middle_sampling_method,
+)
 
 
 def _selected_metadynamics_pile_map(config, method):
@@ -67,8 +46,6 @@ def _selected_metadynamics_pile_map(config, method):
     if (method != "metadynamics" or sampling.get("thermostat") != "pile-l"
             or selected not in ("bcocb", "baoab")):
         return False
-    from .sampling import legacy_metadynamics_sampling, middle_sampling_method
-
     scheme = config.get("dynamics", {}).get("integrator", "cayley-bcb")
     return (legacy_metadynamics_sampling(sampling)
             and selected != middle_sampling_method(scheme))
@@ -150,12 +127,17 @@ def resolve_cvs(config, system, method, *, specs=None, names=None):
         for name in names
     ]
     scales = []
-    for spec, component in zip(selected, cv.cvs):
+    for spec, component in zip(selected, cv.cvs, strict=False):
         units = spec.get("unit", spec.get("units", component.units)) if isinstance(spec, Mapping) else component.units
         if isinstance(units, str):
             units = [units] * component.dimension
         if len(units) != component.dimension:
             raise ValueError("CV input units dimension mismatch")
         scales.extend(1.0 if unit == "dimensionless" else unit_factor(unit, _dimension(canonical))
-                      for unit, canonical in zip(units, component.units))
+                      for unit, canonical in zip(units, component.units, strict=False))
     return cv, selected, scales
+
+__all__ = [
+    "atomic_savez", "checked_integer", "jsonable", "write_json",
+    "resolve_cvs", "_atomic_npz", "_fingerprint", "_dimension", "fingerprint_matches",
+]

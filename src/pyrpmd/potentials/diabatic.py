@@ -8,7 +8,7 @@ from .python import unit_factors
 
 
 def _extract_diabatic_pair(raw):
-    from ..nonadiabatic import DiabaticResult
+    from .nonadiabatic_types import DiabaticResult
 
     if isinstance(raw, DiabaticResult):
         return raw.matrix, raw.gradients, raw.status, raw.messages
@@ -22,7 +22,7 @@ def _extract_diabatic_pair(raw):
 
 
 def _as_single_frame(raw, natoms):
-    from ..nonadiabatic import DiabaticResult
+    from .nonadiabatic_types import DiabaticResult
 
     matrix, gradients, status, messages = _extract_diabatic_pair(raw)
     m = np.asarray(matrix)
@@ -93,7 +93,7 @@ class DiabaticPythonPotential(Potential):
             self.metadata["trajectory_batch_safe"] = batch_safe
 
     def _eval_unbatched(self, q_scaled, shape):
-        from ..nonadiabatic import DiabaticResult, validate_diabatic_result
+        from .nonadiabatic_types import DiabaticResult, validate_diabatic_result
 
         b, natoms, _ = shape
         matrices = []
@@ -106,7 +106,7 @@ class DiabaticPythonPotential(Potential):
         return DiabaticResult(np.stack(matrices, axis=0), np.stack(gradients, axis=0))
 
     def _raw_evaluate(self, q_scaled, shape):
-        from ..nonadiabatic import DiabaticResult, validate_diabatic_result
+        from .nonadiabatic_types import DiabaticResult, validate_diabatic_result
 
         if self._batched is True:
             return validate_diabatic_result(self.fn(q_scaled), shape)
@@ -121,7 +121,7 @@ class DiabaticPythonPotential(Potential):
             try:
                 result = self._eval_unbatched(q_scaled, shape)
             except Exception:
-                raise batched_err
+                raise batched_err from None
             self._batched = False
             return result
         if m_arr.ndim == 2 and shape[0] == 1:
@@ -143,7 +143,7 @@ class DiabaticPythonPotential(Potential):
         return result
 
     def evaluate(self, q):
-        from ..nonadiabatic import DiabaticResult
+        from .nonadiabatic_types import DiabaticResult
 
         q = coordinates(q)
         q_scaled = q / self.length_factor
@@ -177,7 +177,7 @@ def as_diabatic_potential(potential, *, units=None, derivative="gradient",
 
 def check_diabatic_potential(potential, q, nstates, epsilon=1e-5):
     """Compare every matrix-element gradient against central finite differences."""
-    from ..nonadiabatic import validate_diabatic_result
+    from .nonadiabatic_types import validate_diabatic_result
 
     potential = as_diabatic_potential(potential)
     q = coordinates(q)

@@ -141,8 +141,8 @@ def run_case(nmodes, intervals=(8, 16, 32, 64), *, energy_scale=1e-3,
 def _provenance():
     root = Path(__file__).resolve().parents[2]
     relative_sources = (
-        "src/pyrpmd/golden_rule.py", "src/pyrpmd/golden_rule_adapters.py",
-        "src/pyrpmd/golden_rule_partition.py", "src/pyrpmd/workflows/golden_rule.py",
+        "src/pyrpmd/nonadiabatic/golden_rule.py", "src/pyrpmd/nonadiabatic/golden_rule_adapters.py",
+        "src/pyrpmd/nonadiabatic/golden_rule_partition.py", "src/pyrpmd/workflows/golden_rule.py",
         "src/pyrpmd/workflows/instanton.py", "examples/instanton/validate_golden_rule.py",
         "examples/instanton/golden_rule_reference.py",
     )

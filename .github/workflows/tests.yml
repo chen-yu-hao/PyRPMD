@@ -2,15 +2,29 @@ name: PyRPMD tests
 on:
   push:
   pull_request:
+    paths-ignore: ['docs/**', '*.md', 'CITATION.cff', 'LICENSE']
   workflow_dispatch:
 permissions:
   contents: read
 concurrency:
-  group: pyrpmd-tests-${{ github.head_ref || github.ref_name }}
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install ruff
+      - run: ruff check src tests
   cpu:
-    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
@@ -19,14 +33,16 @@ jobs:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ matrix.python }}
       - run: sudo apt-get update && sudo apt-get install -y libopenmpi-dev openmpi-bin
       - run: python -m pip install -e '.[test,ase,mpi]'
       - run: pyrpmd info
-      - run: python -m pytest -q -m "not campaign"
+      - run: python -m pytest -n auto -q -m "not campaign"
       # Use the public CLI modifier: the old OMPI_MCA_rmaps_base_oversubscribe
       # environment variable does not configure the Open MPI 5 PRRTE launcher.
       - run: mpiexec --map-by :OVERSUBSCRIBE -n 4 python tests/mpi_integration.py
@@ -43,23 +59,25 @@ jobs:
         run: mpiexec --map-by :OVERSUBSCRIBE -n 3 python tests/mpi_materials_batch_integration.py "$RUNNER_TEMP/pyrpmd-mpi-materials-batch-dynamic" --scheduling dynamic
       - run: mpiexec --map-by :OVERSUBSCRIBE -n 4 python tests/mpi_surface_smoke.py "$RUNNER_TEMP/pyrpmd-mpi-surface"
       - run: mpiexec --map-by :OVERSUBSCRIBE -n 4 python tests/mpi_surface_extensions_smoke.py "$RUNNER_TEMP/pyrpmd-mpi-surface-extensions"
-      - run: python -m pip install build && python -m build
   torch-cpu:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[test]'
-      - run: python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install 'torch>=2.4,<2.15' --index-url https://download.pytorch.org/whl/cpu
       - run: sudo apt-get update && sudo apt-get install -y libfftw3-double3
       - run: python -m pytest -q tests/test_potentials.py tests/test_torch_periodic.py tests/test_electronic_backends.py tests/test_batched_nonadiabatic.py tests/test_spin_mapping.py tests/test_advanced_cv.py tests/test_tier2_spectroscopy.py tests/test_ml_lifecycle.py tests/test_spectroscopy_workflow.py tests/test_torch_backend.py tests/test_torch_paper_validation.py tests/test_torch_observable_validation.py tests/test_torch_bcocb.py tests/test_rpmdrate_normal_modes.py tests/test_bcocb_mts.py tests/test_mixed_sampling.py tests/test_mixed_workflows.py tests/test_audit_potentials_ux.py tests/test_audit_rates_perf.py tests/test_audit_materials_spec_perf.py tests/test_audit_nonadiabatic_perf_ux.py
       - run: python benchmarks/nonadiabatic/electronic_backends.py --backends numpy native torch --torch-device cpu --output "$RUNNER_TEMP/electronic-backends-torch-cpu.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: electronic-backends-torch-cpu
           path: ${{ runner.temp }}/electronic-backends-torch-cpu.json
@@ -77,7 +95,7 @@ jobs:
           roots = list((destination / "unpacked").iterdir())
           assert len(roots) == 1, roots
           root = roots[0]
-          subprocess.run([sys.executable, "setup.py", "build_ext", "--inplace"],
+          subprocess.run([sys.executable, "-m", "pip", "install", "--no-build-isolation", "--no-deps", "-e", "."],
                          cwd=root, check=True)
           tests = ["tests/test_torch_backend.py", "tests/test_torch_paper_validation.py",
                    "tests/test_torch_observable_validation.py", "tests/test_torch_bcocb.py",
@@ -87,13 +105,16 @@ jobs:
                          env={**os.environ, "PYTHONPATH": str(root / "src")}, check=True)
           PY
   molecular-dpem:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: sudo apt-get update && sudo apt-get install -y gfortran
@@ -108,7 +129,7 @@ jobs:
             pyrpmd validate "$input" --check-pes
             pyrpmd run "$input" --output "$RUNNER_TEMP/extensions/$(basename "$input" .inp)"
           done
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: molecular-nonadiabatic-reference
           path: |
@@ -116,15 +137,17 @@ jobs:
             ${{ runner.temp }}/nah2-nrpmd/results/summary.json
             ${{ runner.temp }}/nah2-rpsh/results/summary.json
   auto-rate:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
       MPLBACKEND: Agg
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[test,plots]'
@@ -144,14 +167,16 @@ jobs:
           tests/test_pes_engine_fixes.py
           tests/test_rate_support_fixes.py
   electronic-structure:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[test,ase,tblite,pyscf]'
@@ -164,12 +189,14 @@ jobs:
       OMP_NUM_THREADS: '1'
       OPENBLAS_NUM_THREADS: '1'
     steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[test]'
-      - run: python -m pytest -q -m "not campaign"
+      - run: python -m pytest -n auto -q -m "not campaign"
   library-windows:
     runs-on: windows-2022
     timeout-minutes: 60
@@ -180,9 +207,11 @@ jobs:
       # Keep checked-in scientific fixtures and source hashes byte-identical.
       - name: Preserve repository line endings
         run: git config --global core.autocrlf false
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: '3.12'
       - run: python -m pip install -e '.[test]'
-      - run: python -m pytest -q -m "not campaign"
+      - run: python -m pytest -n auto -q -m "not campaign"

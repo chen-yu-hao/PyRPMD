@@ -1,5 +1,4 @@
 """Independent checks of the finite-P surface-flux child estimator."""
-import json
 
 import numpy as np
 import pytest

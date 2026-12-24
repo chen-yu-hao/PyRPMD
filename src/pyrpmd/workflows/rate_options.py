@@ -5,11 +5,11 @@ from __future__ import annotations
 import numpy as np
 from collections.abc import Mapping
 
-from ..input import rate_pmf_options
+from ..config.input import rate_pmf_options
 from ..parallel import execution_plan
-from ..propagation import loop_options
-from ..units import time_steps
-from ..validation import checked_integer
+from ..engine.propagation import loop_options
+from ..core.units import time_steps
+from ..core.validation import checked_integer
 
 
 def _pmf_method(config):
@@ -150,3 +150,10 @@ def _recrossing_options(config):
     ):
         raise ValueError("invalid recrossing burn-in/plateau options")
     return values
+
+
+pmf_method = _pmf_method
+recrossing_spec = _recrossing_spec
+parent_thermostat = _parent_thermostat
+recrossing_dynamics = _recrossing_dynamics
+recrossing_options = _recrossing_options

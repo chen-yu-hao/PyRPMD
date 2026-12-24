@@ -155,7 +155,7 @@ def _interrupt_after_commit(config, system, output, monkeypatch, step=20):
 def test_partial_propagation_restart_only_validates_the_existing_prefix(tmp_path, monkeypatch):
     from pyrpmd.workflows import materials
     config, system = _case()
-    saved = _interrupt_after_commit(config, system, tmp_path, monkeypatch)
+    _interrupt_after_commit(config, system, tmp_path, monkeypatch)
     reads = _count_reads(monkeypatch)
 
     def unexpected(*args, **kwargs):

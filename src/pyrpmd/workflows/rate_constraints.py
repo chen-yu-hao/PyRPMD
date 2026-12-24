@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..cv import RPMDrateCoordinate
+from ..cv.cv import RPMDrateCoordinate
 
 
 def rate_coordinate(config, system):
     if config.get("task") == "surface_rate":
-        from .surface import surface_definition
+        from ._surface_def import surface_definition
 
         return surface_definition(config, system)["coordinate"]
     reaction = config["reaction"]

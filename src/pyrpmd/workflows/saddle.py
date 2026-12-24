@@ -92,7 +92,7 @@ def refine_transition_state(
     """
     # Keep the numerical PES contract in one place and avoid an import cycle
     # when prepare_rate dispatches to this optimizer.
-    from .prepare import _potential_values, numerical_hessian
+    from ._pes_helpers import _potential_values, numerical_hessian
 
     q = _geometry(geometry, "TS geometry")
     if (

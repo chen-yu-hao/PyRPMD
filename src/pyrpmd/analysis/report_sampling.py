@@ -13,10 +13,10 @@ import re
 
 import numpy as np
 
-from ..constants import AU_TIME_FS
-from ..units import DIMS, parse_quantity, unit_factor
+from ..core.constants import AU_TIME_FS
+from ..core.units import DIMS, parse_quantity, unit_factor
 from .diagnostics import correlated_mean_diagnostics
-from .reporting import _finding, _guard, _json, _line, _npz, _skip, _source, _table
+from .report_helpers import _finding, _guard, _json, _line, _npz, _skip, _source, _table
 
 
 def _sample_array(value, dimension):
@@ -187,7 +187,7 @@ def _canonical_metadata(config, summary, dimension):
         declared.extend(unit if isinstance(unit, (list, tuple)) else [unit] * width)
     if len(declared) != dimension:
         declared = units
-    scales = [1.0 if unit == "dimensionless" else unit_factor(unit, dim) for unit, dim in zip(declared, dims)]
+    scales = [1.0 if unit == "dimensionless" else unit_factor(unit, dim) for unit, dim in zip(declared, dims, strict=False)]
 
     def component(value, j, atomic=False):
         # Quantity pairs, like strings, already carry their own unit. Only
@@ -245,7 +245,7 @@ def _canonical_metadata(config, summary, dimension):
     stiffness = np.empty(matrix.shape)
     for i in range(dimension):
         for j in range(dimension):
-            dim = tuple(e - a - b for e, a, b in zip(DIMS["energy"], dims[i], dims[j]))
+            dim = tuple(e - a - b for e, a, b in zip(DIMS["energy"], dims[i], dims[j], strict=False))
             stiffness[i, j] = parse_quantity(matrix[i, j], dim)
     return centers, stiffness
 
@@ -323,7 +323,7 @@ def _hdf5_streams(run, path, dimension, summary):
 
 
 def _checkpoint_chunk_directory(run, checkpoint):
-    from .._archive_paths import archive_path_mapping
+    from ..core.archive_paths import archive_path_mapping
 
     generation = run.get("_rate_generation")
     if generation is None:
@@ -455,7 +455,7 @@ def _umbrella_streams(run, path, summary, dimension):
                 run, saved, sampling=planned["sampling"] if planned is not None else None,
             )
             if "sample_stream" in saved:
-                from ..workflows.fes import read_fes_sample_history
+                from ..core.trajectory import read_fes_sample_history
 
                 history = read_fes_sample_history(
                     saved, dimension=dimension, expected_samples=expected_samples,
@@ -538,7 +538,7 @@ def _traces(run, streams, axes, prefix, *, biased=False):
         # Mixed clock availability must not combine fs and indices on one axis.
         common_clock = len({clock[1] for clock in clocks}) == 1
         xlabel = clocks[0][1] if common_clock else "Saved sample index"
-        for stream, clock in zip(chosen, clocks):
+        for stream, clock in zip(chosen, clocks, strict=False):
             values = stream["samples"][:, j] * factor
             x = clock[0] if common_clock else np.arange(1, len(values) + 1)
             name = (f"walker {stream['replica']}" if stream.get("shared_walker") else
@@ -619,7 +619,7 @@ def _umbrella_diagnostics(run, streams, axes, energy_unit, prefix):
             lower, upper = lower - max(abs(lower) * .01, 1e-6), upper + max(abs(upper) * .01, 1e-6)
         edges = np.linspace(lower, upper, 49)
         histograms = [{"label": f"Window {window}", "x": (edges[:-1] + edges[1:]) * .5,
-                       "y": np.histogram(values, bins=edges, density=True)[0]} for window, values in zip(chosen, distributions)]
+                       "y": np.histogram(values, bins=edges, density=True)[0]} for window, values in zip(chosen, distributions, strict=False)]
         _line(run, f"{prefix}-distributions-{j+1}", f"{run['label']}: CV {j+1} umbrella distributions", label,
               f"Probability density ({unit}^-1)", histograms,
               choice + " Marginal overlap alone does not establish joint overlap; use the saved MBAR overlap matrix. Histogram bins are for display only and do not recompute the PMF.")
@@ -654,7 +654,7 @@ def _metadynamics(run, path, axes, energy_unit, prefix):
             # Commit this replica only after every required column is valid.
             # A skipped HILLS file must not leave a partial height curve behind.
             for label, selected in groups:
-                for target, values in zip((heights, biases), energies):
+                for target, values in zip((heights, biases), energies, strict=False):
                     target.append({"label": label, "x": time[selected], "y": values[selected]})
         _guard(run, str(file.relative_to(path)), read)
     caption = "Saved deposited hill history. This is biased sampling time, not reaction time; decreasing hill heights do not establish a converged FES or a kinetic rate."
@@ -786,7 +786,7 @@ def _adaptive(run, path, prefix):
                     "coverage_fraction": fraction if np.isfinite(fraction) else None,
                     "coverage_target": target if np.isfinite(target) else None}
                    for index, count, overlap, ess, step, fraction, target
-                   in zip(x, windows, overlaps, minimum_ess, steps, coverage, targets)],
+                   in zip(x, windows, overlaps, minimum_ess, steps, coverage, targets, strict=False)],
         "scope": "discarded_adaptation_pilots",
     }
 

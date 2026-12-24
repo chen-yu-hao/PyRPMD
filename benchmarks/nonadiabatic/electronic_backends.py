@@ -257,9 +257,9 @@ def _code_identity(args):
     """Pin the loaded checkout and compiled extension, not just version 0.x."""
     root = Path(__file__).resolve().parents[2]
     paths = ["benchmarks/nonadiabatic/electronic_backends.py", "native/electronic.cpp",
-             "src/pyrpmd/electronic_backends.py", "src/pyrpmd/batched_nonadiabatic.py",
-             "src/pyrpmd/nonadiabatic.py", "src/pyrpmd/nonadiabatic_ensemble.py",
-             "src/pyrpmd/dynamics.py",
+             "src/pyrpmd/nonadiabatic/electronic_backends.py", "src/pyrpmd/nonadiabatic/batched_nonadiabatic.py",
+             "src/pyrpmd/nonadiabatic/nonadiabatic.py", "src/pyrpmd/nonadiabatic/nonadiabatic_ensemble.py",
+             "src/pyrpmd/engine/dynamics.py",
              "src/pyrpmd/potentials/nonadiabatic_models.py", "src/pyrpmd/potentials/nah2_leps.py"]
     sources = {name: hashlib.sha256((root/name).read_bytes()).hexdigest() for name in paths}
     binaries = {}

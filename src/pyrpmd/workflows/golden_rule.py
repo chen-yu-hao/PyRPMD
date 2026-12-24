@@ -13,15 +13,14 @@ import math
 
 import numpy as np
 
-from ..constants import KB_AU
-from ..golden_rule_partition import harmonic_segment_log_partition
-from ..instanton import InstantonError, _mask_and_masses
-from ..io import fingerprint_payload, write_json
-from ..low_temperature import HarmonicState, _compatible
+from ..core.constants import KB_AU
+from ..nonadiabatic.golden_rule_partition import harmonic_segment_log_partition
+from ..engine.instanton import InstantonError, mask_and_masses as _mask_and_masses
+from ..core.io import fingerprint_payload, write_json
+from ..engine.low_temperature import HarmonicState, harmonic_compatible as _compatible
 from ..potentials.base import coordinates
-from ..validation import finite_positive, finite_real, positive_integer
-from .instanton import (_convergence, _mapping, _options, _portable,
-                        _provider_identity)
+from ..core.validation import finite_positive, finite_real, positive_integer
+from ._instanton_common import (_convergence, _mapping, _options, _portable, _provider_identity)
 
 
 _SCHEMA = "PyRPMD.golden-rule-instanton-workflow.v1"
@@ -65,7 +64,7 @@ def _interval_levels(values):
             raise ValueError("each golden-rule segment needs at least two intervals")
         levels.append(pair)
     if len(levels) < 3 or any(b[0] <= a[0] or b[1] <= a[1]
-                              for a, b in zip(levels[:-1], levels[1:])):
+                              for a, b in zip(levels[:-1], levels[1:], strict=False)):
         raise ValueError("golden-rule bead_counts needs at least three pairs increasing strictly on both surfaces")
     return levels
 
@@ -208,7 +207,7 @@ def run_golden_rule_study(potential, masses, initial_path, *, bead_counts,
     states; its physical normalization and energy origin remain the caller's
     responsibility. Every choice is recorded in the scientific identity.
     """
-    from ..golden_rule import golden_rule_rate, optimize_golden_rule_instanton
+    from ..nonadiabatic.golden_rule import golden_rule_rate, optimize_golden_rule_instanton
 
     if not isinstance(potential, (tuple, list)) or len(potential) != 2:
         raise ValueError("golden-rule potential must contain exactly two energy/force providers")
@@ -240,7 +239,7 @@ def run_golden_rule_study(potential, masses, initial_path, *, bead_counts,
     if tolerance >= 1:
         raise ValueError("convergence_relative_tolerance must be smaller than one")
     declarations = surface_identities(potential_identity)
-    providers = [_provider_identity(pes, declaration) for pes, declaration in zip(potential, declarations)]
+    providers = [_provider_identity(pes, declaration) for pes, declaration in zip(potential, declarations, strict=False)]
     numerical, kinetic, declared, partition_mode = _resolve_options(
         golden_rule_options, optimize_golden_rule_instanton, golden_rule_rate)
     missing = object()

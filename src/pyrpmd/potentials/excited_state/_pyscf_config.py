@@ -131,7 +131,7 @@ class _PySCFConfigurationMixin:
         from pyscf import gto
 
         return gto.M(
-            atom=[(symbol, tuple(vector)) for symbol, vector in zip(self.symbols, geometry)],
+            atom=[(symbol, tuple(vector)) for symbol, vector in zip(self.symbols, geometry, strict=False)],
             unit="Bohr",
             basis=copy.deepcopy(self._resolved_basis),
             ecp=None if self._resolved_ecp is None else copy.deepcopy(self._resolved_ecp),

@@ -12,18 +12,17 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 import copy
 import json
-import math
 import platform
 from pathlib import Path
 import re
 
 import numpy as np
 
-from ..checkpoint import CheckpointError, atomic_savez, load_checkpoint
-from ..io import referenced_files
+from ..core.checkpoint import CheckpointError, atomic_savez, load_checkpoint
+from ..core.io import referenced_files
 from ..parallel import root_call
-from ..propagation import loop_options
-from ..trajectory import TrajectoryStream, _descriptor, _walk_reverse
+from ..engine.propagation import loop_options
+from ..core.trajectory import TrajectoryStream, descriptor as trajectory_descriptor, walk_reverse
 from .common import _fingerprint, checked_integer, write_json
 
 
@@ -85,8 +84,10 @@ def resolve_torch_materials(config, system):
     if hasattr(potential, "get"):
         provider = potential.get("provider", potential.get("type", "builtin"))
     else:
+        from ..core.provenance import LIVE_POTENTIAL_PROVIDER
+
         meta = getattr(potential, "metadata", {}) or {}
-        provider = meta.get("provider", "live_python") if isinstance(meta, Mapping) else "live_python"
+        provider = meta.get("provider", LIVE_POTENTIAL_PROVIDER) if isinstance(meta, Mapping) else LIVE_POTENTIAL_PROVIDER
     from ..potentials.torch_workflow import TENSOR_WORKFLOW_BRIDGE_PROVIDERS
 
     analytic = ("free", "harmonic", "periodic_cosine")
@@ -98,22 +99,20 @@ def resolve_torch_materials(config, system):
             raise ValueError("Torch materials builtin potential must be free, harmonic or periodic_cosine")
     elif provider not in (*analytic, *bridges):
         raise ValueError("Torch materials require a supported analytic, Torch or explicit batched tensor potential")
-    inferred_device = _inferred_potential_device(potential)
-    if isinstance(inferred_device, str) and inferred_device.strip().lower() == "auto":
-        try:
-            import torch as _torch
+    def _resolve_auto_device(value):
+        if isinstance(value, str) and value.strip().lower() == "auto":
+            try:
+                import torch as _torch
 
-            inferred_device = "cuda" if _torch.cuda.is_available() else "cpu"
-        except ImportError:
-            inferred_device = "cpu"
-    device = sampling.get("device", inferred_device if inferred_device is not None else "cpu")
-    if isinstance(device, str) and device.strip().lower() == "auto":
-        try:
-            import torch as _torch
+                return "cuda" if _torch.cuda.is_available() else "cpu"
+            except ImportError:
+                return "cpu"
+        return value
 
-            device = "cuda" if _torch.cuda.is_available() else "cpu"
-        except ImportError:
-            device = "cpu"
+    inferred_device = _resolve_auto_device(_inferred_potential_device(potential))
+    device = _resolve_auto_device(
+        sampling.get("device", inferred_device if inferred_device is not None else "cpu")
+    )
     if not isinstance(device, str) or not _DEVICE.fullmatch(device):
         raise ValueError("sampling.device must be cpu, cuda or cuda:<index>")
     if provider in ("cabi", "native") and device == "cpu":
@@ -138,7 +137,7 @@ def resolve_torch_materials(config, system):
     # Reuse the mature schedule, transport-selection and analysis validation.
     # This local copy only selects compatible validation controls; it never
     # changes the engine or re-enters dispatch. Scientific identity is untouched.
-    from ..input import _copy_job_data
+    from ..config.input import copy_job_data as _copy_job_data
 
     legacy = _copy_job_data(config)
     legacy.setdefault("dynamics", {})["integrator"] = "cayley-bcb"
@@ -156,7 +155,7 @@ def _path(output):
 
 
 def _identity(config, system):
-    from ..input import _copy_job_data
+    from ..config.input import copy_job_data as _copy_job_data
 
     physics = _copy_job_data(config)
     physics.pop("diffusion", None)  # All atom centroids are already recorded.
@@ -266,7 +265,7 @@ def _read_batch(config, system, output, options=None, *, analysis=False,
 
         def checked_chunks(replica, descriptor):
             seen = 0
-            for _, metadata, chunk in _walk_reverse(_stream_directory(output, replica), descriptor):
+            for _, metadata, chunk in walk_reverse(_stream_directory(output, replica), descriptor):
                 expected = (options["neq"] + np.arange(metadata["start"], metadata["stop"],
                                                      dtype=np.int64) * options["interval"])
                 if not np.array_equal(chunk["sample_steps"], expected):
@@ -277,7 +276,7 @@ def _read_batch(config, system, output, options=None, *, analysis=False,
                 raise CheckpointError("Torch materials trajectory prefix is incomplete")
 
         for replica, descriptor in enumerate(trajectories):
-            descriptor = _descriptor(descriptor)
+            descriptor = trajectory_descriptor(descriptor)
             if descriptor["schema"] != schema or descriptor["frames"] != count:
                 raise CheckpointError("Torch materials trajectory schema/phase count mismatch")
             chunks = checked_chunks(replica, descriptor)
@@ -326,443 +325,24 @@ def _runtime(device, options):
     return result
 
 
-class _FP32Result:
-    __slots__ = ("energy", "forces", "virial")
-
-    def __init__(self, energy, forces, virial=None):
-        self.energy = energy
-        self.forces = forces
-        self.virial = virial
-
-
-def _check_fp32_independent(metadata):
-    if not isinstance(metadata, Mapping):
-        raise ValueError("tensor workflow provider metadata must be a mapping")
-    capabilities = metadata.get("capabilities", {})
-    if not isinstance(capabilities, Mapping):
-        raise ValueError("tensor workflow provider capabilities must be a mapping")
-    if (metadata.get("batch_independent") is not True
-            or metadata.get("trajectory_batch_safe") is False
-            or any(metadata.get(key) for key in (
-                "stateful", "history_dependent", "time_dependent",
-                "coupled_frames", "ring_polymer_coupled"))
-            or any(capabilities.get(key) for key in (
-                "stateful", "history_dependent", "time_dependent"))):
-        raise ValueError("tensor workflow requires an explicitly batch-independent, stateless provider")
-
-
-class _FP32WorkflowPES:
-    """Self-contained float32 tensor PES adapter for opt-in sampling.dtype='float32'."""
-
-    slow = ()
-
-    def __init__(self, provider, device):
-        import torch
-        from ..potentials.base import BackendUnavailableError
-        from ..potentials.builtin import (
-            DoubleWellPotential, FreePotential, HarmonicPotential, MorsePairPotential,
-            PeriodicCosinePotential, _BUILTIN_EVALUATE,
-        )
-        from ..potentials.optional import TorchPotential
-        from ..potentials.torch_workflow import _TORCH_EVALUATE
-
-        try:
-            requested = torch.device(device)
-            self.device = torch.empty(0, device=requested).device
-        except (TypeError, RuntimeError, AssertionError) as exc:
-            raise BackendUnavailableError(
-                f"requested tensor workflow device {device!r} is unavailable"
-            ) from exc
-        self.dtype = torch.float32
-        self._provider = provider
-        inner = provider.potential if hasattr(provider, "potential") and type(provider).__name__ == "_LivePotentialSpec" else provider
-        self._inner = inner
-        if getattr(inner, "closed", False):
-            raise ValueError("tensor workflow cannot bind a closed provider")
-        self._kind = None
-        kind = type(inner)
-        if kind in (FreePotential, HarmonicPotential, MorsePairPotential, DoubleWellPotential, PeriodicCosinePotential):
-            if "evaluate" in inner.__dict__ or kind.evaluate is not _BUILTIN_EVALUATE[kind]:
-                raise ValueError("overridden built-in evaluator requires an explicit tensor binding")
-            if kind is FreePotential:
-                self._kind = "free"
-            elif kind is HarmonicPotential:
-                self._kind = "harmonic"
-                self._k = torch.as_tensor(np.asarray(inner.k, dtype=np.float32), dtype=torch.float32, device=self.device)
-                self._center = torch.as_tensor(np.asarray(inner.center, dtype=np.float32), dtype=torch.float32, device=self.device)
-            elif kind is MorsePairPotential:
-                self._kind = "morse_pair"
-                self._pair = tuple(int(i) for i in inner.atoms)
-                self._depth = float(inner.depth)
-                self._alpha = float(inner.alpha)
-                self._equilibrium = float(inner.equilibrium)
-            elif kind is DoubleWellPotential:
-                self._kind = "double_well"
-                self._dw_atom = int(inner.atom)
-                self._dw_axis = int(inner.axis)
-                self._dw_height = float(inner.height)
-                self._dw_width = float(inner.width)
-            else:
-                self._kind = "periodic_cosine"
-                self._height = torch.as_tensor(np.asarray(inner.height, dtype=np.float32), dtype=torch.float32, device=self.device)
-                self._inverse = torch.as_tensor(np.asarray(inner.inverse, dtype=np.float32), dtype=torch.float32, device=self.device)
-                self._perpendicular = torch.as_tensor(np.asarray(inner.perpendicular, dtype=np.float32), dtype=torch.float32, device=self.device)
-                self._repeats = torch.as_tensor(np.asarray(inner.repeats, dtype=np.float32), dtype=torch.float32, device=self.device)
-                self._confinement = float(inner.confinement)
-                self._atoms = None if inner.atoms is None else torch.as_tensor(np.asarray(inner.atoms, dtype=np.int64), dtype=torch.long, device=self.device)
-        elif type(inner) is TorchPotential or callable(getattr(inner, "as_torch_pes", None)):
-            _check_fp32_independent(getattr(inner, "metadata", None))
-            if not hasattr(inner, "device"):
-                raise ValueError("a tensor workflow provider must declare its device")
-            p_dev = torch.empty(0, device=torch.device(inner.device)).device
-            if p_dev != self.device:
-                raise ValueError(f"tensor workflow device {self.device} differs from provider device {p_dev}")
-            declaration = inner.metadata.get("execution_device")
-            if declaration is not None and torch.empty(0, device=torch.device(declaration)).device != p_dev:
-                raise ValueError("tensor workflow provider device declaration is inconsistent")
-            if callable(getattr(inner, "as_torch_pes", None)):
-                self._kind = "bridge"
-                try:
-                    self._bridge = inner.as_torch_pes(allow_float32=True)
-                except TypeError:
-                    self._bridge = inner.as_torch_pes()
-                _check_fp32_independent(getattr(self._bridge, "metadata", None))
-                b_dev = torch.empty(0, device=torch.device(self._bridge.device)).device
-                if b_dev != self.device:
-                    raise ValueError(f"tensor provider device {b_dev} differs from requested {self.device}")
-            else:
-                if "evaluate" in inner.__dict__ or type(inner).evaluate is not _TORCH_EVALUATE:
-                    raise ValueError("overridden Torch evaluator requires an explicit tensor binding")
-                if inner.delegate is not None or not isinstance(inner.model, torch.nn.Module):
-                    raise ValueError("tensor workflow requires a module-backed TorchPotential, not a NumPy delegate")
-                self._kind = "torch_potential"
-                try:
-                    model_fp32 = copy.deepcopy(inner.model)
-                    if hasattr(model_fp32, "to"):
-                        model_fp32 = model_fp32.to(device=self.device, dtype=torch.float32)
-                    if hasattr(model_fp32, "eval"):
-                        model_fp32.eval()
-                    if hasattr(model_fp32, "parameters"):
-                        for param in model_fp32.parameters():
-                            param.requires_grad_(False)
-                    self._model = model_fp32
-                    self._model_dtype = torch.float32
-                except Exception:
-                    self._model = inner.model
-                    self._model_dtype = torch.float64
-                self._periodic = bool(getattr(inner, "periodic", False))
-                self._length_factor = float(getattr(inner, "length_factor", 1.0))
-                self._energy_factor = float(getattr(inner, "energy_factor", 1.0))
-                self._cell = (None if inner.cell is None else
-                              torch.as_tensor(inner.cell / self._length_factor, dtype=self._model_dtype, device=self.device))
-                self._pbc = torch.as_tensor(inner.pbc, dtype=torch.bool, device=self.device)
-        else:
-            raise ValueError("sampling.dtype='float32' requires a supported analytic or Torch tensor potential")
-
-    def evaluate_tensor(self, q):
-        import torch
-        if getattr(self._inner, "closed", False):
-            raise ValueError("borrowed tensor workflow provider is closed")
-        batched = q.ndim == 4
-        if batched:
-            batch, beads, atoms, _ = q.shape
-            x = q.reshape(batch * beads, atoms, 3)
-        else:
-            x = q
-        if self._kind == "free":
-            e = x.new_zeros(x.shape[0])
-            f = torch.zeros_like(x)
-        elif self._kind == "harmonic":
-            diff = x - self._center
-            e = 0.5 * (self._k * diff.square()).sum(dim=(1, 2))
-            f = -self._k * diff
-        elif self._kind == "morse_pair":
-            i, j = self._pair
-            d = x[:, i] - x[:, j]
-            r = torch.linalg.vector_norm(d, dim=-1)
-            safe_r = torch.where(r > 1e-14, r, torch.ones_like(r))
-            exp_term = torch.exp(-self._alpha * (safe_r - self._equilibrium))
-            one_minus = 1.0 - exp_term
-            e = torch.where(r > 1e-14, self._depth * one_minus.square(), torch.full_like(r, float("nan")))
-            dv_dr = 2.0 * self._depth * self._alpha * exp_term * one_minus / safe_r
-            pair_f = -(dv_dr[:, None] * d)
-            pair_f = torch.where((r > 1e-14)[:, None], pair_f, torch.full_like(pair_f, float("nan")))
-            f = torch.zeros_like(x)
-            f[:, i] = pair_f
-            f[:, j] = -pair_f
-        elif self._kind == "double_well":
-            y = x[:, self._dw_atom, self._dw_axis] / self._dw_width
-            y2m1 = y.square() - 1.0
-            e = self._dw_height * y2m1.square()
-            f = torch.zeros_like(x)
-            f[:, self._dw_atom, self._dw_axis] = -4.0 * self._dw_height * y * y2m1 / self._dw_width
-        elif self._kind == "periodic_cosine":
-            selected = x if self._atoms is None else x[:, self._atoms]
-            phase = (2.0 * math.pi) * (selected @ self._inverse) * self._repeats
-            e = 0.5 * (self._height * (1.0 - torch.cos(phase))).sum(dim=(1, 2))
-            grad = math.pi * self._height * self._repeats * torch.sin(phase)
-            force = -(grad @ self._inverse.T)
-            if self._confinement != 0.0:
-                perp = selected @ self._perpendicular
-                e = e + 0.5 * self._confinement * perp.square().sum(dim=(1, 2))
-                force = force - self._confinement * perp
-            if self._atoms is not None:
-                f = torch.zeros_like(x)
-                f[:, self._atoms] = force
-            else:
-                f = force
-        elif self._kind == "torch_potential":
-            with torch.enable_grad():
-                xin = (x / self._length_factor).to(dtype=self._model_dtype).detach().requires_grad_(True)
-                if self._periodic:
-                    c = self._cell.unsqueeze(0).expand(xin.shape[0], 3, 3)
-                    p = self._pbc.unsqueeze(0).expand(xin.shape[0], 3)
-                    out = self._model(xin, c, p)
-                else:
-                    out = self._model(xin)
-                direct = None
-                if isinstance(out, dict):
-                    e = out.get("energy", out.get("energies"))
-                    direct = out.get("forces")
-                elif isinstance(out, (tuple, list)):
-                    e, direct = out[0], out[1]
-                else:
-                    e = out
-                if e.ndim == 2 and e.shape[1] == 1:
-                    e = e[:, 0]
-                if direct is None:
-                    f = -torch.autograd.grad(e.sum(), xin, create_graph=False)[0]
-                else:
-                    f = direct
-            e = (e.detach() * self._energy_factor).to(dtype=torch.float32)
-            f = (f.detach() * (self._energy_factor / self._length_factor)).to(dtype=torch.float32)
-        else:
-            out = self._bridge.evaluate_tensor(x.detach().to(dtype=getattr(self._bridge, "dtype", torch.float64)))
-            e = out.energy.detach().to(dtype=torch.float32)
-            f = out.forces.detach().to(dtype=torch.float32)
-        if batched:
-            e = e.reshape(batch, beads)
-            f = f.reshape(batch, beads, atoms, 3)
-        return _FP32Result(e.detach(), f.detach())
-
-
-class _FP32TorchState:
-    def __init__(self, q, p, step=0, time=0.0):
-        import torch
-        self.q = q.to(dtype=torch.float32).contiguous().clone()
-        self.p = p.to(dtype=torch.float32).contiguous().clone()
-        self.step = int(step)
-        self.time = float(time)
-        self._pes_cache = None
-
-    @classmethod
-    def from_arrays(cls, q, p, *, device, step=0, time=0.0):
-        import torch
-        return cls(
-            torch.as_tensor(q, dtype=torch.float32, device=device),
-            torch.as_tensor(p, dtype=torch.float32, device=device),
-            step=step, time=time,
-        )
-
-    def _get_pes_cache(self, *, potential, bias=None, require_bias_match=False):
-        if self._pes_cache is None or self._pes_cache["potential"] is not potential:
-            return None
-        return self._pes_cache
-
-    def _set_pes_cache(self, *, potential, bias=None, physical=None, **extra):
-        self._pes_cache = {"potential": potential, "bias": bias, "physical": physical, **extra}
-
-    def snapshot(self):
-        return {
-            "q": self.q.detach().cpu().numpy().astype(np.float32, copy=True),
-            "p": self.p.detach().cpu().numpy().astype(np.float32, copy=True),
-            "step": np.int64(self.step),
-            "time": np.float64(self.time),
-        }
-
-
-class _FP32TorchDynamics:
-    """Device-resident float32 RPMD/PIMD propagator (Cayley BCOCB/BCB & NM-BAB)."""
-
-    bias = None
-
-    def __init__(self, potential, masses, beta, nbeads, dt, *,
-                 integrator="cayley-bcocb", thermostat=None, gamma_centroid=0.0,
-                 normal_mode_layout="rfft", seed=0):
-        import torch
-        self.potential = potential
-        self.device = potential.device
-        self.dtype = torch.float32
-        self.beta = float(beta)
-        self.nbeads = int(nbeads)
-        self.dt = float(dt)
-        self.integrator = integrator
-        self.thermostat = thermostat
-        self.gamma_centroid = float(gamma_centroid)
-        self.normal_mode_layout = normal_mode_layout
-        self._step_observer = None
-
-        self.generator = torch.Generator(device=self.device)
-        self.generator.manual_seed(int(seed) & ((1 << 63) - 1))
-
-        m = np.asarray(masses, dtype=np.float32)
-        self._mass = torch.as_tensor(m, dtype=torch.float32, device=self.device).view(1, 1, -1, 1)
-        self._inv_mass = 1.0 / self._mass
-        self._theta = float(self.nbeads / self.beta)
-        self._sqrt_theta_mass = torch.sqrt(self._theta * self._mass)
-
-        k = np.arange(self.nbeads // 2 + 1, dtype=np.float64)
-        omega = 2.0 * (self.nbeads / self.beta) * np.sin(np.pi * k / self.nbeads)
-        cayley = integrator.startswith("cayley")
-        half = integrator == "cayley-bcocb"
-        h = 0.5 * self.dt if half else self.dt
-        if cayley:
-            t = 0.5 * self.dt * omega
-            den = 1.0 + t * t
-            if half:
-                root = np.sqrt(den)
-                a = 1.0 / root
-                b = h / root
-                c = h * omega * omega / root
-            else:
-                a = (1.0 - t * t) / den
-                b = h / den
-                c = h * omega * omega / den
-        else:
-            wt = h * omega
-            a = np.cos(wt)
-            b = np.where(omega == 0.0, h, np.sin(wt) / np.where(omega == 0.0, 1.0, omega))
-            c = omega * np.sin(wt)
-        self._a = torch.as_tensor(a, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
-        self._b = torch.as_tensor(b, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
-        self._c = torch.as_tensor(c, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
-
-        if thermostat == "pile-l":
-            rates = 2.0 * omega
-            rates[0] = self.gamma_centroid
-            decay = np.exp(-rates * self.dt)
-            amp = np.sqrt(-np.expm1(-2.0 * rates * self.dt))
-            self._pile_decay = torch.as_tensor(decay, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
-            # For rfft(..., norm="ortho"), interior complex modes split variance 50/50 between Re and Im.
-            scale = amp.copy()
-            nyquist_idx = self.nbeads // 2 if self.nbeads % 2 == 0 else -1
-            for idx in range(1, len(scale)):
-                if idx != nyquist_idx:
-                    scale[idx] *= math.sqrt(0.5)
-            self._pile_scale = torch.as_tensor(scale, dtype=torch.float32, device=self.device).view(1, -1, 1, 1)
-            self._nyquist_idx = nyquist_idx
-        else:
-            self._pile_decay = None
-
-    @staticmethod
-    def _clone_result(result):
-        return _FP32Result(result.energy.clone(), result.forces.clone(),
-                           None if result.virial is None else result.virial.clone())
-
-    def sample_momenta(self, batch):
-        import torch
-        with torch.no_grad():
-            shape = (int(batch), self.nbeads, self._mass.shape[2], 3)
-            z = torch.randn(shape, dtype=torch.float32, device=self.device, generator=self.generator)
-            return z * self._sqrt_theta_mass
-
-    def _free_step(self, qm, pm):
-        nq = self._a * qm + (self._b * self._inv_mass) * pm
-        np_ = self._a * pm - (self._c * self._mass) * qm
-        return nq, np_
-
-    def _pile_step(self, pm):
-        import torch
-        zr = torch.randn(pm.shape, dtype=torch.float32, device=self.device, generator=self.generator)
-        if pm.is_complex():
-            zi = torch.randn(pm.shape, dtype=torch.float32, device=self.device, generator=self.generator)
-            zi[:, 0] = 0.0
-            if self._nyquist_idx > 0:
-                zi[:, self._nyquist_idx] = 0.0
-            noise = torch.complex(zr, zi)
-        else:
-            noise = zr
-        return self._pile_decay * pm + (self._pile_scale * self._sqrt_theta_mass) * noise
-
-    def propagate(self, state, steps):
-        import torch
-        if steps <= 0:
-            return state
-        with torch.no_grad():
-            rng_state = self.generator.get_state()
-            q = state.q.clone()
-            p = state.p.clone()
-            valid = torch.tensor(True, device=self.device)
-            try:
-                cached = state._get_pes_cache(potential=self.potential)
-                res = (cached["physical"]
-                       if cached is not None and cached["physical"] is not None
-                       else self.potential.evaluate_tensor(q))
-                valid = valid & torch.isfinite(res.energy).all() & torch.isfinite(res.forces).all()
-                half_dt = 0.5 * self.dt
-                use_bcocb = self.integrator == "cayley-bcocb"
-                has_pile = self.thermostat == "pile-l"
-                for local_step in range(1, steps + 1):
-                    p = p + half_dt * res.forces
-                    if self.nbeads == 1:
-                        if use_bcocb:
-                            q, p = self._free_step(q, p)
-                            if has_pile:
-                                p = self._pile_step(p)
-                            q, p = self._free_step(q, p)
-                        else:
-                            q, p = self._free_step(q, p)
-                    else:
-                        qm = torch.fft.rfft(q, dim=1, norm="ortho")
-                        pm = torch.fft.rfft(p, dim=1, norm="ortho")
-                        if use_bcocb:
-                            qm, pm = self._free_step(qm, pm)
-                            if has_pile:
-                                pm = self._pile_step(pm)
-                            qm, pm = self._free_step(qm, pm)
-                        else:
-                            qm, pm = self._free_step(qm, pm)
-                        q = torch.fft.irfft(qm, n=self.nbeads, dim=1, norm="ortho")
-                        p = torch.fft.irfft(pm, n=self.nbeads, dim=1, norm="ortho")
-                    res = self.potential.evaluate_tensor(q)
-                    p = p + half_dt * res.forces
-                    valid = (valid & torch.isfinite(res.energy).all() & torch.isfinite(res.forces).all()
-                             & torch.isfinite(q).all() & torch.isfinite(p).all())
-                    if self._step_observer is not None:
-                        obs_ok = self._step_observer(local_step, q, p, res, res)
-                        if obs_ok is not None:
-                            valid = valid & obs_ok
-                if not valid.item():
-                    raise FloatingPointError("nonfinite float32 Torch materials state; block rolled back")
-            except BaseException:
-                self.generator.set_state(rng_state)
-                raise
-            state.q.copy_(q)
-            state.p.copy_(p)
-            state.step += steps
-            state.time += steps * self.dt
-            state._set_pes_cache(potential=self.potential, physical=self._clone_result(res))
-            return state
-
-
 def _engines(potential, config, system, options):
+    import torch
+    from ..engine.torch_backend import (
+        TorchDynamics,
+        TorchPES,
+        TorchRPCTerm,
+        TorchSplitPotential,
+    )
+
+    torch_dtype = torch.float32 if options["dtype"] == "float32" else torch.float64
     seed = checked_integer(config.get("seed", 0), "seed", 0)
     seeds = [int(np.random.SeedSequence([seed, 1306, stream]).generate_state(1, dtype=np.uint64)[0])
              for stream in (0, 1)]
-    if options["dtype"] == "float32":
-        common = dict(potential=potential, masses=system.masses, beta=config["beta"],
-                      nbeads=config["beads"], normal_mode_layout=options["normal_mode_layout"])
-        sampler = _FP32TorchDynamics(**common, dt=options["sample_dt"], integrator="cayley-bcocb",
-                                     thermostat="pile-l", gamma_centroid=options["gamma_centroid"], seed=seeds[0])
-        production = _FP32TorchDynamics(**common, dt=options["production_dt"],
-                                        integrator=options["production_integrator"], thermostat=None, seed=seeds[1])
-        return sampler, production
-    from ..torch_backend import TorchDynamics, TorchPES, TorchRPCTerm, TorchSplitPotential
     if isinstance(potential, TorchPES):
         potential = TorchSplitPotential([TorchRPCTerm(potential, config["beads"])])
     common = dict(potential=potential, masses=system.masses, beta=config["beta"],
                   nbeads=config["beads"], normal_mode_layout=options["normal_mode_layout"],
-                  reuse_endpoint_forces=True)
+                  reuse_endpoint_forces=True, dtype=torch_dtype)
     sampler = TorchDynamics(**common, dt=options["sample_dt"], integrator="cayley-bcocb",
                             thermostat="pile-l", gamma_centroid=options["gamma_centroid"], seed=seeds[0])
     production = TorchDynamics(**common, dt=options["production_dt"],
@@ -860,18 +440,14 @@ def _run_batch(config, system, output, options, *, saved=None, materialize=False
     if saved is not None and saved["complete"]:
         return saved  # No provider construction or RNG consumption on replay.
     import torch
+    from ..engine.torch_backend import TorchState
     from ..potentials import make_potential
     from ..potentials.torch_workflow import make_workflow_torch_pes
-    from ..torch_backend import TorchState
     provider = make_potential(config["potential"], system)
     try:
-        fp32 = options["dtype"] == "float32"
-        torch_dtype = torch.float32 if fp32 else torch.float64
-        state_cls = _FP32TorchState if fp32 else TorchState
-        potential = (
-            _FP32WorkflowPES(provider, device=options["device"])
-            if fp32
-            else make_workflow_torch_pes(provider, device=options["device"])
+        torch_dtype = torch.float32 if options["dtype"] == "float32" else torch.float64
+        potential = make_workflow_torch_pes(
+            provider, device=options["device"], dtype=torch_dtype
         )
         sampler, production = _engines(potential, config, system, options)
         runtime = _runtime(potential.device, options)
@@ -881,11 +457,11 @@ def _run_batch(config, system, output, options, *, saved=None, materialize=False
         if saved is None:
             q = torch.as_tensor(system.geometry, dtype=torch_dtype, device=potential.device)
             q = q.expand(options["replicas"], config["beads"], system.natoms, 3)
-            state = state_cls(q, sampler.sample_momenta(options["replicas"]))
+            state = TorchState(q, sampler.sample_momenta(options["replicas"]))
             started = False
         else:
-            state = state_cls.from_arrays(saved["q"], saved["p"], device=potential.device,
-                                          step=saved["step"], time=saved["time"])
+            state = TorchState.from_arrays(saved["q"], saved["p"], device=potential.device,
+                                           dtype=torch_dtype, step=saved["step"], time=saved["time"])
             sampler.generator.set_state(torch.from_numpy(saved["rng_sampling"]))
             production.generator.set_state(torch.from_numpy(saved["rng_production"]))
             started = saved["production_started"]
@@ -927,7 +503,7 @@ def _run_batch(config, system, output, options, *, saved=None, materialize=False
                 buffered_tensors = []
                 meta = [None, None]
 
-                def _observe_step(local_step, q_now, p_now, phys_res, _tot_res):
+                def _observe_step(local_step, q_now, p_now, phys_res, _tot_res, *, observe_offsets=observe_offsets, meta=meta, buffered_steps=buffered_steps, block_start=block_start, buffered_tensors=buffered_tensors):
                     if local_step not in observe_offsets:
                         return None
                     vals = _tensor_observables_from_result(q_now, p_now, phys_res, sampler)
@@ -957,7 +533,7 @@ def _run_batch(config, system, output, options, *, saved=None, materialize=False
 
 
 def _streams(saved, config, system, output, options):
-    from ..dynamics import State
+    from ..engine.dynamics import State
     from .materials import _stream_directory
     sampling_steps = saved["step"] if config["task"] == "pimd" else min(saved["step"], options["neq"])
     propagation = {"backend": "torch", "device": saved["runtime"]["device"], "dtype": saved["runtime"]["dtype"],
@@ -975,7 +551,7 @@ def _streams(saved, config, system, output, options):
                  checkpoint=str(_path(output)), propagation=copy.deepcopy(propagation), barostat=None)
             for replica, descriptor in enumerate(saved["trajectories"])]
     if "analysis_data" in saved:
-        for stream, data in zip(streams, saved["analysis_data"]):
+        for stream, data in zip(streams, saved["analysis_data"], strict=False):
             stream.update(data)
             stream["times"] = (stream["sample_steps"] - options["neq"]) * options["production_dt"]
     return streams
@@ -1022,14 +598,12 @@ def check_torch_materials(config, system, provider):
     """Numerical preparation checks the same tensor contract, with no output."""
     options = resolve_torch_materials(config, system)
     import torch
+    from ..engine import torch_backend as _torch_backend  # noqa: F401
     from ..potentials.torch_workflow import make_workflow_torch_pes
     with _execution_context(options["threads"]):
-        fp32 = options["dtype"] == "float32"
-        torch_dtype = torch.float32 if fp32 else torch.float64
-        potential = (
-            _FP32WorkflowPES(provider, device=options["device"])
-            if fp32
-            else make_workflow_torch_pes(provider, device=options["device"])
+        torch_dtype = torch.float32 if options["dtype"] == "float32" else torch.float64
+        potential = make_workflow_torch_pes(
+            provider, device=options["device"], dtype=torch_dtype
         )
         frames = options["replicas"] * config["beads"]
         q = torch.as_tensor(system.geometry, dtype=torch_dtype, device=potential.device)
@@ -1040,3 +614,7 @@ def check_torch_materials(config, system, provider):
         return {"engine": "torch", "device": str(potential.device), "dtype": options["dtype"],
                 "energy_hartree": energy.tolist(), "status": [0] * frames,
                 "force_max_au": float(np.max(np.abs(forces))), "frames": frames, "step": 0}
+
+
+CHECKPOINT_FIELDS = _FIELDS
+validate_runtime = _validate_runtime

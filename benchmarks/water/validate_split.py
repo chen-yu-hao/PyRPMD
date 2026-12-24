@@ -30,7 +30,7 @@ def validate(snapshot,output,*,lj_backend="nonbonded"):
     identity={name:sha256(ROOT/name) for name in (
         "benchmarks/water/validate_split.py","benchmarks/water/split_reference.py",
         "benchmarks/water/qtip4pf.py","benchmarks/water/native_reference.py",
-        "src/pyrpmd/dynamics.py","src/pyrpmd/constants.py","native/cayley.cpp","native/thermal.cpp")}
+        "src/pyrpmd/engine/dynamics.py","src/pyrpmd/core/constants.py","native/cayley.cpp","native/thermal.cpp")}
     with np.load(snapshot,allow_pickle=False) as saved:
         q,p,box=saved["q"],saved["p"],float(saved["box_angstrom"])
     beads,atoms,_=q.shape;n=atoms//3

@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 from scipy.constants import R
 
-from .reporting import _selected_cv_names
+from .report_helpers import _selected_cv_names
 
 
 RATE_UNITS = {"cm3 molecule^-1 s^-1", "s^-1"}
@@ -185,7 +185,7 @@ def _make_groups(runs, series, varying):
     if series is not None:
         if len(series) != len(runs) or any(not isinstance(s, str) or not s.strip() for s in series):
             raise ValueError("series must provide a nonempty grouping name per run")
-        for name, run in zip(series, runs):
+        for name, run in zip(series, runs, strict=False):
             groups[name].append(run)
         for name, group in groups.items():
             identities = {_identity(run, varying=varying) for run in group}

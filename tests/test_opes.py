@@ -208,7 +208,7 @@ def test_frozen_histogram_recovers_analytic_gaussian_with_independent_bias_gauge
     grid = np.linspace(-7, 7, 100001)
     quantiles = (np.arange(100000) + 0.5) / 100000
     streams = []
-    for replica, shift in enumerate((-0.8, 0.8)):
+    for _replica, shift in enumerate((-0.8, 0.8)):
         bias = OPESBias(cv1(), [0.3], 2, barrier=2, bias_factor=5)
         for step, center in enumerate([shift, shift + 0.1, shift - 0.2], 1):
             bias.update([center], step=step, time=0.1 * step)

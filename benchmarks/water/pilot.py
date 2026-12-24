@@ -43,7 +43,7 @@ def _hash(path):
 def _source_identity():
     files = ["benchmarks/water/qtip4pf.py", "benchmarks/water/pilot.py",
              "src/pyrpmd/potentials/openmm.py", "src/pyrpmd/potentials/base.py",
-             "src/pyrpmd/dynamics.py", "src/pyrpmd/constants.py", "src/pyrpmd/geometry.py",
+             "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/core/constants.py", "src/pyrpmd/core/geometry.py",
              "src/pyrpmd/analysis/diffusion.py", "src/pyrpmd/analysis/spectroscopy.py"]
     try:
         revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT,

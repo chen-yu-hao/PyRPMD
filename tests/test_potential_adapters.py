@@ -302,7 +302,7 @@ def test_real_tblite_periodic_cell_strain_virial():
 
 
 def test_real_pyscf_h2_force_reuse_and_scf_failure():
-    pyscf = pytest.importorskip("pyscf")
+    pytest.importorskip("pyscf")
     # Avoid process-wide thread changes; the test harness controls OMP threads.
     x = np.array([[[0., 0., -.7], [0., 0., .7]], [[0., 0., -.8], [0., 0., .8]]])
     with PySCFPotential(["H", "H"], basis="sto-3g", conv_tol=1e-12) as pes:
@@ -314,7 +314,7 @@ def test_real_pyscf_h2_force_reuse_and_scf_failure():
         assert check_potential(pes, x[:1], epsilon=1e-4)["max_absolute_force_error"] < 2e-7
         np.testing.assert_allclose(out.forces.sum(axis=1), 0, atol=1e-10)
         np.testing.assert_allclose(out.virial, np.einsum("bna,bnc->bac", out.forces, x))
-        with patch.object(engine, "kernel", return_value=-1.) as kernel:
+        with patch.object(engine, "kernel", return_value=-1.):
             engine.converged = False
             with pytest.raises(PotentialError, match="SCF did not converge"):
                 pes.evaluate(x[:1])

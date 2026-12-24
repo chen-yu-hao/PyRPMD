@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from ..system import _Z
+from ..core.system import ATOMIC_NUMBERS as _Z
 from ._batched_ml_base import _TensorBatchPotential, _optional
 from .base import PotentialError
 from .python import BOHR_ANGSTROM, EV_HARTREE
@@ -456,7 +456,7 @@ class MACEBatchedPotential(_TensorBatchPotential):
         return graph
 
     def _evaluate_tensor(self, q):
-        from ..torch_backend import TensorPESResult
+        from .base import make_tensor_pes_result
 
         frames, atoms = len(q), len(self.symbols)
         graph = self._graph(q)
@@ -472,7 +472,7 @@ class MACEBatchedPotential(_TensorBatchPotential):
         if virial is not None:
             virial = virial.detach() * self.energy_factor
         del output, graph
-        return TensorPESResult(energy, forces, virial)
+        return make_tensor_pes_result(energy, forces, virial)
 
     def _second_derivatives(self, positions, direction=None):
         """Use second-order force autograd on one disconnected MACE graph.

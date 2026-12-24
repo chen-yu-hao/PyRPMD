@@ -5,7 +5,6 @@ import numpy as np
 import pytest
 
 from pyrpmd.input import JobSpec, InputError
-from pyrpmd.cli import main
 from pyrpmd.input_diagnostics import input_diagnostics
 from pyrpmd.runner import run
 from pyrpmd.system import System

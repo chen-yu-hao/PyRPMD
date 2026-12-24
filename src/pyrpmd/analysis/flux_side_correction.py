@@ -17,7 +17,6 @@ arbitrary coupled system merely from a lower-dimensional quantum calculation.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
 
 import numpy as np
 

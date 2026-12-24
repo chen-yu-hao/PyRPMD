@@ -81,7 +81,7 @@ def test_full_stratified_mixture_recovers_known_truncated_integral_not_component
         return np.array([1/6 if abs(x) <= 3 else 0,
                          math.exp(pilot.log_density([x], [0.], [[1.]])),
                          math.exp(pilot.log_density([x], [0.], [[1.]], student=True))])
-    contributions = [weight*quad(lambda x: densities(x)[j]*x*x/(weights@densities(x)), -1, 2,
+    contributions = [weight*quad(lambda x, j=j: densities(x)[j]*x*x/(weights@densities(x)), -1, 2,
                                  epsabs=1e-12, epsrel=1e-12)[0] for j, weight in enumerate(weights)]
     assert sum(contributions) == pytest.approx(3., abs=2e-12)
     # The finite target support is retained; no conditional acceptance factor.

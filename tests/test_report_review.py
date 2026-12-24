@@ -1,6 +1,5 @@
 """Regression cases from independent review of real workflow schemas."""
 
-from copy import deepcopy
 import hashlib
 import json
 

@@ -7,27 +7,27 @@ from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
-from ..warm_start import initial_ring
+from ..workflows.warm_start import initial_ring
 
-from ..abf import ABFBias, ExtendedABF, MeanForceEstimator, validate_centroid_cv
+from ..sampling.abf import ABFBias, ExtendedABF, MeanForceEstimator, validate_centroid_cv
 from ..analysis.fes_result import FESResult, write_fes_result
-from ..block_propagation import _stateless_provider
-from ..checkpoint import atomic_savez, load_checkpoint
-from ..dynamics import (
+from ..engine.block_propagation import stateless_provider as _stateless_provider
+from ..core.checkpoint import atomic_savez, load_checkpoint
+from ..engine.dynamics import (
+    BLOCK_DYNAMICS_METHODS as _BLOCK_DYNAMICS_METHODS,
+    BLOCK_INTEGRATOR_METHODS as _BLOCK_INTEGRATOR_METHODS,
     CayleyIntegrator,
     Dynamics,
+    PILE_DYNAMICS_METHODS as _PILE_DYNAMICS_METHODS,
+    PILE_INTEGRATOR_METHODS as _PILE_INTEGRATOR_METHODS,
     State,
-    _BLOCK_DYNAMICS_METHODS,
-    _BLOCK_INTEGRATOR_METHODS,
-    _PILE_DYNAMICS_METHODS,
-    _PILE_INTEGRATOR_METHODS,
 )
 from ..parallel import make_task_potential, root_call
 from ..potentials.base import evaluate_checked
-from ..propagation import _original_methods, loop_options
-from ..sampling_block import _SAMPLING_STEP_METHODS
-from ..units import DIMS, parse_quantity
-from ..validation import checked_integer, finite_positive
+from ..engine.propagation import original_methods as _original_methods, loop_options
+from ..engine.dynamics import SAMPLING_STEP_METHODS as _SAMPLING_STEP_METHODS
+from ..core.units import DIMS, parse_quantity
+from ..core.validation import checked_integer, finite_positive
 from .biased_sampling import (
     _FES_SAMPLER_METHODS,
     _HistoryFSAL,
@@ -60,7 +60,7 @@ def _vector_parameter(table, name, cv, scales, dimensions, *, default=None, requ
     if not isinstance(raw, (list, tuple, np.ndarray)) or len(raw) != cv.dimension:
         raise ValueError(f"{name} needs one value per CV")
     values = []
-    for value, dimension, scale in zip(raw, dimensions, scales):
+    for value, dimension, scale in zip(raw, dimensions, scales, strict=False):
         converted = parse_quantity(value, dimension)
         if not atomic and isinstance(value, (int, float, np.number)):
             converted *= scale ** power
@@ -98,7 +98,7 @@ def resolve_abf(config, system):
     if not isinstance(ranges, (list, tuple, np.ndarray)) or len(ranges) != cv.dimension:
         raise ValueError("ABF ranges need one [lower, upper] pair per CV")
     bounds = []
-    for pair, unit, scale in zip(ranges, cv.units, scales):
+    for pair, unit, scale in zip(ranges, cv.units, scales, strict=False):
         if not isinstance(pair, (list, tuple, np.ndarray)) or len(pair) != 2:
             raise ValueError("ABF ranges need [lower, upper] pairs")
         values = [parse_quantity(x, _dimension(unit)) *
@@ -112,9 +112,9 @@ def resolve_abf(config, system):
     if len(bins) != cv.dimension:
         raise ValueError("ABF bins need one count per CV")
     bins = [checked_integer(b, "ABF bins", 3 if method == "eabf" else 2) for b in bins]
-    stiffness_dims = [tuple(e - 2 * c for e, c in zip(DIMS["energy"], _dimension(unit))) for unit in cv.units]
+    stiffness_dims = [tuple(e - 2 * c for e, c in zip(DIMS["energy"], _dimension(unit), strict=False)) for unit in cv.units]
     wall = _vector_parameter(table, "wall_stiffness", cv, scales, stiffness_dims, default=1.0, power=-2)
-    options = {"method": method, "edges": [np.linspace(lo, hi, n + 1) for (lo, hi), n in zip(bounds, bins)],
+    options = {"method": method, "edges": [np.linspace(lo, hi, n + 1) for (lo, hi), n in zip(bounds, bins, strict=False)],
                "full_samples": checked_integer(table.get("full_samples", 200), "full_samples"),
                "pace": checked_integer(table.get("pace", 100), "ABF pace"), "wall_stiffness": wall}
     if method == "abf":
@@ -125,7 +125,7 @@ def resolve_abf(config, system):
         # Auxiliary kinetic energy is p_lambda^2/(2*mu), so mu has
         # dimensions energy*time^2/CV^2 (ordinary mass for a length CV).
         mass_dims = [DIMS["mass"] if unit == "bohr" else
-                     tuple(e + 2*t - 2*c for e, t, c in zip(DIMS["energy"], DIMS["time"], _dimension(unit)))
+                     tuple(e + 2*t - 2*c for e, t, c in zip(DIMS["energy"], DIMS["time"], _dimension(unit), strict=False))
                      for unit in cv.units]
         options["mass"] = _vector_parameter(table, "extended_mass", cv, scales, mass_dims, required=True, power=-2)
         raw, _ = _pick(table, "friction", "0.01 fs^-1")

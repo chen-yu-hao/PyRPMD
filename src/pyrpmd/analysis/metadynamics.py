@@ -17,61 +17,19 @@ from .fes_result import estimate_fes_uncertainty
 
 
 def _cv_signature(cv):
-    """Semantic identity for built-in CVs; plugin parameters remain user-owned."""
-    from ..cv import (CVStack, Distance, BondDifference, Cartesian, Angle,
-                      COMDistance, RPMDrateCoordinate, RateSurface,
-                      PeriodicDistance, SurfaceHeight, SurfaceLateral)
-    from ..cv_periodic import (PeriodicAngle, PeriodicBondDifference,
-                               LinearProjection, FractionalCoordinate)
-    from ..advanced_cv import Dihedral, CoordinationNumber, RMSD, PathCV, TorchScriptCV
-
+    """Semantic identity for CVs via polymorphic ``cv.semantic_signature()``."""
+    sig = getattr(cv, "semantic_signature", None)
+    if callable(sig):
+        return sig()
     kind = type(cv)
-    if kind is CVStack:
-        return ("stack", tuple(_cv_signature(c) for c in cv.cvs))
-    common = (kind.__module__, kind.__qualname__, getattr(cv, "estimator", None),
-              tuple(cv.units), tuple(cv.periods))
-    if kind in (PeriodicDistance, PeriodicAngle, PeriodicBondDifference):
-        selection = cv.bonds if kind is PeriodicBondDifference else cv.atoms
-        cell = None if cv.cell is None else tuple(cv.cell.ravel())
-        parameters = (selection, cell, tuple(cv.pbc))
-    elif kind in (SurfaceHeight, SurfaceLateral, LinearProjection, FractionalCoordinate):
-        # Compare the coefficients actually used by the mapping: reference
-        # masses matter through their weights, while unused masses do not.
-        gradient = cv._affine_gradient()
-        parameters = (gradient.shape, tuple(gradient.ravel()), cv.origin)
-        if kind is FractionalCoordinate:
-            parameters += (tuple(cv.cell.ravel()), tuple(cv.pbc))
-    elif kind in (Distance, Angle):
-        parameters = cv.atoms
-    elif kind is BondDifference:
-        parameters = cv.bonds
-    elif kind is Cartesian:
-        parameters = (cv.atom, cv.axis)
-    elif kind is COMDistance:
-        parameters = tuple(cv.weights)
-    elif kind is RPMDrateCoordinate:
-        parameters = (_cv_signature(cv.com), cv.rinf,
-                      tuple(cv.reference_difference), tuple(cv.paths))
-    elif kind is RateSurface:
-        parameters = (_cv_signature(cv.coordinate), cv.xi)
-    elif kind in (Dihedral, CoordinationNumber):
-        geometry = cv._geometry
-        cell = None if geometry.cell is None else tuple(geometry.cell.ravel())
-        selection = cv.atoms if kind is Dihedral else (cv.group_a, cv.group_b, cv.r0, cv.exponent)
-        parameters = (selection, cell, tuple(geometry.pbc))
-    elif kind is RMSD:
-        parameters = (cv.reference.shape, tuple(cv.reference.ravel()), cv.atoms,
-                      tuple(cv.weights), cv.align)
-    elif kind is PathCV:
-        parameters = (tuple(_cv_signature(reference) for reference in cv.references),
-                      cv.path_lambda, cv.scale, cv.component)
-    elif kind is TorchScriptCV:
-        parameters = (cv.model_sha256, cv.dimension, cv.device)
-    else:
-        # A plugin may have arbitrary mutable parameters and external state.
-        # Introspection cannot establish equality of its mathematical mapping.
-        parameters = ()
-    return common + (parameters,)
+    return (
+        kind.__module__,
+        kind.__qualname__,
+        getattr(cv, "estimator", None),
+        tuple(getattr(cv, "units", ())),
+        tuple(getattr(cv, "periods", ())),
+        (),
+    )
 
 
 def _grid_signature(bias):
@@ -141,7 +99,7 @@ def bias_fes(biases, samples, *, bins=40, ranges=None, min_count=1, max_grid_poi
                 raise ValueError("a periodic metadynamics analysis range must span exactly one period")
             for x in arrays:
                 x[:, j] = (x[:, j] - bounds[j, 0]) % period + bounds[j, 0]
-    edges = [np.linspace(lo, hi, int(n) + 1) for (lo, hi), n in zip(bounds, bins)]
+    edges = [np.linspace(lo, hi, int(n) + 1) for (lo, hi), n in zip(bounds, bins, strict=False)]
     centers = [0.5 * (a[1:] + a[:-1]) for a in edges]
     grid = np.stack(np.meshgrid(*centers, indexing="ij"), axis=-1)
     flat = grid.reshape(-1, dimension)
@@ -162,7 +120,7 @@ def bias_fes(biases, samples, *, bins=40, ranges=None, min_count=1, max_grid_poi
         if not bias.hill_count:
             masks[i] = True
     common = ~np.any(masks, axis=0)
-    raw = np.asarray([-b.fes_factor * value for b, value in zip(biases, values)])
+    raw = np.asarray([-b.fes_factor * value for b, value in zip(biases, values, strict=False)])
     free = np.full(raw.shape[1:], np.nan)
     spread = np.full_like(free, np.nan)
     reference = None

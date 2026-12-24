@@ -33,12 +33,12 @@ from ..analysis.fes import (
     solve_mbar,
 )
 from ..analysis.mbar_problem import umbrella_problem
-from ..bias import displacement
+from ..cv.bias import displacement
 from ..parallel import root_call, run_tasks
-from .fes import resolve_umbrellas, _sample_window
+from ._umbrella_core import _reanalyze_fixed_windows, _sample_fixed_umbrellas, _sample_window, resolve_umbrellas
 from .common import (_fingerprint, checked_integer, write_json, jsonable, _dimension,
                      fingerprint_matches)
-from ..units import parse_quantity
+from ..core.units import parse_quantity
 
 LEGACY_OVERLAP_METRIC = "mbar_symmetric_transition"
 NORMALIZED_OVERLAP_METRIC = "normalized_mbar_cosine"
@@ -128,8 +128,8 @@ def _resolve_coverage_options(options, cv):
     if len(options["coverage_bins"]) != cv.dimension:
         raise ValueError("adaptive_umbrella.coverage_bins dimension must match selected CVs")
     ranges = [[parse_quantity(value, _dimension(unit)) for value in pair]
-              for pair, unit in zip(options["coverage_ranges"], cv.units)]
-    for (lower, upper), period in zip(ranges, cv.periods):
+              for pair, unit in zip(options["coverage_ranges"], cv.units, strict=False)]
+    for (lower, upper), period in zip(ranges, cv.periods, strict=False):
         if not np.isfinite([lower, upper]).all() or lower >= upper:
             raise ValueError("adaptive_umbrella.coverage_ranges requires finite lower < upper")
         if period is not None and upper - lower > period * (1 + 1e-12):
@@ -282,7 +282,7 @@ def _coverage_diagnostic(samples, weights, frame_inefficiency, periods, options,
     underflow ``weights**2`` to zero in populated cells.
     """
     edges = [np.linspace(lower, upper, n + 1)
-             for n, (lower, upper) in zip(options["coverage_bins"], options["coverage_ranges"])]
+             for n, (lower, upper) in zip(options["coverage_bins"], options["coverage_ranges"], strict=False)]
     values = np.array(samples, dtype=float, copy=True)
     if values.ndim == 1:
         values = values[:, None]
@@ -304,7 +304,7 @@ def _coverage_diagnostic(samples, weights, frame_inefficiency, periods, options,
         raise ValueError("coverage weights and correlation factors must match sample count")
     inside = np.ones(n_samples, dtype=bool)
     axis_indices = []
-    for axis, (edge, n_axis) in enumerate(zip(edges, shape)):
+    for axis, (edge, n_axis) in enumerate(zip(edges, shape, strict=False)):
         coord = values[:, axis]
         idx = np.searchsorted(edge, coord, side="right") - 1
         idx[coord == edge[-1]] = n_axis - 1
@@ -367,8 +367,8 @@ def diagnose_and_refine(streams, centers, stiffness, beta, periods, options, *,
         raise ValueError("pilot results must contain every umbrella window")
     samples = [np.concatenate([s["samples"] for s in group]) for group in groups]
     stream_g = [[cv_statistical_inefficiency(s["samples"], periods) for s in group] for group in groups]
-    ess = [sum(len(s["samples"]) / g for s, g in zip(group, factors))
-           for group, factors in zip(groups, stream_g)]
+    ess = [sum(len(s["samples"]) / g for s, g in zip(group, factors, strict=False))
+           for group, factors in zip(groups, stream_g, strict=False)]
     joined = np.concatenate(samples)
     reduced = umbrella_problem(joined, centers, matrices, beta, periods)
     mbar = solve_mbar(reduced, [len(x) for x in samples], return_state_weights=False)
@@ -408,8 +408,8 @@ def diagnose_and_refine(streams, centers, stiffness, beta, periods, options, *,
     coverage = None
     if "coverage_bins" in options:
         frame_g = np.concatenate([np.full(len(s["samples"]), g)
-                                  for group, factors in zip(groups, stream_g)
-                                  for s, g in zip(group, factors)])
+                                  for group, factors in zip(groups, stream_g, strict=False)
+                                  for s, g in zip(group, factors, strict=False)])
         coverage, edges, bin_ess, supported = _coverage_diagnostic(
             joined, mbar.weights, frame_g, periods, options,
             log_weights=getattr(mbar, "log_weights", None),
@@ -422,7 +422,7 @@ def diagnose_and_refine(streams, centers, stiffness, beta, periods, options, *,
             candidates = [tuple(index) for index in np.argwhere(~supported)]
             candidates.sort(key=lambda index: (bin_ess[index], index))
             for index in candidates:
-                center = np.array([(edge[i] + edge[i + 1]) / 2 for edge, i in zip(edges, index)])
+                center = np.array([(edge[i] + edge[i + 1]) / 2 for edge, i in zip(edges, index, strict=False)])
                 delta = displacement(np.asarray(proposed), center, periods)
                 distances = np.sqrt(np.maximum(0, beta * np.einsum("ni,ij,nj->n", delta, metric, delta)))
                 if distances.min() <= options["min_spacing"]:
@@ -643,7 +643,7 @@ def _window_stiffness_decision(streams, centers, stiffness, beta, periods, repor
     # Scale the statistical centering tolerance gently with window count so
     # random fluctuations across dozens of flat windows do not stall freezing.
     z_score = max(2.0, float(np.sqrt(2.0 * np.log(max(count, 2) / 0.05))))
-    for i, (center, matrix) in enumerate(zip(centers, matrices)):
+    for i, (center, matrix) in enumerate(zip(centers, matrices, strict=False)):
         neighbors = displacement(np.delete(centers, i, axis=0), center, periods)
         spacing = (float(np.sqrt(np.min(np.einsum("ni,ij,nj->n", neighbors, matrix, neighbors))))
                    if len(neighbors) else float(np.sqrt(1 / beta)))
@@ -742,7 +742,7 @@ def _find_reusable_pilots(plan, config, system, output, cv, specs, matrices, pil
             or options.get("continuation", False)
             or not plan.get("rounds")):
         return {}
-    from .fes import _read_window_checkpoint
+    from ._umbrella_core import _read_window_checkpoint
 
     prev = plan["rounds"][-1]
     prev_update = prev.get("stiffness_update")
@@ -823,7 +823,7 @@ def _load_reused_pilot_streams(plan, config, system, output, cv, specs, reused_s
     """Materialize authenticated checkpoints for reused pilot windows."""
     if not reused_sources:
         return []
-    from .fes import _read_window_checkpoint
+    from ._umbrella_core import _read_window_checkpoint
 
     rounds_by_index = {int(r["round"]): r for r in plan["rounds"]}
     stage_cache = {}
@@ -891,7 +891,7 @@ def _stiff_timestep_advisory(plan, config, system, cv=None, *, threshold=0.35):
         if not np.isfinite(k_max) or k_max <= 0:
             return None
 
-        from ..cv import RPMDrateCoordinate
+        from ..cv.cv import RPMDrateCoordinate
 
         cv_list = getattr(cv, "cvs", ()) if cv is not None else ()
         has_rpmdrate_xi = any(isinstance(c, RPMDrateCoordinate) for c in cv_list) or (
@@ -1244,7 +1244,7 @@ def _save_continuation(config, system, output, initializations):
 
 def _continuation_pilot(tasks, cv, config, system, output, executor):
     """Complete each neighboring pilot window before seeding the next one."""
-    from .fes import _read_continuation
+    from ._umbrella_core import _read_continuation
 
     initializations = root_call(_read_continuation, config, system, output) or {}
     pending = sorted({task["window"] for task in tasks})
@@ -1286,7 +1286,7 @@ def _continuation_pilot(tasks, cv, config, system, output, executor):
 
 def _production_continuation(config, system, frozen, plan, output):
     """Freeze final-pilot coordinate seeds before independent production starts."""
-    from .fes import _make_tasks, _read_continuation, _read_window_checkpoint, _window_checkpoint
+    from ._umbrella_core import _make_tasks, _read_continuation, _read_window_checkpoint, _window_checkpoint
 
     if _read_continuation(frozen, system, output) is not None:
         return
@@ -1319,7 +1319,6 @@ def sample_adaptive_umbrellas(config, system, output, executor=None, *,
     validate_bond_constraint_workflow(system, "adaptive_fes")
     from .sampling import validate_andersen_schedule
     validate_andersen_schedule(config, "adaptive_umbrella")
-    from .fes import sample_umbrellas
     validate_adaptive_umbrella(config, system)
     options = adaptive_options(config)
     cv, specs, centers, stiffness = resolve_umbrellas(config, system)
@@ -1373,13 +1372,13 @@ def sample_adaptive_umbrellas(config, system, output, executor=None, *,
     postprocess = partial(_annotate, plan=plan, output=str(output), periods=cv.periods,
                           production_steps=frozen["sampling"]["production_steps"],
                           beta=config["beta"])
-    return sample_umbrellas(frozen, system, output, executor=executor,
+    return _sample_fixed_umbrellas(frozen, system, output, executor=executor,
                             _postprocess=postprocess)
 
 
 def run_adaptive_fes(config, system, output, executor=None, return_data=False):
     """Compose adaptive sampling with the generic production FES estimator."""
-    from .fes import _analyze_streams
+    from ._umbrella_core import _analyze_streams
 
     sampled = sample_adaptive_umbrellas(config, system, output, executor=executor)
     return root_call(
@@ -1390,7 +1389,6 @@ def run_adaptive_fes(config, system, output, executor=None, return_data=False):
 
 def reanalyze_adaptive_fes(config, system, output, return_data=False):
     """Analyze only the frozen production checkpoints, never pilot histories."""
-    from .fes import reanalyze_fes
     options = adaptive_options(config)
     cv, _, centers, stiffness = resolve_umbrellas(config, system)
     options = _resolve_coverage_options(options, cv)
@@ -1400,5 +1398,5 @@ def reanalyze_adaptive_fes(config, system, output, return_data=False):
     postprocess = partial(_annotate, plan=plan, output=str(output), periods=cv.periods,
                           production_steps=frozen["sampling"]["production_steps"],
                           beta=config["beta"])
-    return reanalyze_fes(frozen, system, output, return_data=return_data,
+    return _reanalyze_fixed_windows(frozen, system, output, return_data=return_data,
                         _postprocess=postprocess)

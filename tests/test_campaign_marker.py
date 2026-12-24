@@ -69,7 +69,10 @@ def test_fast_selection_never_imports_campaign_or_transitive_helpers(tmp_path, e
 
 @pytest.mark.parametrize("dependency", [
     "from pathlib import Path\nreference = Path(__file__).parent / 'benchmarks' / 'driver.py'",
+    "from pathlib import Path\nreference = Path(__file__).parent / 'docs' / 'validation' / 'archive.py'",
     "reference = 'benchmarks/driver.py'",
+    "reference = 'docs/validation/archive.py'",
+    r"reference = r'docs\validation\archive.py'",
     "def unused():\n    from benchmarks import value",
     "import importlib\nvalue = importlib.import_module('benchmarks').value",
 ])
@@ -100,28 +103,23 @@ def test_local_helper_cycle_terminates_and_preserves_core_selection(tmp_path):
     assert "1 passed" in result.stdout
 
 
-@pytest.mark.parametrize("platform", ["linux", "darwin", "win32"])
-def test_platform_guards_keep_unaffected_cases_and_other_systems_enabled(platform):
+def test_no_stale_windows_limitation_skips():
     spec = importlib.util.spec_from_file_location(
         "isolated_test_selection", Path(__file__).with_name("conftest.py")
     )
     selection = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(selection)
-    limited = (
-        "test_native_pimd_followup.py::"
-        "test_publication_failure_rolls_back_state_and_does_not_leave_file[link]"
+    assert not hasattr(selection, "_WINDOWS_LIMITATIONS")
+    assert not hasattr(selection, "_platform_skip_reason")
+
+
+def test_docs_manual_path_is_not_classified_as_campaign(tmp_path):
+    source = (
+        "from pathlib import Path\n"
+        "manual = Path(__file__).parent / 'docs' / 'manual' / 'input.md'\n"
+        + CORE
     )
-    unaffected = limited.replace("[link]", "[native]")
-    model = (
-        "test_drpmd_extend.py::"
-        "test_identity_and_all_checkpoints_are_validated_before_any_continuation[model]"
-    )
-    assert selection._platform_skip_reason(unaffected, platform) is None
-    assert selection._platform_skip_reason(model.replace("[model]", "[checkpoint]"), platform) is None
-    assert selection._platform_skip_reason("test_native_ensembles.py::test_in_memory_dynamics", platform) is None
-    if platform == "win32":
-        assert "EBADF" in selection._platform_skip_reason(limited, platform)
-        assert selection._platform_skip_reason(model, platform) is None
-    else:
-        assert selection._platform_skip_reason(limited, platform) is None
-        assert selection._platform_skip_reason(model, platform) is None
+    result = run_suite(tmp_path, {"tests/test_core.py": source}, "-m", "not campaign")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "1 passed" in result.stdout
+    assert "omitted" not in result.stdout

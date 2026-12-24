@@ -187,7 +187,7 @@ def main():
     report={"schema":"pyrpmd.water-native-validation.v1","openmm":openmm.__version__,
             "source_sha256":{name:sha256(ROOT/name) for name in (
                 "benchmarks/water/native_validation.py","benchmarks/water/native_reference.py",
-                "benchmarks/water/qtip4pf.py","src/pyrpmd/dynamics.py")},
+                "benchmarks/water/qtip4pf.py","src/pyrpmd/engine/dynamics.py")},
             "external_reference":True,"custom_virtual_site_probe":custom_virtual_site_probe(),
             "native_rpmd_maps":[native_rpmd_map(1),native_rpmd_map(8),
                                 native_rpmd_map(8, match_openmm_hbar=True)]}

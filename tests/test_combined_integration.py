@@ -4,7 +4,7 @@ import json
 import numpy as np
 import pytest
 
-from pyrpmd import JobSpec, run
+from pyrpmd import run
 from pyrpmd.constants import ANGSTROM_TO_AU
 from pyrpmd.cv import make_cv
 from pyrpmd.io import fingerprint

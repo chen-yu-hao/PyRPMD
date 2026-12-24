@@ -10,9 +10,17 @@ import importlib
 
 import numpy as np
 
-from ..geometry import validate_cell_pbc
+from ..core.geometry import validate_cell_pbc
 from .adapters import _BoundPotential
-from .base import BackendUnavailableError, PESResult, PotentialError, validate_result
+from .base import (
+    BackendUnavailableError,
+    PESResult,
+    PotentialError,
+    is_tensor_pes_result,
+    make_tensor_pes_result,
+    validate_result,
+    wrap_legacy_torch_pes,
+)
 
 
 _AUTO_VRAM_FRACTION = 0.65
@@ -178,12 +186,10 @@ class _TensorBatchPotential(_BoundPotential):
         ), x.shape)
 
     def _evaluate_chunk(self, chunk):
-        from ..torch_backend import TensorPESResult
-
         torch = self.torch
         with torch.enable_grad():
             result = self._evaluate_tensor(chunk)
-        if not isinstance(result, TensorPESResult):
+        if not is_tensor_pes_result(result):
             raise PotentialError("batched ML backend must return TensorPESResult")
         energy = result.energy
         forces = result.forces
@@ -199,7 +205,7 @@ class _TensorBatchPotential(_BoundPotential):
             if (not isinstance(value, torch.Tensor) or tuple(value.shape) != shape
                     or value.dtype != dtype or value.device != self.device):
                 raise PotentialError(f"{name} must be {dtype} {shape} on {self.device}")
-        return TensorPESResult(
+        return make_tensor_pes_result(
             energy.detach(),
             forces.detach(),
             None if virial is None else virial.detach(),
@@ -282,8 +288,6 @@ class _TensorBatchPotential(_BoundPotential):
         device and ``evaluate()`` validates on the host boundary. Pass
         ``check_finite=True`` to force synchronous CUDA finite checks.
         """
-        from ..torch_backend import TensorPESResult
-
         torch = self.torch
         if self.closed:
             raise PotentialError(f"{self.metadata['provider']} provider is closed")
@@ -330,7 +334,7 @@ class _TensorBatchPotential(_BoundPotential):
                     del part
                 if virials and len(virials) != len(energies):
                     raise PotentialError("batched ML backend returned inconsistent virial across chunks")
-                result = TensorPESResult(
+                result = make_tensor_pes_result(
                     torch.cat(energies, dim=0),
                     torch.cat(forces, dim=0),
                     torch.cat(virials, dim=0) if virials else None,
@@ -354,7 +358,7 @@ class _TensorBatchPotential(_BoundPotential):
                         del part
                     if virials and len(virials) != len(energies):
                         raise PotentialError("batched ML backend returned inconsistent virial across chunks")
-                    result = TensorPESResult(
+                    result = make_tensor_pes_result(
                         torch.cat(energies, dim=0),
                         torch.cat(forces, dim=0),
                         torch.cat(virials, dim=0) if virials else None,
@@ -376,36 +380,20 @@ class _TensorBatchPotential(_BoundPotential):
             ) from exc
 
     def as_torch_pes(self, *, allow_float32=False):
-        """Borrow this provider through the existing ``TorchPES`` type.
-
-        The current dynamics code uses an explicit TorchPES type check. This
-        forwarding adapter satisfies it without wrapping model inference again,
-        moving data, or changing precision. Keep this provider open for the
-        lifetime of the borrowed adapter.
-        """
-        from ..torch_backend import TorchPES
-
+        """Borrow this provider as a TensorPotential (bridging TorchPES if loaded)."""
         target_dtype = self.dtype if (allow_float32 and self.dtype == self.torch.float32) else self.torch.float64
         if (self.dtype != target_dtype or self.energy_dtype != target_dtype
                 or (self.virial and self.virial_dtype != target_dtype)):
             raise ValueError("the current TorchPES dynamics contract requires float64; no precision conversion")
         if self.closed:
             raise PotentialError("cannot adapt a closed batched ML provider")
-
-        class _BorrowedTorchPES(TorchPES):
-            def __init__(self, provider):
-                self.provider = provider
-                self.device = provider.device
-                self.dtype = provider.dtype
-
-            @property
-            def metadata(self):
-                return dict(self.provider.metadata)
-
-            def evaluate_tensor(self, positions):
-                return self.provider.evaluate_tensor(positions)
-
-        return _BorrowedTorchPES(self)
+        return wrap_legacy_torch_pes(
+            self,
+            self.device,
+            self.dtype,
+            self.metadata,
+            self.evaluate_tensor,
+        )
 
     def close(self):
         if not self.closed:

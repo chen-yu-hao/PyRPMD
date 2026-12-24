@@ -11,14 +11,16 @@ from importlib import import_module
 _PROVIDERS = {
     "mace-batched": ("_batched_mace", "MACEBatchedPotential"),
     "nequip-batched": ("_batched_nequip", "NequIPBatchedPotential"),
+    "allegro-batched": ("_batched_nequip", "NequIPBatchedPotential"),
     "fairchem-batched": ("_batched_fairchem", "FairchemBatchedPotential"),
     "deepmd-batched": ("_batched_deepmd", "DeepMDBatchedPotential"),
     "metatomic": ("_batched_metatomic", "MetatomicBatchedPotential"),
+    "metatomic-batched": ("_batched_metatomic", "MetatomicBatchedPotential"),
 }
 
 BATCHED_ML_PROVIDERS = frozenset(_PROVIDERS)
 
-__all__ = [value[1] for value in _PROVIDERS.values()]
+__all__ = list(dict.fromkeys(value[1] for value in _PROVIDERS.values()))
 
 
 def __getattr__(name):

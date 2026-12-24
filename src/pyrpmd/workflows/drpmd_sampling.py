@@ -21,13 +21,13 @@ from pathlib import Path
 import time
 
 import numpy as np
-from pyrpmd.trajectory_batch import make_trajectory_potential
-from pyrpmd.constants import KB_AU as KB
+from pyrpmd.engine.trajectory_batch import make_trajectory_potential
+from pyrpmd.core.constants import KB_AU as KB  # noqa: F401
 
-from pyrpmd.dynamics import State
+from pyrpmd.engine.dynamics import State
 from pyrpmd.parallel import execution_plan
-from pyrpmd.propagation import loop_options
-from pyrpmd.validation import checked_integer as _integer, finite_positive
+from pyrpmd.engine.propagation import loop_options
+from pyrpmd.core.validation import checked_integer as _integer, finite_positive
 from .drpmd_persistence import _load_npz, _mapping_arrays, _restore_rng, _rng_state
 from .drpmd_records import (
     LEGACY_PARENT_KIND, PARENT_KIND, ParentRecordLedger,
@@ -154,7 +154,7 @@ def launch_collision(
         np.array([0.0, 0.0, fm[1] / total * v]),
         np.array([0.0, 0.0, -fm[0] / total * v]),
     )
-    for fragment, center, velocity in zip(fragments, centers, velocities):
+    for fragment, center, velocity in zip(fragments, centers, velocities, strict=False):
         ids = list(fragment)
         local_q = q[:, ids] - fragment_com(q, masses, fragment)[None, None, :]
         local_p = (
@@ -179,7 +179,7 @@ def _production_dynamics(config, system, potential, parent_id, services):
     threads = execution_plan(config.get("parallel")).threads
     na = config.get("nonadiabatic")
     if na:
-        from pyrpmd.nonadiabatic import NRPMDDynamics
+        from pyrpmd.nonadiabatic.nonadiabatic import NRPMDDynamics
 
         return NRPMDDynamics(potential, masses, config["beta"], config["beads"],
                              config["dt_au"], na["nstates"], native=native,
@@ -208,7 +208,7 @@ def _saved_collision(task, production, classifier, services):
         raise ValueError("Saved collision launch has invalid nuclear state")
     na = config.get("nonadiabatic")
     if na:
-        from pyrpmd.nonadiabatic import NRPMDState
+        from pyrpmd.nonadiabatic.nonadiabatic import NRPMDState
 
         for key in ("mapping_q", "mapping_p"):
             if (key not in arrays or arrays[key].shape != (config["beads"], na["nstates"])
@@ -268,7 +268,7 @@ def _parent_task(task, services):
     thermal_options = {}
     if thermostat == "pile-l":
         from .sampling import middle_sampling_method
-        from pyrpmd.units import parse_quantity
+        from pyrpmd.core.units import parse_quantity
         sampling_method = middle_sampling_method(method, s.get("integrator"))
         if s.get("thermostat_params") or options["loop_backend"] == "native":
             raise ValueError("fragment PILE requires gamma_centroid and auto/python scheduling")
@@ -288,7 +288,7 @@ def _parent_task(task, services):
     parent_seed = np.random.SeedSequence([seed, 1, parent_id])
     na = config.get("nonadiabatic")
     if na:
-        from pyrpmd.nonadiabatic import DiagonalPotential, NRPMDState
+        from pyrpmd.nonadiabatic.nonadiabatic import DiagonalPotential, NRPMDState
         thermal_potential = DiagonalPotential(potential, na["initial_state"], na["nstates"])
     else:
         thermal_potential = potential
@@ -506,7 +506,7 @@ def _initial_ensemble_task(task, services):
     complete initial condition has RNG streams indexed by global trajectory ID.
     A restart reads the saved launch and checkpoint without drawing a new state.
     """
-    from pyrpmd.initial_states import prepare_initial_ensemble
+    from pyrpmd.engine.initial_states import prepare_initial_ensemble
 
     config, system = task["config"], task["system"]
     out, group = Path(task["output"]), task["parent_id"]

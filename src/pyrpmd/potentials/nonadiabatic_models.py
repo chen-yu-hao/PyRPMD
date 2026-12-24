@@ -110,7 +110,7 @@ def _result(matrix, gradients):
     if not np.isfinite(matrix).all() or not np.isfinite(gradients).all():
         raise PotentialError("nonadiabatic model evaluation overflowed")
     # Delay this import: nonadiabatic itself imports the potentials package.
-    from ..nonadiabatic import DiabaticResult
+    from .nonadiabatic_types import DiabaticResult
     return DiabaticResult(np.ascontiguousarray(matrix), np.ascontiguousarray(gradients))
 
 
@@ -432,7 +432,7 @@ class DiscreteSpinBoson(_MatrixModel):
             coordinates, self.ncoordinates, natoms, separate_atoms=True)
         nuclear_masses = np.ones(self.natoms)
         assigned = {}
-        for index, mass in zip(self.coordinates, self.masses):
+        for index, mass in zip(self.coordinates, self.masses, strict=False):
             atom = index // 3
             if atom in assigned and assigned[atom] != mass:
                 raise ValueError("modes on the same atom must have the same mass")

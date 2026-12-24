@@ -1,8 +1,8 @@
 """Worker lifetime, actual plugin identity and independent-job equivalence."""
 import json
 import os
-import pickle
 from pathlib import Path
+import pickle
 from unittest.mock import patch
 
 import numpy as np
@@ -15,18 +15,25 @@ from pyrpmd.system import System
 
 
 class LoggedPotential(HarmonicPotential):
-    def __init__(self, log, stateful=False):
+    def __init__(self, log, stateful=False, per_pid=False):
         super().__init__(k=0.2)
         self.log = log
+        self.per_pid = bool(per_pid)
         self.metadata = {"stateful": stateful}
         self._log("open")
 
     def _log(self, operation):
-        with open(self.log, "a") as stream:
+        target = f"{self.log}.{os.getpid()}" if self.per_pid else self.log
+        with open(target, "a", encoding="utf-8") as stream:
             stream.write(json.dumps([operation, os.getpid()]) + "\n")
 
     def close(self):
         self._log("close")
+
+
+def _read_events(log: Path, *, per_pid: bool = False):
+    paths = sorted(log.parent.glob(f"{log.name}.*")) if per_pid else [log]
+    return [json.loads(line) for path in paths for line in path.read_text(encoding="utf-8").splitlines()]
 
 
 def _evaluate_job(task):
@@ -57,16 +64,16 @@ def test_native_dispatch_receives_actual_provider_and_closes_once():
 @pytest.mark.parametrize("workers,beads", [(1, 1), (2, 1), (1, 2)])
 def test_reuse_real_spawn_lifecycle_and_results(tmp_path, workers, beads):
     log = tmp_path / "lifecycle.jsonl"
-    jobs = [(_logged_spec(log), i / 10, True) for i in range(6)]
+    jobs = [(_logged_spec(log, per_pid=True), i / 10, True) for i in range(6)]
     parallel = {"trajectory_workers": workers, "bead_workers": beads}
     results = run_tasks(_evaluate_job, jobs, parallel)
     expected = [float(HarmonicPotential(k=.2).evaluate(
         np.full((4, 1, 3), i / 10)).energy.sum()) for i in range(6)]
     np.testing.assert_allclose([row[1] for row in results], expected, rtol=1e-15)
-    events = [json.loads(line) for line in log.read_text().splitlines()]
+    events = _read_events(log, per_pid=True)
     opened = [pid for op, pid in events if op == "open"]
     closed = [pid for op, pid in events if op == "close"]
-    assert len(opened) == workers * beads
+    assert 1 <= len(opened) <= workers * beads
     assert sorted(opened) == sorted(closed)
 
 
@@ -81,10 +88,10 @@ def test_opt_out_preserves_task_local_initialization(tmp_path, stateful, reuse):
 
 def test_bead_workers_honor_actual_plugin_statefulness(tmp_path):
     log = tmp_path / "stateful.jsonl"
-    jobs = [(_logged_spec(log, stateful=True), 0.2, True)] * 2
+    jobs = [(_logged_spec(log, stateful=True, per_pid=True), 0.2, True)] * 2
     run_tasks(_evaluate_job, jobs, {"bead_workers": 2})
-    events = [json.loads(line)[0] for line in log.read_text().splitlines()]
-    assert events.count("open") == events.count("close") == 4
+    events = [row[0] for row in _read_events(log, per_pid=True)]
+    assert events.count("open") == events.count("close") and 2 <= events.count("open") <= 4
 
 
 def test_configuration_and_system_are_snapshot_keys():

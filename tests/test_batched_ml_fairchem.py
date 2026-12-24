@@ -12,7 +12,7 @@ ase = pytest.importorskip("ase")
 
 from fairchem.core import FAIRChemCalculator
 from fairchem.core.models.base import HydraModel
-from fairchem.core.models.uma.escn_md import eSCNMDBackbone  # register model
+from fairchem.core.models.uma.escn_md import eSCNMDBackbone  # noqa: F401  # register model
 from fairchem.core.units.mlip_unit.api.inference import MLIPInferenceCheckpoint
 from pyrpmd.potentials._batched_fairchem import FairchemBatchedPotential
 from pyrpmd.potentials.base import PotentialError

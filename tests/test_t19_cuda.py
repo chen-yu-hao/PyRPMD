@@ -216,7 +216,7 @@ def test_source_provenance_follows_imported_package_not_benchmark_checkout(tmp_p
 
 
 def _analytic_provider(symbols, *, device, dtype, **kwargs):
-    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch")
     from pyrpmd.potentials._batched_ml_base import _TensorBatchPotential
     from pyrpmd.torch_backend import TensorPESResult
 

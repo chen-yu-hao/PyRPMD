@@ -1,8 +1,6 @@
 """Actual serial propagation, properties, phase clocks, restart and reanalysis."""
 
-import copy
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest

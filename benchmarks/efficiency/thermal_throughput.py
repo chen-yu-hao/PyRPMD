@@ -79,9 +79,9 @@ def environment():
             "dirty": bool(command(["git", "status", "--porcelain"])),
             "source_sha256": {name: hashlib.sha256((source/name).read_bytes()).hexdigest() for name in (
                 "native/thermal.hpp", "native/thermal.cpp", "native/philox.h",
-                "src/pyrpmd/native_ensemble.py",
-                "src/pyrpmd/propagation.py", "src/pyrpmd/block_propagation.py",
-                "src/pyrpmd/dynamics.py", "src/pyrpmd/engine.py",
+                "src/pyrpmd/engine/native_ensemble.py",
+                "src/pyrpmd/engine/propagation.py", "src/pyrpmd/engine/block_propagation.py",
+                "src/pyrpmd/engine/dynamics.py", "src/pyrpmd/engine/engine.py",
                 "src/pyrpmd/potentials/_builtin_native.py") if (source/name).is_file()},
             "script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
             "compiler": command([os.environ.get("CXX", "c++"), "--version"]),

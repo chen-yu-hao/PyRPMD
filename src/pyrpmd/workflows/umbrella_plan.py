@@ -19,9 +19,9 @@ import re
 
 import numpy as np
 
-from ..bias import UmbrellaBias
-from ..constants import KB_AU
-from ..units import DIMS, parse_quantity
+from ..cv.bias import UmbrellaBias
+from ..core.constants import KB_AU
+from ..core.units import DIMS, parse_quantity
 from .common import _dimension, checked_integer, resolve_cvs
 
 
@@ -79,11 +79,11 @@ def _force_value(value, dimension, config, normalized):
     try:
         return parse_quantity(value, dimension)
     except ValueError as physical_error:
-        reduced_dimension = tuple(a - b for a, b in zip(dimension, DIMS["temperature"]))
+        reduced_dimension = tuple(a - b for a, b in zip(dimension, DIMS["temperature"], strict=False))
         try:
             return parse_quantity(value, reduced_dimension) * _temperature(config)
         except ValueError:
-            raise physical_error
+            raise physical_error from None
 
 
 def _force_choice(table, *, strict, path):
@@ -119,7 +119,7 @@ def _stiffness(choice, cv, config):
     result = np.empty((cv.dimension, cv.dimension))
     for i in range(cv.dimension):
         for j in range(cv.dimension):
-            dimension = tuple(e - a - b for e, a, b in zip(DIMS["energy"], dims[i], dims[j]))
+            dimension = tuple(e - a - b for e, a, b in zip(DIMS["energy"], dims[i], dims[j], strict=False))
             result[i, j] = _force_value(raw[i][j], dimension, config, normalized)
     return result
 
@@ -136,7 +136,7 @@ def _ordinary_centers(table, cv, center):
             raise ValueError("umbrella.grid needs one axis per CV")
         axes = []
         for axis_number, axis in enumerate(grid):
-            def value(raw):
+            def value(raw, axis_number=axis_number):
                 record = [0.0] * cv.dimension
                 record[axis_number] = raw
                 return center(record)[axis_number]
@@ -216,7 +216,7 @@ def _resolve_windows(config, umbrella, cv, scales):
         if not isinstance(value, (list, tuple, np.ndarray)) or len(value) != cv.dimension:
             raise ValueError("umbrella center dimension mismatch")
         return [parse_quantity(item, dim) * (scale if not atomic and isinstance(item, numbers.Real) else 1)
-                for item, dim, scale in zip(value, dims, scales)]
+                for item, dim, scale in zip(value, dims, scales, strict=False)]
 
     sources = [key for key in _SELECTORS if key in umbrella]
     if any(key in umbrella for key in ("start", "stop", "count")):
@@ -251,7 +251,7 @@ def _resolve_windows(config, umbrella, cv, scales):
         windows = umbrella["windows"]
         if not isinstance(windows, list) or not windows:
             raise ValueError("umbrella.windows must be a nonempty array of tables")
-        for index, window in enumerate(windows):
+        for _index, window in enumerate(windows):
             if not isinstance(window, Mapping) or "center" not in window:
                 raise ValueError("umbrella.windows entries need a center")
             if set(window) - _WINDOW_FIELDS:
@@ -288,7 +288,7 @@ def _resolve_windows(config, umbrella, cv, scales):
         UmbrellaBias(cv, value, stiffness)
         sampling = None
         if "sampling" in record:
-            from ..input_stages import normalize_sampling_stage
+            from ..config.input_stages import normalize_sampling_stage
             sampling_dt = config.get("sampling", {}).get("dt_au", config["dt_au"])
             sampling = normalize_sampling_stage(record["sampling"], sampling_dt,
                                                 path=f"umbrella window {index}.sampling")

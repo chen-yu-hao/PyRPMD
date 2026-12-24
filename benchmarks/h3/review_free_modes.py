@@ -169,8 +169,8 @@ def run(output, atoms=32):
         angular.append({"observable": label, "inertia_au": inertia,
                         "diffusion_per_fs": diffusion_per_fs,
                         "P2_relaxation_fs": 1/(6*diffusion_per_fs)})
-    sources = ["src/pyrpmd/dynamics.py", "src/pyrpmd/workflows/fes.py",
-               "src/pyrpmd/bias.py", "benchmarks/h3/review_free_modes.py"]
+    sources = ["src/pyrpmd/engine/dynamics.py", "src/pyrpmd/workflows/fes.py",
+               "src/pyrpmd/cv/bias.py", "benchmarks/h3/review_free_modes.py"]
     report = {"schema": "pyrpmd.h3.review-free-modes.v1",
               "created_utc": datetime.now(timezone.utc).isoformat(),
               "temperature_K": TEMPERATURE, "beads": BEADS, "timestep_fs": DT_FS,

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..opes import normalized_weights
+from ..sampling.opes import normalized_weights
 from .fes_result import estimate_fes_uncertainty
 
 
@@ -128,14 +128,14 @@ def frozen_bias_fes(streams, beta, *, bins, ranges, periods, widths,
                           else [lo - 0.05 * width, hi + 0.05 * width])
     if len(bounds) != dimension:
         raise ValueError("frozen-bias ranges do not match the selected CVs")
-    edges = [np.linspace(lo, hi, n + 1) for (lo, hi), n in zip(bounds, bins)]
+    edges = [np.linspace(lo, hi, n + 1) for (lo, hi), n in zip(bounds, bins, strict=False)]
     for values in arrays:
         for axis, period in enumerate(periods):
             if period is not None:
                 values[:, axis] = (values[:, axis] - bounds[axis][0]) % period + bounds[axis][0]
     counts = np.asarray([np.histogramdd(values, bins=edges)[0].astype(int) for values in arrays])
     raw, ess = [], []
-    for values, logs in zip(arrays, log_weights):
+    for values, logs in zip(arrays, log_weights, strict=False):
         free, effective = weighted_histogram(values, logs, edges, beta)
         raw.append(free)
         ess.append(effective)

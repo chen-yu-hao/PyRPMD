@@ -13,7 +13,7 @@ import numpy as np
 from ._batched_ml_base import _TensorBatchPotential
 from .base import BackendUnavailableError, PotentialError
 from .python import BOHR_ANGSTROM, EV_HARTREE
-from ..system import _Z
+from ..core.system import ATOMIC_NUMBERS as _Z
 
 
 class FairchemBatchedPotential(_TensorBatchPotential):
@@ -190,7 +190,7 @@ class FairchemBatchedPotential(_TensorBatchPotential):
             self._check_normalization(tasks, ("stress",))
 
     def _evaluate_tensor(self, q):
-        from ..torch_backend import TensorPESResult
+        from .base import make_tensor_pes_result
         torch = self.torch
         batch, natoms, _ = q.shape
         layout = self._layout.get(batch)
@@ -248,7 +248,7 @@ class FairchemBatchedPotential(_TensorBatchPotential):
                 if not isinstance(stress, torch.Tensor) or stress.shape not in ((batch, 3, 3), (batch, 9)):
                     raise PotentialError("fairchem model does not provide the requested stress")
                 virial = -stress.reshape(batch, 3, 3).detach() * torch.linalg.det(cell).abs() * self.energy_factor
-        return TensorPESResult(energy, forces, virial)
+        return make_tensor_pes_result(energy, forces, virial)
 
     def close(self):
         super().close()

@@ -136,11 +136,13 @@ def _canonical(value):
 
 def source_identity():
     """Hash the sources that define this study, its model and sampling measure."""
-    root = Path(adaptive_module.__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[2]
     paths = [Path(__file__).resolve(), Path(example.__file__).resolve()]
     paths.extend(root / "src/pyrpmd" / p for p in (
-        "adaptive_nrpmd.py", "thermal_nrpmd.py", "nonadiabatic.py", "dynamics.py",
-        "bias.py", "cv.py", "analysis/fes.py", "electrochemistry/nonadiabatic.py",
+        "nonadiabatic/adaptive_nrpmd.py", "nonadiabatic/thermal_nrpmd.py",
+        "nonadiabatic/nonadiabatic.py", "engine/dynamics.py",
+        "cv/bias.py", "cv/cv.py", "analysis/fes.py",
+        "electrochemistry/nonadiabatic.py",
         "electrochemistry/potentials.py", "electrochemistry/reservoir.py",
     ))
     hashes = {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest() for p in paths}

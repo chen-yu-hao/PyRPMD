@@ -20,7 +20,6 @@ import pyrpmd
 from pyrpmd import (
     DoubleWellPotential,
     Dynamics,
-    FreePotential,
     HarmonicPotential,
     JobSpec,
     MorsePairPotential,

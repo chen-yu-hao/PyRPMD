@@ -569,7 +569,6 @@ def test_real_bkmp2_3d_h3_rph_and_dvr_models():
 def test_real_bkmp2_h3_validity_gates_across_temperatures():
     """Verify H + H2 (BKMP2) 200 K truncation/plane-bath gates and 200/300/400 K path self-consistency."""
     from benchmarks.h3.pes import build as build_bkmp2
-    from pyrpmd.analysis.subspace_paths import mep_core
     from pyrpmd.analysis.subspace_quantum import quantum_solver_plan
     from pyrpmd.constants import AMU_TO_AU, KB_AU
     from pyrpmd.cv import RPMDrateCoordinate

@@ -1,6 +1,5 @@
 """Small fake-worker oracles for the scheduling layer; no PES or MC sampling."""
 from concurrent.futures import ThreadPoolExecutor
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,7 +32,7 @@ def fake_arrays(seed, count, warmup=2):
 
 def write_fake_stage(campaign, protocol_path, seed, stage):
     campaign, protocol_path = Path(campaign), Path(protocol_path)
-    protocol = json.loads(protocol_path.read_text())
+    json.loads(protocol_path.read_text())
     directory = campaign / f"seed-{seed}"
     settings = json.loads((directory / "settings.json").read_text())
     arrays = fake_arrays(seed, stage, settings["warmup"])
@@ -328,7 +327,7 @@ def test_paper_point_or_incomplete_cohort_cannot_authorize_extension(cohort):
 
 
 def test_import_path_must_be_the_guarded_source(monkeypatch, tmp_path):
-    expected = scheduler.ROOT / "src/pyrpmd/constants.py"
+    expected = scheduler.ROOT / "src/pyrpmd/core/constants.py"
     other = tmp_path / "constants.py"; other.write_bytes(expected.read_bytes())
     monkeypatch.setattr(scheduler.importlib, "import_module", lambda name: SimpleNamespace(__file__=str(other)))
     with pytest.raises(ValueError, match="imported source differs"):

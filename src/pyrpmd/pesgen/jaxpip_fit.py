@@ -18,7 +18,7 @@ import tomllib
 import numpy as np
 from scipy.optimize import minimize
 
-from ..constants import BOHR_ANGSTROM, EV_TO_AU
+from ..core.constants import BOHR_ANGSTROM, EV_TO_AU
 from .jaxpip_data import (SPLITS, checked_json, load_dataset, member, output_lock,
                           write_checked)
 from .reference import atomic_json, canonical_hash, file_hash

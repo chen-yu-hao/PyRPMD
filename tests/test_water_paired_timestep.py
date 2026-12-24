@@ -15,7 +15,7 @@ from benchmarks.water import native_reference as native
 from benchmarks.water.campaign import atomic_npz, sha256
 
 # Reuse the excluded all-eight metadata fixture, not any live/historical data.
-from test_water_preparation_coordinator import cohort, update_assessment, write_json
+from test_water_preparation_coordinator import cohort, update_assessment, write_json  # noqa: F401
 
 
 @pytest.fixture
@@ -179,7 +179,7 @@ def test_incomplete_or_nonfinite_pairs_cannot_produce_statistics(fine):
 
 
 @pytest.fixture
-def registered_control(cohort, tmp_path, monkeypatch):
+def registered_control(cohort, tmp_path, monkeypatch):  # noqa: F811
     monkeypatch.setattr(control, "source_identity", lambda: {**cohort.runner_identity(), "fixture-control": "c"*64})
     protocol = tmp_path / "control-protocol.json"
     write_json(protocol, {"schema": "pyrpmd.water-eight-chain-paired-timestep-protocol.v1",

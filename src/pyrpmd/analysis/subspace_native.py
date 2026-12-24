@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .subspace_rpmd import _RingPolymer
+from .subspace_ring import _RingPolymer
 
 
 class NativeRingPolymer(_RingPolymer):

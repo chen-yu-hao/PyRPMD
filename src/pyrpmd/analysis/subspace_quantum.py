@@ -52,6 +52,7 @@ from scipy.linalg import eigh, schur
 from scipy.linalg.lapack import ztrsyl
 from scipy.special import ive
 
+from ..core.errors import PyRPMDError
 from .subspace_model import SubspaceModel
 
 
@@ -142,7 +143,7 @@ class _GridOperators:
         self.model = model
         self.shape = model.shape
         self.size = int(np.prod(self.shape))
-        self.kinetic = [sinc_dvr_kinetic(a, m) for a, m in zip(model.axes, model.masses)]
+        self.kinetic = [sinc_dvr_kinetic(a, m) for a, m in zip(model.axes, model.masses, strict=False)]
         self.potential = np.asarray(model.values, dtype=float)
         self.product = np.broadcast_to(
             (model.axes[0] > model.dividing_surface).astype(float).reshape((-1,) + (1,) * (model.dimension - 1)),
@@ -210,7 +211,7 @@ def _transverse_partition(model: SubspaceModel, beta: float, shift: float) -> tu
     slice_potential = np.asarray(model.energy(points), dtype=float).ravel()
     hamiltonian = np.diag(slice_potential)
     shape = tuple(len(a) for a in axes)
-    for index, (axis, mass) in enumerate(zip(axes, model.masses[1:])):
+    for index, (axis, mass) in enumerate(zip(axes, model.masses[1:], strict=False)):
         left = int(np.prod(shape[:index]))
         right = int(np.prod(shape[index + 1:]))
         hamiltonian = hamiltonian + np.kron(np.kron(np.eye(left), sinc_dvr_kinetic(axis, mass)), np.eye(right))
@@ -324,7 +325,7 @@ def _iterative_memory_mb(model, max_flux_states=256):
 _DENSE_ONLY_OPTIONS = ("truncation_energy", "energy_floor", "slice normalization")
 
 
-class DenseRouteUnavailable(ValueError):
+class DenseRouteUnavailable(PyRPMDError, ValueError):
     """The requested options need the dense route, but the grid does not fit it.
 
     A ``ValueError`` for compatibility.  ``diagnostic`` is the solver plan of
@@ -412,7 +413,7 @@ def quantum_solver_plan(model: SubspaceModel, *, method: str = "auto", dense_lim
                                          min_quanta=quanta_limit)
     used = (truncation_energy is not None, energy_floor is not None, normalization == "slice")
     plan = _route_plan(model, retained, method=method, dense_limit=dense_limit,
-                       dense_only=[name for name, on in zip(_DENSE_ONLY_OPTIONS, used) if on],
+                       dense_only=[name for name, on in zip(_DENSE_ONLY_OPTIONS, used, strict=False) if on],
                        normalization=normalization, max_flux_states=max_flux_states,
                        memory_limit_mb=memory_limit_mb)
     if "truncation_margin" in margin_info:
@@ -1026,7 +1027,7 @@ def exact_quantum_rate(
     retained = operators.size if keep is None else len(keep)
     used = (keep is not None, energy_floor is not None, normalization != "default")
     plan = _route_plan(model, retained, method=method, dense_limit=dense_limit,
-                       dense_only=[name for name, on in zip(_DENSE_ONLY_OPTIONS, used) if on],
+                       dense_only=[name for name, on in zip(_DENSE_ONLY_OPTIONS, used, strict=False) if on],
                        normalization=normalization, max_flux_states=max_flux_states, memory_limit_mb=None)
     if not plan["feasible"]:
         # Refused before any propagation or factorisation: a structured diagnostic, not a generic error.
@@ -1079,3 +1080,5 @@ dense_rate_matrix = _dense_rate_matrix
 
 __all__ = ["DenseRouteUnavailable", "QuantumRateResult", "absorbing_potential", "exact_quantum_rate",
            "quantum_solver_plan", "sinc_dvr_kinetic", "dense_rate_matrix", "_dense_rate_matrix"]
+
+json_safe = _json_safe

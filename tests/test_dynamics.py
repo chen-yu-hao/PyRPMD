@@ -197,5 +197,21 @@ class ThermalTests(unittest.TestCase):
         )
 
 
+    def test_thermalize_native_eligibility_failure_raises_runtime_error(self):
+        class PythonOnlyPES:
+            def evaluate(self, q):
+                return 0.5 * np.sum(q * q, axis=(1, 2)), -q
+
+        dyn = Dynamics(
+            PythonOnlyPES(), [1.0], 2.0, 2, 0.05, seed=11, loop_backend="native"
+        )
+        state = State(np.ones((2, 1, 3)) * 0.1, np.zeros((2, 1, 3)))
+        before_q, before_p = state.q.copy(), state.p.copy()
+        with self.assertRaisesRegex(RuntimeError, "native sampling block required"):
+            dyn.thermalize(state, 1, thermostat="pile-l")
+        np.testing.assert_array_equal(state.q, before_q)
+        np.testing.assert_array_equal(state.p, before_p)
+        self.assertEqual(state.step, 0)
+
 if __name__ == "__main__":
     unittest.main()

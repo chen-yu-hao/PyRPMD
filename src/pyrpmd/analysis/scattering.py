@@ -14,8 +14,8 @@ from functools import partial
 
 import numpy as np
 
-from ..validation import checked_integer as _integer
-from ..validation import finite_positive
+from ..core.validation import checked_integer as _integer
+from ..core.validation import finite_positive
 
 _STATUSES = ("product", "nonreactive", "unresolved", "failed")
 _INITIALIZATION_MODES = ("independent", "parent_chain", "unknown")

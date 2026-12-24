@@ -102,7 +102,7 @@ def main():
              for scheme in ("cayley-bcb", "normal-mode-bab")
              for beads, atoms in ((1, 1), (8, 3), (32, 3), (64, 50))
              for half in (False, True)]
-    source = Path(__file__).resolve().parents[2] / "src/pyrpmd/dynamics.py"
+    source = Path(__file__).resolve().parents[2] / "src/pyrpmd/engine/dynamics.py"
     report = {
         "purpose": "NumPy free-ring kernel microbenchmark; not a chemistry speedup",
         "platform": platform.platform(), "python": sys.version, "numpy": np.__version__,

@@ -15,8 +15,8 @@ import math
 from pathlib import Path
 import tomllib
 
-from pyrpmd.io import file_sha256, fingerprint_payload, jsonable
-from pyrpmd.propagation import scientific_config
+from pyrpmd.core.io import file_sha256, fingerprint_payload, jsonable
+from pyrpmd.engine.propagation import scientific_config
 
 _jsonable = partial(jsonable, dataclasses="asdict", callables=False, to_dict="ignore")
 
@@ -45,7 +45,7 @@ def _checkpoint_clock_matches(elapsed, steps, dt):
 
 
 def _load_npz(path, *, expected_kind=None):
-    from ..checkpoint import CheckpointError, load_checkpoint
+    from ..core.checkpoint import CheckpointError, load_checkpoint
 
     with load_checkpoint(path, expected_kind=expected_kind) as data:
         meta = json.loads(str(data["metadata"].item()))

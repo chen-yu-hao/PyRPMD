@@ -8,18 +8,18 @@ from pathlib import Path
 import numpy as np
 
 from ..analysis.fes import (
-    _block_resample,
-    _bootstrap_block_plan,
-    _rate_bootstrap_statistics,
+    block_resample as _block_resample,
+    bootstrap_block_plan as _bootstrap_block_plan,
+    rate_bootstrap_statistics as _rate_bootstrap_statistics,
     umbrella_integration,
 )
-from ..constants import AU_RATE_TO_CM3_S
-from ..input import rate_pmf_options, rate_pmf_stage
-from ..propagation import combine_propagation_stats
+from ..core.constants import AU_RATE_TO_CM3_S
+from ..config.input import rate_pmf_options, rate_pmf_stage
+from ..engine.propagation import combine_propagation_stats
 from .prepare import prepare_rate, prepared_system
-from ..checkpoint import atomic_savez as _atomic_npz
-from ..io import write_report_json as write_json, report_jsonable as jsonable
-from .fes import resolve_umbrellas
+from ..core.checkpoint import atomic_savez as _atomic_npz
+from ..core.io import write_report_json as write_json, report_jsonable as jsonable
+from ._umbrella_core import resolve_umbrellas
 from .rate_constraints import rate_coordinate
 
 FLUX_MEASURE = "delta(xi-x) * sqrt(grad(xi) M^-1 grad(xi)/(2*pi*beta))"
@@ -32,7 +32,7 @@ def _stream_state_checks(streams, coordinate):
     coordinate object used by the rate workflow. A stream on the far branch
     of xi=s0/(s0-s1) is not a sample of the requested window.
     """
-    from ..cv import RPMDrateCoordinate
+    from ..cv.cv import RPMDrateCoordinate
 
     if not isinstance(coordinate, RPMDrateCoordinate):
         return []
@@ -105,7 +105,7 @@ def _prepare(config, system, output, return_system=False, *, _preparation=None, 
 
         read_source(result, system)
     elif result["reaction"].get("definition") and rate_pmf_stage(result, system) is None:
-        from .fes import validate_fes_request
+        from ._umbrella_core import validate_fes_request
 
         # In inference mode the coordinate was unavailable during structural
         # input preflight. Validate its complete sampling plan now, before any
@@ -364,7 +364,7 @@ def _ui_rate_pmf(sampled, config, centers, samples, stiffness, options):
     auto_min_blocks = _auto_rate_min_blocks(config)
     stream_groups = None
     if auto_min_blocks:
-        from ..analysis.mbar import _identical_rows
+        from ..analysis.mbar import identical_rows as _identical_rows
 
         _, stream_groups = _identical_rows(np.column_stack((centers, stiffness)))
     block_plan = _bootstrap_block_plan(
@@ -381,7 +381,7 @@ def _ui_rate_pmf(sampled, config, centers, samples, stiffness, options):
             record = {"draw": draw, "valid": False, "reason": None}
             draws = [
                 _block_resample(s, block, rng)
-                for s, block in zip(samples, block_plan["block_lengths"])
+                for s, block in zip(samples, block_plan["block_lengths"], strict=False)
             ]
             try:
                 fb, _ = umbrella_integration(
@@ -429,7 +429,7 @@ def _ui_rate_pmf(sampled, config, centers, samples, stiffness, options):
         stiffness=stiffness,
     )
     window_moments = []
-    for i, (values, center, spring) in enumerate(zip(samples, centers, stiffness)):
+    for i, (values, center, spring) in enumerate(zip(samples, centers, stiffness, strict=False)):
         mean, std = float(np.mean(values)), float(np.std(values))
         z = (np.asarray(values) - mean) / std if std else None
         window_moments.append({
@@ -857,34 +857,28 @@ def _pmf_and_parent_tasks(sampled, config, system, output, options, executor=Non
         from .rate_plan import rate_pmf_plan
 
         diagnostics["plan"] = rate_pmf_plan(config)
+    return _finalize_pmf_diagnostics_and_parents(
+        diagnostics, estimate, sampled, pmf_options, config, system, output, options, streams, centers, xi
+    )
+
+
+def _finalize_pmf_diagnostics_and_parents(
+    diagnostics, estimate, sampled, pmf_options, config, system, output, options, streams, centers, xi
+):
     for key in (
-        "support",
-        "solver",
-        "bootstrap",
-        "window_moments",
-        "ui_comparison",
-        "ui_mbar_comparison",
-        "effective_samples_per_stream",
-        "weight_ess",
-        "source",
-        "source_method",
-        "source_reweighted",
-        "source_sha256",
-        "barrier_uncertainty",
-        "supported_draw_barrier_standard_error_hartree",
+        "support", "solver", "bootstrap", "window_moments", "ui_comparison",
+        "ui_mbar_comparison", "effective_samples_per_stream", "weight_ess",
+        "source", "source_method", "source_reweighted", "source_sha256",
+        "barrier_uncertainty", "supported_draw_barrier_standard_error_hartree",
         "supported_draw_barrier_percentile_95_ci_hartree",
-        "diagnostic_free_energy_barrier_hartree",
-        "weight_diagnostics",
-        "window_anomalies",
-        "stream_state_checks",
-        "gates",
+        "diagnostic_free_energy_barrier_hartree", "weight_diagnostics",
+        "window_anomalies", "stream_state_checks", "gates",
     ):
         if key in estimate:
             diagnostics[key] = estimate[key]
     if "adaptive_umbrella" in sampled["summary"]:
         diagnostics["adaptive_umbrella"] = copy.deepcopy(sampled["summary"]["adaptive_umbrella"])
     diagnostics["uncertainty"] = dict(estimate["barrier_uncertainty"])
-    # Retain the historical singular reason while exposing all support limits.
     diagnostics["uncertainty"]["reason"] = diagnostics["uncertainty"].get("reason") or (
         None if diagnostics["uncertainty"]["available"] else (
             "pmf_bootstrap_contains_unsupported_draws"
@@ -908,15 +902,8 @@ def _pmf_and_parent_tasks(sampled, config, system, output, options, executor=Non
         source = streams[nearest[(chain // len(permutations)) % len(nearest)]]["last_q"]
         initial_q = np.empty_like(source)
         initial_q[:, list(permutations[chain % len(permutations)]), :] = source
-        tasks.append(
-            {
-                "config": config,
-                "system": system,
-                "options": options,
-                "chain": chain,
-                "xi_star": xi,
-                "initial_q": initial_q,
-                "output": str(output),
-            }
-        )
+        tasks.append({
+            "config": config, "system": system, "options": options,
+            "chain": chain, "xi_star": xi, "initial_q": initial_q, "output": str(output),
+        })
     return diagnostics, tasks

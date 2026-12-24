@@ -365,6 +365,14 @@ class SubspaceCorrection:
         return cls.from_dict(json.loads(Path(path).read_text(encoding="utf-8")))
 
 
+_EXECUTION_HANDLER = None
+
+
+def register_subspace_execution_handler(handler) -> None:
+    global _EXECUTION_HANDLER
+    _EXECUTION_HANDLER = handler
+
+
 def subspace_correction(
     model: SubspaceModel,
     beta: float,
@@ -384,9 +392,11 @@ def subspace_correction(
     whose nodes must be a subset of it.
     """
     if execution is not None:
-        from .subspace_execution import subspace_corrections
+        if _EXECUTION_HANDLER is None:
+            from importlib import import_module
 
-        return subspace_corrections({"correction": {
+            import_module("pyrpmd.workflows.subspace.execution")
+        return _EXECUTION_HANDLER({"correction": {
             "model": model, "beta": beta, "nbeads": nbeads, "quantum_options": quantum_options,
             "rpmd_options": rpmd_options, "rpmd_model": rpmd_model,
         }}, execution=execution)["correction"]
@@ -581,7 +591,7 @@ def nested_subspace_sensitivity(corrections: Sequence[SubspaceCorrection], *, to
     if len({c.dimension for c in items}) != len(items):
         raise ValueError("nested corrections must have distinct dimensions")
     steps = []
-    for low, high in zip(items, items[1:]):
+    for low, high in zip(items, items[1:], strict=False):
         change = high.log_factor - low.log_factor
         sigma = float(np.hypot(low.log_standard_error, high.log_standard_error))
         if abs(change) <= tolerance and sigma <= tolerance:
@@ -650,7 +660,7 @@ def correct_rate_run(directory, correction, *, output=None, beta_rtol: float = 1
     A run without a publishable ``rate_*`` keeps ``corrected_rate`` empty and
     only reports the corrected point estimate.
     """
-    from ..io import file_sha256, write_json
+    from ..core.io import file_sha256, write_json
     from .rate_io import _root
 
     if not isinstance(correction, SubspaceCorrection):
@@ -981,7 +991,7 @@ def subspace_instanton_defect(
     breakdowns (such as two-negative-mode SCT instantons at low temperature)
     are flagged with ``valid = False``.
     """
-    from ..instanton import InstantonError, _phase_projected_spectrum
+    from ..engine.instanton import InstantonError, phase_projected_spectrum
 
     if not isinstance(model, SubspaceModel):
         raise TypeError("model must be a SubspaceModel")
@@ -1146,7 +1156,7 @@ def subspace_instanton_defect(
     phase_residual = (float(np.linalg.norm(h_ring @ tangent))
                       / max(curvature_scale * tangent_norm, np.finfo(float).tiny))
     if not collapsed and tangent_norm > 1e-12 and (raw_neg_modes <= 1 or phase_residual <= phase_tolerance):
-        spectrum = _phase_projected_spectrum(h_ring, tangent)
+        spectrum = phase_projected_spectrum(h_ring, tangent)
     else:
         spectrum = raw_spectrum
     neg_modes = int(np.count_nonzero(spectrum < -mode_cutoff))
@@ -1299,39 +1309,12 @@ def _projected_ring_spectrum(h_blocks: np.ndarray, omega_n: float, zero_basis: n
     return np.sort(vals), shift
 
 
-def full_instanton_defect(
-    energy,
-    gradient,
-    masses: Sequence[float] | np.ndarray,
-    beta: float,
-    saddle: Sequence[float] | np.ndarray,
-    *,
-    rigid_body: bool = True,
-    refine: bool = True,
-    nbeads: int = 64,
-    hessian=None,
-    gradient_batch=None,
-    hessian_displacement: float = 1e-3,
-    ts_gradient_tolerance: float = 1e-5,
-    tolerance: float = 1e-8,
-    max_iterations: int = 300,
-    hessian_update_interval: int = 8,
-    trust_radius: float = 0.5,
-    phase_tolerance: float = 0.05,
-    raise_on_invalid: bool = False,
-) -> dict:
-    """Steepest-descent RPMD defect ``eps_SD(H)`` of a general ``D``-dimensional potential.
-
-    Supports both molecular ``3N`` Cartesian potentials (``rigid_body=True``,
-    global translations and rotations removed) and abstract or orthogonally
-    rotated ``D``-dimensional model potentials (``rigid_body=False``).  When
-    ``refine=True`` the supplied transition-state guess ``saddle`` is first
-    refined to a stationary first-order saddle by partitioned RFO, and the
-    initial half-ring bounce seed is bounded inside the local barrier dome so
-    pre-reaction wells and complexes do not trap the seed.
-    """
-    from ..constants import KB_AU
-    from ..instanton import InstantonError, _bofill_update
+def _resolve_instanton_saddle(
+    gradient, hessian, masses, beta, saddle, *,
+    rigid_body, refine, nbeads, hessian_displacement, ts_gradient_tolerance, raise_on_invalid,
+):
+    from ..core.constants import KB_AU
+    from ..engine.instanton import InstantonError
     from .subspace_paths import _vibrational_basis, mass_weighted_hessian, refine_saddle
 
     x0 = np.asarray(saddle, dtype=float).ravel()
@@ -1370,7 +1353,7 @@ def full_instanton_defect(
             )
             if raise_on_invalid:
                 raise InstantonError(reason)
-            return {
+            return None, {
                 "regime": "invalid_saddle", "below_crossover": None, "beta": beta,
                 "temperature_kelvin": temperature_k, "crossover_beta": None,
                 "crossover_temperature_kelvin": None, "barrier_frequency": None,
@@ -1397,7 +1380,7 @@ def full_instanton_defect(
             reason = f"supplied saddle is not a stationary first-order saddle (negative_modes={neg}, |grad|={grad_cart:.3g})"
             if raise_on_invalid:
                 raise InstantonError(reason)
-            return {
+            return None, {
                 "regime": "invalid_saddle", "below_crossover": None, "beta": beta,
                 "temperature_kelvin": temperature_k, "crossover_beta": None,
                 "crossover_temperature_kelvin": None, "barrier_frequency": None,
@@ -1411,24 +1394,29 @@ def full_instanton_defect(
     crossover_beta = 2.0 * np.pi / omega_b
     crossover_k = 1.0 / (KB_AU * crossover_beta)
     if beta * omega_b <= 2.0 * np.pi * (1.0 + 1e-6):
-        return {
-            "regime": "above_crossover",
-            "below_crossover": False,
-            "beta": beta,
-            "temperature_kelvin": temperature_k,
-            "crossover_beta": float(crossover_beta),
-            "crossover_temperature_kelvin": float(crossover_k),
-            "barrier_frequency": float(omega_b),
-            "saddle": x_ts.tolist(),
-            "factor": 1.0,
-            "log_factor": 0.0,
-            "eta1": None,
-            "nbeads": nbeads,
-            "negative_modes": 0,
-            "converged": True,
-            "valid": True,
-            "failure_reason": None,
+        return None, {
+            "regime": "above_crossover", "below_crossover": False, "beta": beta,
+            "temperature_kelvin": temperature_k, "crossover_beta": float(crossover_beta),
+            "crossover_temperature_kelvin": float(crossover_k), "barrier_frequency": float(omega_b),
+            "saddle": x_ts.tolist(), "factor": 1.0, "log_factor": 0.0, "eta1": None,
+            "nbeads": nbeads, "negative_modes": 0, "converged": True, "valid": True, "failure_reason": None,
         }
+    return {
+        "d": d, "beta": beta, "nbeads": nbeads, "temperature_k": temperature_k,
+        "coord_masses": coord_masses, "sqrt_m": sqrt_m, "inv_sqrt_m": inv_sqrt_m,
+        "x_ts": x_ts, "omega_b": omega_b, "mode": mode,
+        "crossover_beta": crossover_beta, "crossover_k": crossover_k,
+    }, None
+
+
+def _optimize_half_ring_instanton(
+    ctx, gradient, gradient_batch, hessian, *,
+    rigid_body, hessian_displacement, tolerance, max_iterations, hessian_update_interval, trust_radius,
+):
+    from ..engine.instanton import bofill_update
+
+    d, beta, nbeads = ctx["d"], ctx["beta"], ctx["nbeads"]
+    coord_masses, sqrt_m, inv_sqrt_m = ctx["coord_masses"], ctx["sqrt_m"], ctx["inv_sqrt_m"]
 
     def grad_q(q_batch):
         q_arr = np.asarray(q_batch, dtype=float).reshape(-1, d)
@@ -1453,21 +1441,17 @@ def full_instanton_defect(
         eye = step_mw * np.eye(d)
         plus = (q_arr[:, None, :] + eye[None, :, :]).reshape(n_b * d, d)
         minus = (q_arr[:, None, :] - eye[None, :, :]).reshape(n_b * d, d)
-        gp = grad_q(plus).reshape(n_b, d, d)
-        gm = grad_q(minus).reshape(n_b, d, d)
-        h_mw = (gp - gm) / (2.0 * step_mw)
+        h_mw = (grad_q(plus).reshape(n_b, d, d) - grad_q(minus).reshape(n_b, d, d)) / (2.0 * step_mw)
         return 0.5 * (h_mw + h_mw.transpose(0, 2, 1))
 
     half = nbeads // 2
-    mapping = np.concatenate((np.arange(half), np.arange(half - 1, -1, -1)))
     omega_n = nbeads / beta
-    q_saddle = x_ts * sqrt_m
-    osc_length = 1.0 / np.sqrt(max(omega_b, 1e-12))
-    base_amp = 2.2 * osc_length
-    amplitude = base_amp * np.sqrt(max(1.0 - (2.0 * np.pi / (beta * omega_b)) ** 2, 0.02))
-    amplitude = _dome_bounded_amplitude(grad_q, q_saddle, mode, amplitude)
+    q_saddle = ctx["x_ts"] * sqrt_m
+    osc_length = 1.0 / np.sqrt(max(ctx["omega_b"], 1e-12))
+    amplitude = 2.2 * osc_length * np.sqrt(max(1.0 - (2.0 * np.pi / (beta * ctx["omega_b"])) ** 2, 0.02))
+    amplitude = _dome_bounded_amplitude(grad_q, q_saddle, ctx["mode"], amplitude)
     angles = 2.0 * np.pi * (np.arange(half) + 0.5) / nbeads
-    x_half = q_saddle[None, :] + amplitude * np.cos(angles)[:, None] * mode[None, :]
+    x_half = q_saddle[None, :] + amplitude * np.cos(angles)[:, None] * ctx["mode"][None, :]
 
     def half_grad(x):
         g_loc = grad_q(x)
@@ -1489,10 +1473,6 @@ def full_instanton_defect(
                 jac[k, :, k + 1, :] -= eye
         return jac.reshape(half * d, half * d)
 
-    radius = max(float(trust_radius) * float(np.mean(sqrt_m)), 0.5 * osc_length)
-    max_radius = radius
-    z = x_half.ravel()
-
     def projected_half_grad(z_vec):
         xh = z_vec.reshape(half, d)
         raw_g = half_grad(xh)
@@ -1501,13 +1481,15 @@ def full_instanton_defect(
             raw_g = raw_g - rb @ (rb.T @ raw_g)
         return raw_g, rb
 
+    radius = max(float(trust_radius) * float(np.mean(sqrt_m)), 0.5 * osc_length)
+    max_radius = radius
+    z = x_half.ravel()
     g, rb_half = projected_half_grad(z)
     residual = float(np.max(np.abs(g.reshape(half, d) * sqrt_m[None, :])))
     converged = residual <= tolerance
     if not converged:
         h_mat = half_jac(x_half)
-        fresh_hessian = True
-        since_refresh = 0
+        fresh_hessian, since_refresh = True, 0
         for _ in range(int(max_iterations)):
             h_work = h_mat
             if rb_half.shape[1]:
@@ -1531,8 +1513,7 @@ def full_instanton_defect(
                 delta *= radius / bead_step
             if neg_half == 1:
                 g_norm = float(np.linalg.norm(g))
-                alpha = 1.0
-                accepted = False
+                alpha, accepted = 1.0, False
                 for _ in range(5):
                     trial_z = z + alpha * delta
                     trial_g, trial_rb = projected_half_grad(trial_z)
@@ -1544,8 +1525,7 @@ def full_instanton_defect(
                 if not accepted and not fresh_hessian:
                     h_mat = half_jac(z.reshape(half, d))
                     radius = max(radius, 0.25 * max_radius)
-                    fresh_hessian = True
-                    since_refresh = 0
+                    fresh_hessian, since_refresh = True, 0
                     continue
                 step_taken = (alpha * delta) if accepted else (0.25 * delta)
                 if not accepted:
@@ -1555,7 +1535,7 @@ def full_instanton_defect(
                     radius = max(0.5 * radius, 1e-6)
                 elif alpha == 1.0 and bead_step >= 0.9 * radius:
                     radius = min(max_radius, 1.5 * radius)
-                h_mat, _ = _bofill_update(h_mat, step_taken, trial_g - g)
+                h_mat, _ = bofill_update(h_mat, step_taken, trial_g - g)
                 z, g, rb_half, residual = trial_z, trial_g, trial_rb, trial_res
                 fresh_hessian = False
                 since_refresh += 1
@@ -1564,12 +1544,8 @@ def full_instanton_defect(
                     break
                 if hessian_update_interval and since_refresh >= int(hessian_update_interval):
                     h_mat = half_jac(z.reshape(half, d))
-                    fresh_hessian = True
-                    since_refresh = 0
+                    fresh_hessian, since_refresh = True, 0
             else:
-                # Outside the 1-negative-mode bounce basin (e.g. expanding from a
-                # dome-bounded seed across the action inflection point): take the
-                # P-RFO saddle step and refresh the exact half-ring Hessian.
                 trial_z = z + delta
                 trial_g, trial_rb = projected_half_grad(trial_z)
                 trial_res = float(np.max(np.abs(trial_g.reshape(half, d) * sqrt_m[None, :])))
@@ -1578,21 +1554,24 @@ def full_instanton_defect(
                     converged = True
                     break
                 h_mat = half_jac(z.reshape(half, d))
-                fresh_hessian = True
-                since_refresh = 0
-
+                fresh_hessian, since_refresh = True, 0
     x_half = z.reshape(half, d)
-    q_ring = x_half[mapping]
-    h_blocks = hess_q(x_half)[mapping]
+    mapping = np.concatenate((np.arange(half), np.arange(half - 1, -1, -1)))
+    return x_half[mapping], hess_q(x_half)[mapping], residual, converged, osc_length
+
+
+def _evaluate_full_instanton_spectrum(ctx, q_ring, h_blocks, residual, converged, osc_length, *, rigid_body, phase_tolerance, raise_on_invalid):
+    from ..engine.instanton import InstantonError
+
+    d, beta, nbeads = ctx["d"], ctx["beta"], ctx["nbeads"]
+    omega_n = nbeads / beta
     spread = float(np.max(np.ptp(q_ring, axis=0)))
     collapsed = spread <= 1e-4 * min(1.0, osc_length)
-
-    rigid_basis = _ring_rigid_modes(q_ring, coord_masses, rigid_body)
+    rigid_basis = _ring_rigid_modes(q_ring, ctx["coord_masses"], rigid_body)
     raw_spec, _ = _projected_ring_spectrum(h_blocks, omega_n, rigid_basis)
     curvature_scale = max(abs(float(raw_spec[0])), np.finfo(float).tiny)
     mode_cutoff = 1e-4 * curvature_scale
     raw_neg_modes = int(np.count_nonzero(raw_spec < -mode_cutoff))
-
     freqs = np.fft.fftfreq(nbeads)
     tangent = np.fft.ifft(2j * np.pi * freqs[:, None] * np.fft.fft(q_ring, axis=0), axis=0).real.ravel()
     tangent_norm = float(np.linalg.norm(tangent))
@@ -1601,9 +1580,12 @@ def full_instanton_defect(
         2.0 * t_ring - np.roll(t_ring, 1, axis=0) - np.roll(t_ring, -1, axis=0)
     )
     phase_residual = float(np.linalg.norm(ht_ring)) / max(curvature_scale * tangent_norm, np.finfo(float).tiny)
-
     if not collapsed and tangent_norm > 1e-12 and (raw_neg_modes <= 1 or phase_residual <= phase_tolerance):
-        zero_basis = np.column_stack([rigid_basis, tangent / tangent_norm]) if rigid_basis.shape[1] else (tangent / tangent_norm)[:, None]
+        zero_basis = (
+            np.column_stack([rigid_basis, tangent / tangent_norm])
+            if rigid_basis.shape[1]
+            else (tangent / tangent_norm)[:, None]
+        )
         spectrum, _ = _projected_ring_spectrum(h_blocks, omega_n, zero_basis)
     else:
         spectrum = raw_spec
@@ -1625,58 +1607,70 @@ def full_instanton_defect(
     if eta1 is None or not np.isfinite(eta1) or eta1 <= 0.0:
         reasons.append("full instanton unstable frequency eta1 is not positive")
 
+    base_out = {
+        "regime": "below_crossover", "below_crossover": True, "beta": beta,
+        "temperature_kelvin": ctx["temperature_k"],
+        "crossover_beta": float(ctx["crossover_beta"]),
+        "crossover_temperature_kelvin": float(ctx["crossover_k"]),
+        "barrier_frequency": float(ctx["omega_b"]),
+        "eta1": eta1, "nbeads": nbeads, "spread": spread,
+        "gradient_max": residual, "negative_modes": neg_modes,
+        "raw_negative_modes": raw_neg_modes, "phase_mode_relative_residual": phase_residual,
+    }
     if reasons:
         reason = "; ".join(reasons)
         if raise_on_invalid:
             raise InstantonError(reason)
-        return {
-            "regime": "below_crossover",
-            "below_crossover": True,
-            "beta": beta,
-            "temperature_kelvin": temperature_k,
-            "crossover_beta": float(crossover_beta),
-            "crossover_temperature_kelvin": float(crossover_k),
-            "barrier_frequency": float(omega_b),
-            "factor": float("nan"),
-            "log_factor": float("nan"),
-            "eta1": eta1,
-            "nbeads": nbeads,
-            "spread": spread,
-            "gradient_max": residual,
-            "negative_modes": neg_modes,
-            "raw_negative_modes": raw_neg_modes,
-            "phase_mode_relative_residual": phase_residual,
-            "converged": converged,
-            "valid": False,
-            "failure_reason": reason,
-        }
-
+        return {**base_out, "factor": float("nan"), "log_factor": float("nan"),
+                "converged": converged, "valid": False, "failure_reason": reason}
     factor = float(2.0 * np.pi / (beta * eta1))
-    return {
-        "regime": "below_crossover",
-        "below_crossover": True,
-        "beta": beta,
-        "temperature_kelvin": temperature_k,
-        "crossover_beta": float(crossover_beta),
-        "crossover_temperature_kelvin": float(crossover_k),
-        "barrier_frequency": float(omega_b),
-        "factor": factor,
-        "log_factor": float(np.log(factor)),
-        "eta1": eta1,
-        "nbeads": nbeads,
-        "spread": spread,
-        "gradient_max": residual,
-        "negative_modes": neg_modes,
-        "raw_negative_modes": raw_neg_modes,
-        "phase_mode_relative_residual": phase_residual,
-        "converged": True,
-        "valid": True,
-        "failure_reason": None,
-    }
+    return {**base_out, "factor": factor, "log_factor": float(np.log(factor)),
+            "converged": True, "valid": True, "failure_reason": None}
 
+
+def full_instanton_defect(
+    energy,
+    gradient,
+    masses: Sequence[float] | np.ndarray,
+    beta: float,
+    saddle: Sequence[float] | np.ndarray,
+    *,
+    rigid_body: bool = True,
+    refine: bool = True,
+    nbeads: int = 64,
+    hessian=None,
+    gradient_batch=None,
+    hessian_displacement: float = 1e-3,
+    ts_gradient_tolerance: float = 1e-5,
+    tolerance: float = 1e-8,
+    max_iterations: int = 300,
+    hessian_update_interval: int = 8,
+    trust_radius: float = 0.5,
+    phase_tolerance: float = 0.05,
+    raise_on_invalid: bool = False,
+) -> dict:
+    """Steepest-descent RPMD defect ``eps_SD(H)`` of a general ``D``-dimensional potential."""
+    ctx, early = _resolve_instanton_saddle(
+        gradient, hessian, masses, beta, saddle,
+        rigid_body=rigid_body, refine=refine, nbeads=nbeads,
+        hessian_displacement=hessian_displacement, ts_gradient_tolerance=ts_gradient_tolerance,
+        raise_on_invalid=raise_on_invalid,
+    )
+    if early is not None:
+        return early
+    q_ring, h_blocks, residual, converged, osc_length = _optimize_half_ring_instanton(
+        ctx, gradient, gradient_batch, hessian,
+        rigid_body=rigid_body, hessian_displacement=hessian_displacement,
+        tolerance=tolerance, max_iterations=max_iterations,
+        hessian_update_interval=hessian_update_interval, trust_radius=trust_radius,
+    )
+    return _evaluate_full_instanton_spectrum(
+        ctx, q_ring, h_blocks, residual, converged, osc_length,
+        rigid_body=rigid_body, phase_tolerance=phase_tolerance, raise_on_invalid=raise_on_invalid,
+    )
 
 def _normalize_defect_record(item, beta: float, *, use_skeleton: bool, nbeads: int, beta_rtol: float, label: str) -> dict:
-    from ..instanton import InstantonResult, steepest_descent_defect
+    from ..engine.instanton import InstantonResult, steepest_descent_defect
 
     if isinstance(item, SubspaceModel):
         record = subspace_instanton_defect(item, beta, use_skeleton=use_skeleton, nbeads=nbeads)
@@ -1855,3 +1849,6 @@ __all__ = [
     "harmonic_bead_factor", "instanton_anchor", "nested_subspace_sensitivity", "subspace_correction",
     "subspace_instanton_defect", "validity_gates", "validity_policy",
 ]
+
+validate_rpmd_model = _validate_rpmd_model
+assemble_correction = _assemble_correction

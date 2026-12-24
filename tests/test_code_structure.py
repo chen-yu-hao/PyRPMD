@@ -9,7 +9,7 @@ import pytest
 SOURCE = Path(__file__).resolve().parents[1] / 'src' / 'pyrpmd'
 # A module loaded from a user-supplied file must be registered under its unique
 # generated name before exec_module, so imports and dataclasses can resolve it.
-PLUGIN_LOADERS = {'input.py', 'potentials/python.py'}
+PLUGIN_LOADERS = {'config/input.py', 'potentials/python.py'}
 
 
 def _root(node):

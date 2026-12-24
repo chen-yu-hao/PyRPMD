@@ -1,6 +1,5 @@
 """Direct FFS: exact finite-state references, genealogy and durable restart."""
 
-import copy
 import json
 
 import numpy as np

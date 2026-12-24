@@ -7,7 +7,7 @@ pytest.importorskip('numba')
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT/'examples/anharmonic_quantum'))
 sys.path.insert(0,str(ROOT/'src/pyrpmd/analysis'))
-from adaptive_quantum import select_active_subspace,passive_embed,spectral_diagnostics,matched_rate_defect
+from adaptive_quantum import select_active_subspace
 from models import Model,force_one,energy_one
 from sampling import hmc_samples,fermi_samples
 from dynamics import tangent_force,response_blocks

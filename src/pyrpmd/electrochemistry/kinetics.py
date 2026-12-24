@@ -27,8 +27,8 @@ from functools import partial
 
 from scipy.constants import elementary_charge
 
-from ..constants import N_A
-from ..validation import finite_real
+from ..core.constants import N_A
+from ..core.validation import finite_real
 
 FARADAY_C_MOL = N_A * elementary_charge
 
@@ -120,7 +120,7 @@ def _effective(rates, proton_activity, hydrogen_activity, site_density_mol_m2):
         raise ValueError("activity-weighted rate coefficients underflow numerical range")
     scale = max(coefficients)
     scaled = tuple(value / scale for value in coefficients) if scale else coefficients
-    if any(value > 0 and reduced == 0 for value, reduced in zip(coefficients, scaled)):
+    if any(value > 0 and reduced == 0 for value, reduced in zip(coefficients, scaled, strict=False)):
         raise ValueError("activity-weighted rate ratios exceed numerical range")
     return scaled, scale, sites
 

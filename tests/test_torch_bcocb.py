@@ -175,7 +175,7 @@ def test_rpc_and_split_forces_are_all_in_the_bcocb_kicks(monkeypatch):
     fast=TorchRPCTerm(TorchPES(v.obs.Oscillator(.9,0.)),P)
     slow=TorchRPCTerm(TorchPES(v.obs.Oscillator(.1,0.)),P,C)
     d=TorchDynamics(TorchSplitPotential([fast],[slow]),[1.],beta,P,dt,integrator=v.BCOCB,thermostat="pile-l")
-    from scipy.linalg import sqrtm,expm
+    from scipy.linalg import sqrtm
     I=np.eye(P);spring=(P/beta)**2*(2*I-np.roll(I,1,1)-np.roll(I,-1,1))
     # Independently constructed odd-Pc Fourier projection.
     T=(1+2*np.cos(2*np.pi*(np.arange(C)[:,None]/C-np.arange(P)[None,:]/P)))/P

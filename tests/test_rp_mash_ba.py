@@ -8,7 +8,7 @@ from scipy.linalg import expm
 from pyrpmd.dynamics import State
 from pyrpmd.nonadiabatic import DiabaticResult
 from pyrpmd.potentials.base import PotentialError
-from pyrpmd.rp_mash import RPMASHDynamics, RPMASHState
+from pyrpmd.rp_mash import RPMASHDynamics
 from pyrpmd.rp_mash_ba import RPMASHBADynamics, RPMASHBAState
 from test_rp_mash import Constant, RotatingSurfaces
 

@@ -9,9 +9,9 @@ import shutil
 
 import numpy as np
 
-from ..io import fingerprint, report_jsonable, write_json, write_report_json
+from ..core.io import fingerprint, report_jsonable, write_json, write_report_json
 from ..parallel import root_call, run_tasks
-from ..validation import checked_integer
+from ..core.validation import checked_integer
 from .rate_analysis import _aggregate
 from .rate_options import _recrossing_dynamics, _recrossing_options, _recrossing_spec
 from .rate_recrossing import _child_tasks, _dispatch_children, _dispatch_parents, _parent_task
@@ -107,7 +107,7 @@ def _next_options(result, children, options, target, kappa_target=.01):
     else:
         quality = _quality(result, target, kappa_target)
         ratios = [quality["relative_standard_error"], quality["kappa_relative_standard_error"]]
-        scales = [value / limit for value, limit in zip(ratios, (target, kappa_target))
+        scales = [value / limit for value, limit in zip(ratios, (target, kappa_target), strict=False)
                   if value is not None]
         factor = max(2, min(4, int(np.ceil(max(scales, default=1.) ** 2))))
         preferred_pairs = _pair_allocation(children, options, result.get("kappa") or 0.)

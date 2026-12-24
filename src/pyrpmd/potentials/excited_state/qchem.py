@@ -3,17 +3,16 @@
 from __future__ import annotations
 
 import re
-from typing import Any, Mapping, Sequence
+from typing import Sequence
 
 import numpy as np
 
-from .base import BackendFailure, ExcitedStateStatus
-from .external import FileProgramBackend, ParsedExternalResult, parse_gradient_blocks, parse_transition_properties
+from .external import ParsedExternalResult, TDDFTFileBackend
 
 EV_TO_HARTREE = 1.0 / 27.211386245988
 
 
-class QChemExcitedStateBackend(FileProgramBackend):
+class QChemExcitedStateBackend(TDDFTFileBackend):
     name = "qchem"
     input_filename = "job.in"
     output_filename = "job.out"
@@ -50,15 +49,13 @@ $end
         input_template: str = DEFAULT_TEMPLATE,
         **kwargs,
     ):
-        if not isinstance(tda, (bool, np.bool_)):
-            raise ValueError("tda must be boolean")
-        self.tda = bool(tda)
         super().__init__(
             symbols,
             nstates,
             program_version=program_version,
             method=method,
             basis=basis,
+            tda=tda,
             charge=charge,
             multiplicity=multiplicity,
             command=command,
@@ -67,7 +64,6 @@ $end
         )
 
     def render_input(self, geometry: np.ndarray) -> str:
-        lines = [f"{symbol:2s} {x: .16f} {y: .16f} {z: .16f}" for symbol, (x, y, z) in zip(self.symbols, geometry)]
         return self.input_template.format(
             method=self.method,
             basis=self.basis,
@@ -75,39 +71,18 @@ $end
             rpa="FALSE" if self.tda else "TRUE",
             charge=self.charge,
             multiplicity=self.multiplicity,
-            geometry="\n".join(lines),
+            geometry=self.format_xyz_geometry(geometry),
         )
 
     def parse_output(self, text: str) -> ParsedExternalResult:
-        lower = text.lower()
-        if "scf failed to converge" in lower or "scf convergence failure" in lower:
-            raise BackendFailure(ExcitedStateStatus.SCF_NOT_CONVERGED, "Q-Chem SCF did not converge")
-        if "thank you very much for using q-chem" not in lower:
-            raise BackendFailure(ExcitedStateStatus.EXTERNAL_PROGRAM_FAILED, "Q-Chem output lacks normal termination")
-        matches = re.findall(r"Total energy in the final basis set\s*=\s*([-+0-9.DEde]+)", text)
-        if not matches:
-            raise BackendFailure(ExcitedStateStatus.OUTPUT_PARSE_ERROR, "Q-Chem ground-state energy not found")
-        ground = float(matches[-1].replace("D", "E"))
-        excitation = {}
-        for state, value in re.findall(
-            r"Excited state\s+(\d+)\s*:\s*excitation energy \(eV\)\s*=\s*([-+0-9.DEde]+)",
+        return self._parse_tddft_output(
             text,
-            flags=re.IGNORECASE,
-        ):
-            excitation[int(state)] = float(value.replace("D", "E")) * EV_TO_HARTREE
-        required = set(range(1, self.nstates))
-        missing = sorted(required.difference(excitation))
-        if missing:
-            raise BackendFailure(
-                ExcitedStateStatus.STATE_COUNT_MISMATCH,
-                f"Q-Chem is missing excited-state roots " + ", ".join(map(str, missing)),
-            )
-        energies = np.array([ground] + [ground + excitation[state] for state in range(1, self.nstates)])
-        gradients = parse_gradient_blocks(text, nstates=self.nstates, natoms=len(self.symbols))
-        strengths, dipoles = parse_transition_properties(text, nstates=self.nstates)
-        return ParsedExternalResult(energies, gradients, strengths, dipoles, {"parser": "qchem-v1"})
-
-    def scientific_identity(self) -> Mapping[str, Any]:
-        identity = dict(super().scientific_identity())
-        identity["tda"] = self.tda
-        return identity
+            program_label="Q-Chem",
+            scf_markers=("scf failed to converge", "scf convergence failure"),
+            termination_marker="thank you very much for using q-chem",
+            ground_pattern=r"Total energy in the final basis set\s*=\s*([-+0-9.DEde]+)",
+            excitation_pattern=r"Excited state\s+(\d+)\s*:\s*excitation energy \(eV\)\s*=\s*([-+0-9.DEde]+)",
+            excitation_scale=EV_TO_HARTREE,
+            excitation_flags=re.IGNORECASE,
+            parser_name="qchem-v1",
+        )

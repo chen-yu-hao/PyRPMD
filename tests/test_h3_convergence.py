@@ -1,7 +1,5 @@
 """Prespecified campaign inputs and scientific acceptance cannot drift silently."""
 
-import copy
-import json
 from pathlib import Path
 import tempfile
 import unittest

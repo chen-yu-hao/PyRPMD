@@ -1,6 +1,6 @@
 # Conda packaging
 
-`recipe.yaml` builds the local checkout, including both native C++ extensions.
+`recipe.yaml` builds the local checkout, including all five native C++ extensions.
 `variants.yaml` supplies standalone compiler-library settings and CPython 3.11–3.14
 variants. Run from the repository root:
 

@@ -252,7 +252,7 @@ class NaH2LEPS5G(Potential):
                 "citations": list(_CITATIONS), "model_identity": self.to_dict()}
 
     def evaluate(self, q):
-        from ..nonadiabatic import DiabaticResult, validate_diabatic_result
+        from .nonadiabatic_types import DiabaticResult, validate_diabatic_result
 
         q = coordinates(q)
         if q.shape[1] != 3:

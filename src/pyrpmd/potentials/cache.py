@@ -12,7 +12,6 @@ from contextvars import ContextVar
 import numpy as np
 
 from .base import (
-    PESResult,
     _fast_pes_result,
     _self_validating_evaluate,
     coordinates,

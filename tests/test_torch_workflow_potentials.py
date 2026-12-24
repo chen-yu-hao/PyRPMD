@@ -8,8 +8,8 @@ torch = pytest.importorskip("torch")
 
 from pyrpmd.potentials.base import BackendUnavailableError
 from pyrpmd.potentials.builtin import (
-    DoubleWellPotential, FreePotential, HarmonicPotential,
-    MorsePairPotential, PeriodicCosinePotential,
+    FreePotential, HarmonicPotential,
+    PeriodicCosinePotential,
 )
 from pyrpmd.potentials.optional import TorchPotential
 from pyrpmd.potentials.torch_workflow import make_workflow_torch_pes

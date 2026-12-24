@@ -1,11 +1,11 @@
 """Common native lowering honors only the observations requested by its caller."""
 import numpy as np
+from test_native_periodic_sync import cell_library  # noqa: F401
 import pytest
 
 pytest.importorskip("pyrpmd._thermal")
 from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.native_ensemble import NativePeriodicPES
-from test_native_periodic_sync import cell_library
 
 
 def configured(library, *, beads=1, mass=1.):
@@ -32,7 +32,7 @@ def prohibit_python_steps(dynamics, monkeypatch):
     ([False]*5, False, True, 0),
 ])
 def test_common_prefix_sparse_and_disabled_energy_contract(
-        cell_library, monkeypatch, mask, record_energy, check_energy, completed):
+        cell_library, monkeypatch, mask, record_energy, check_energy, completed):  # noqa: F811
     dynamics = configured(cell_library)
     state = State(np.zeros((1, 1, 3)), np.full((1, 1, 3), 1e200), 7, 13.5)
     before = dynamics.operator_state_dict()
@@ -61,7 +61,7 @@ def test_common_prefix_sparse_and_disabled_energy_contract(
         assert dynamics.operator_state_dict() == before
 
 
-def test_common_prefix_unrequested_radius_does_not_reject_finite_energy(cell_library, monkeypatch):
+def test_common_prefix_unrequested_radius_does_not_reject_finite_energy(cell_library, monkeypatch):  # noqa: F811
     dynamics = configured(cell_library, beads=3, mass=1e-30)
     q = np.zeros((3, 1, 3));q[:, 0, 0] = [-1e160, 0., 1e160]
     state = State(q, np.zeros_like(q))
@@ -72,7 +72,7 @@ def test_common_prefix_unrequested_radius_does_not_reject_finite_energy(cell_lib
     assert result.diagnostics is None
 
 
-def test_common_whole_block_unrequested_radius_does_not_reject_finite_energy(cell_library, monkeypatch):
+def test_common_whole_block_unrequested_radius_does_not_reject_finite_energy(cell_library, monkeypatch):  # noqa: F811
     dynamics = configured(cell_library, beads=3, mass=1e-30)
     q = np.zeros((3, 1, 3));q[:, 0, 0] = [-1e160, 0., 1e160]
     state = State(q, np.zeros_like(q))
@@ -83,7 +83,7 @@ def test_common_whole_block_unrequested_radius_does_not_reject_finite_energy(cel
     np.testing.assert_array_equal(result.steps, [2, 3])
 
 
-def test_direct_composed_step_does_not_request_energy_or_moments(cell_library, monkeypatch):
+def test_direct_composed_step_does_not_request_energy_or_moments(cell_library, monkeypatch):  # noqa: F811
     dynamics = configured(cell_library)
     state = State(np.zeros((1, 1, 3)), np.full((1, 1, 3), 1e200))
 

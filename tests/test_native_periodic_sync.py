@@ -1,5 +1,4 @@
 """Compiled periodic providers expose the accepted native cell to Python readers."""
-import ctypes
 import shutil
 import subprocess
 

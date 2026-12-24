@@ -16,8 +16,6 @@ from pyrpmd.cv import (
     Angle,
     BondDifference,
     COMDistance,
-    Cartesian,
-    Distance,
     PeriodicDistance,
     SurfaceHeight,
     SurfaceLateral,
@@ -26,13 +24,12 @@ from pyrpmd.cv_periodic import PeriodicAngle, PeriodicBondDifference
 from pyrpmd.dynamics import CayleyIntegrator, Dynamics, State
 from pyrpmd.instanton import _physical_hessians, instanton_seed
 from pyrpmd.low_temperature import HarmonicState
-from pyrpmd.potentials import DoubleWellPotential, HarmonicPotential, MorsePairPotential
+from pyrpmd.potentials import HarmonicPotential
 from pyrpmd.potentials.base import PESResult, Potential
 from pyrpmd.sampling_block import (
     _draw_noise,
     _draw_noise_block,
     _exact_ring_energies,
-    propagate_sampling_block,
 )
 from pyrpmd.system import System
 from pyrpmd.vtst_core import evaluate_energy_gradient_hessian
@@ -1082,7 +1079,6 @@ def test_gpu_rate_can_batch_parents_with_numpy_arrays_in_config():
 def test_surface_value_override_and_instanton_auto_identity_parameter_distinction(monkeypatch):
     """Review #66 item 4: _AffineSurface/DistanceSurface .value patch & instanton parameter state."""
     from pyrpmd.block_propagation import NotNative, cv_descriptor
-    from pyrpmd.cv import Distance
     from pyrpmd.potentials import HarmonicPotential
     from pyrpmd.system import System
     from pyrpmd.workflows.instanton import _provider_identity
@@ -1092,6 +1088,8 @@ def test_surface_value_override_and_instanton_auto_identity_parameter_distinctio
     surf_aff = _AffineSurface(np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 0.0]]), offset=-1.0)
     sys2 = System(("H", "Cu"), np.array([2.0, 20.0]),
                   np.array([[0.0, 0.0, 2.0], [0.0, 0.0, 0.0]]), fixed_atoms=(1,))
+    from pyrpmd.cv import Distance
+
     surf_dist = DistanceSurface(Distance((0, 1)), sys2, sign=1.0, dividing=2.0)
     assert cv_descriptor(surf_aff, 2)["kind"] == "linear"
     assert cv_descriptor(surf_dist, 2)["kind"] == "norm"

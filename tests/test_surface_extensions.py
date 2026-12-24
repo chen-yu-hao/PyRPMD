@@ -1,15 +1,12 @@
 """Scientific invariants for periodic MetaD, curved constraints and projection."""
-import copy
-import json
 import numpy as np
 import pytest
 
 from pyrpmd.bias import WallBias
-from pyrpmd.cv import Cartesian, Distance, CVStack, PeriodicDistance
+from pyrpmd.cv import Distance, PeriodicDistance
 from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.potentials import FreePotential
 from pyrpmd.system import System
-from pyrpmd.thermostats import NoseHooverChain
 from pyrpmd.workflows.surface import DistanceSurfaceCoordinate
 from pyrpmd.workflows.rate import project_positions, project_momenta, constrained_step
 from pyrpmd.workflows.metadynamics import _sample_replica, run_metadynamics, reanalyze_metadynamics

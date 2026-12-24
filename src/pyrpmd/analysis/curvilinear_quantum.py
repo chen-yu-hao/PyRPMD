@@ -36,7 +36,7 @@ def transform_geometry(jacobian,base_inverse_mass,base_density):
 
 
 def cartesian_geometry(chart,u):
-    u=_real(u,'coordinates');J=chart.jacobian(u);d=J.shape[-1]
+    u=_real(u,'coordinates');J=chart.jacobian(u)
     G=np.broadcast_to(np.diag(1/np.asarray(chart.masses)),J.shape)
     return transform_geometry(J,G,np.ones(u.shape[:-1]))
 
