@@ -13,8 +13,33 @@ from ..core.potential_spec import POTENTIAL_SPEC_FIELDS
 
 from ..core.errors import InputError
 
+# Importable module name -> the PyRPMD extra that provides it.
+OPTIONAL_MODULES = {
+    "torch": "gpu", "jax": "jax", "equinox": "jaxpip",
+    "ase": "ase", "mpi4py": "mpi", "openmm": "openmm", "lammps": "lammps",
+    "matplotlib": "plots", "pymbar": "analysis", "pyscf": "pyscf", "tblite": "tblite",
+    "mace": "mace", "nequip": "nequip", "deepmd": "deepmd", "fairchem": "fairchem",
+    "metatomic": "metatomic", "vesin": "mace-batched",
+}
 
-def _unknown_fields(unknown, allowed, section):
+
+def missing_dependency_hint(error):
+    """Turn "No module named 'torch'" into the install command for its extra."""
+    import re
+
+    match = re.search(r"No module named '([A-Za-z0-9_]+)", str(error))
+    extra = OPTIONAL_MODULES.get(match.group(1)) if match else None
+    if extra is None:
+        return None
+    return (
+        f"The optional dependency {match.group(1)!r} is not installed. From the source "
+        f"checkout run: python -m pip install -e '.[{extra}]' (extra 'pyrpmd[{extra}]'). "
+        "See the Installation chapter for MPI, CUDA and other builds that must match "
+        "your system."
+    )
+
+
+def unknown_fields(unknown, allowed, section):
     """Describe a misspelled field without silently accepting a different input."""
     names = sorted(str(key) for key in unknown)
     message = f"Unknown {section} fields: {', '.join(names)}"
@@ -26,6 +51,9 @@ def _unknown_fields(unknown, allowed, section):
     if suggestions:
         message += ". Did you mean " + "; ".join(suggestions) + "?"
     return InputError(message)
+
+
+_unknown_fields = unknown_fields
 
 
 # Every ``task`` value accepted by ``pyrpmd run``. ``metadynamics`` and ``opes``

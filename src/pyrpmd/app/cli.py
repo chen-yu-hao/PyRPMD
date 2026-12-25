@@ -302,28 +302,10 @@ def _job(args):
     return s.with_overrides(**options)
 
 
-# Importable module name -> the PyRPMD extra that provides it.
-_OPTIONAL_MODULES = {
-    "torch": "gpu", "jax": "jax", "equinox": "jaxpip",
-    "ase": "ase", "mpi4py": "mpi", "openmm": "openmm", "lammps": "lammps",
-    "matplotlib": "plots", "pymbar": "analysis", "pyscf": "pyscf", "tblite": "tblite",
-    "mace": "mace", "nequip": "nequip", "deepmd": "deepmd", "fairchem": "fairchem",
-    "metatomic": "metatomic", "vesin": "mace-batched",
-}
-
-
-def _missing_dependency_hint(error):
-    """Turn "No module named 'torch'" into the install command for its extra."""
-    import re
-
-    match = re.search(r"No module named '([A-Za-z0-9_]+)", str(error))
-    extra = _OPTIONAL_MODULES.get(match.group(1)) if match else None
-    if extra is None:
-        return None
-    return (f"The optional dependency {match.group(1)!r} is not installed. From the source "
-            f"checkout run: python -m pip install -e '.[{extra}]' (extra 'pyrpmd[{extra}]'). "
-            "See the Installation chapter for MPI, CUDA and other builds that must match "
-            "your system.")
+from ..config.input_schema import (  # noqa: E402, F401
+    OPTIONAL_MODULES as _OPTIONAL_MODULES,
+    missing_dependency_hint as _missing_dependency_hint,
+)
 
 
 def _print(value):

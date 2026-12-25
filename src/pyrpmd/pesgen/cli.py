@@ -130,7 +130,7 @@ def register_parser(commands):
 
 
 def main(argv=None):
-    from ..app.cli import _missing_dependency_hint
+    from ..config.input_schema import missing_dependency_hint
     from ..core.errors import PyRPMDError
 
     parser = argparse.ArgumentParser(prog="python -m pyrpmd.pesgen", description=__doc__)
@@ -151,7 +151,7 @@ def main(argv=None):
         if getattr(args, "debug", False):
             raise
         print(f"PyRPMD error: {exc}", file=sys.stderr)
-        hint = _missing_dependency_hint(exc)
+        hint = missing_dependency_hint(exc)
         if hint:
             print(hint, file=sys.stderr)
         print("Use --debug for a traceback; use 'pyrpmd info' for environment details.", file=sys.stderr)

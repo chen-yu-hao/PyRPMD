@@ -1704,7 +1704,7 @@ _SUBSPACE_SECTIONS = {
 
 
 def read_specification(specification):
-    from ...config.input_schema import InputError, _unknown_fields
+    from ...config.input_schema import InputError, unknown_fields
 
     base = None
     if isinstance(specification, (str, Path)):
@@ -1725,7 +1725,7 @@ def read_specification(specification):
         raise InputError("subspace-correct specification must be a table/object")
     unknown = set(spec) - set(_SUBSPACE_SECTIONS)
     if unknown:
-        raise _unknown_fields(unknown, set(_SUBSPACE_SECTIONS), "subspace-correct")
+        raise unknown_fields(unknown, set(_SUBSPACE_SECTIONS), "subspace-correct")
     for section, value in spec.items():
         if section == "execution" and value is None:
             continue
@@ -1734,7 +1734,7 @@ def read_specification(specification):
             raise InputError(f"subspace-correct '{section}' must be a table{hint}")
         bad = set(value) - _SUBSPACE_SECTIONS[section]
         if bad:
-            raise _unknown_fields(bad, _SUBSPACE_SECTIONS[section], section)
+            raise unknown_fields(bad, _SUBSPACE_SECTIONS[section], section)
     return _merge(DEFAULTS, spec), base
 
 
