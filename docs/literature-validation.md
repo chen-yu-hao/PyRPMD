@@ -103,7 +103,7 @@ water and exact source-mass matching still outstanding.
 
 ## Author-cited nickel model
 
-The [materials source audit](https://github.com/chen-yu-hao/PyRPMD/blob/feat/literature-convergence-20261101/docs/validation/literature-convergence-2026-11-01/other-reactions/materials-source-index/README.md)
+The [materials source audit](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/validation/literature-convergence-2026-11-01/other-reactions/materials-source-index/README.md)
 identifies Cambridge OPTIM's `nimetpot.f90`, whose header credits Yury
 Suleimanov and explicitly cites the 2012 Ni(100) paper. An isolated interface
 builds the unchanged single-bead routines and checks their original eV/Å
@@ -169,7 +169,7 @@ pending. The original completed campaign remains unchanged after an unexplained
 lease postcondition anomaly. Agreement of the independent surface reference
 does not establish production MD umbrella precision or dynamic bead convergence.
 Detailed protocols, tables and limitations are available in the
-[convergence record under review](https://github.com/chen-yu-hao/PyRPMD/blob/feat/literature-convergence-20261101/docs/validation/literature-convergence-2026-11-01/README.md).
+[convergence record under review](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/validation/literature-convergence-2026-11-01/README.md).
 
 The separate Hele–Suleimanov 2015 source audit recovers original vector-figure
 rates and Table II settings for H + H₂, D + MuH, H + CH₄ and F + H₂.

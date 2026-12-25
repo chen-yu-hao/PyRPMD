@@ -12,10 +12,11 @@ import csv
 import hashlib
 import json
 import platform
-import sys
+import subprocess
 from pathlib import Path
 import numpy as np
 import scipy
+import pyrpmd
 from pyrpmd.dynamics import State
 from pyrpmd.nonadiabatic import NRPMDDynamics
 from pyrpmd.spin_mapping import SMNRPMDDynamics
@@ -71,10 +72,18 @@ def sample(method, i, dt, times, seed):
     if len(out)!=len(times):raise ValueError("observation clock mismatch")
     return out
 
+def _git_head() -> str | None:
+    try:
+        res=subprocess.run(["git","-C",str(ROOT),"rev-parse","HEAD"],
+                           capture_output=True,text=True,check=False)
+    except OSError:
+        return None
+    return res.stdout.strip() if res.returncode==0 and res.stdout.strip() else None
+
 def run(method,n,dt,seed,times):
     samples=np.array([sample(method,i,dt,times,seed) for i in range(n)])
     return {"mean":samples.mean(axis=0).tolist(),"sem":(samples.std(axis=0,ddof=1)/np.sqrt(n)).tolist(),
-            "trajectories":samples.tolist(),"n":n,"dt":dt}
+            "trajectories":samples.tolist(),"n":n,"dt":dt,"seed":seed}
 
 def main():
     p=argparse.ArgumentParser()
@@ -99,7 +108,10 @@ def main():
                      "mass":MASS,"q0":-9.,"p0":10.,"var_q":.5,"var_p":.5,
                      "initial_diabatic_state":0,"beads":1,
                      "nuclear_initial":"Gaussian Wigner, sampled independently by trajectory"},
-          "runtime":{"python":platform.python_version(),"numpy":np.__version__,"scipy":scipy.__version__},
+          "runtime":{"python":platform.python_version(),"numpy":np.__version__,"scipy":scipy.__version__,
+                     "pyrpmd":pyrpmd.__version__,"seed":a.seed,
+                     "driver_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                     "git_head":_git_head()},
           "methods":{}}
     for method in a.methods:
         print(f"Running {method}: {a.n} trajectories, dt={a.dt} au",flush=True)

@@ -11,6 +11,8 @@ from ..core.potential_spec import potential_spec_fields
 
 
 def _path(base, value):
+    if not isinstance(value, (str, Path)) or not str(value):
+        raise InputError("file or directory path must be a non-empty string")
     return (
         str((base / Path(value)).resolve())
         if not Path(value).is_absolute()

@@ -21,7 +21,9 @@ from .fes import (
     UmbrellaReweighting,
     _block_resample,
     _bootstrap_block_plan,
-    _histogram,
+    _log_histogram_nd,
+    fit_log_weights,
+    kish_ess,
     solve_mbar,
     cv_statistical_inefficiency,
     CV_CORRELATION_OBSERVABLES,
@@ -390,8 +392,9 @@ def surface_rate_pmf(
         reweighting.validate_problem(u, counts, overlap_threshold)
         fit = reweighting
     connected = len(np.unique(fit.components)) == 1
-    mass, density, count, free, mask = _histogram(
-        x, fit.weights, [edges], beta, min_count
+    fit_lw = fit_log_weights(fit)
+    mass, density, count, free, mask, _ = _log_histogram_nd(
+        x, fit_lw, [edges], beta, min_count
     )
     reason = None
     normalization = None
@@ -441,8 +444,8 @@ def surface_rate_pmf(
                 elif len(np.unique(mb.components)) != 1:
                     record["reason"] = "disconnected_overlap"
                 else:
-                    _, _, _, fb, maskb = _histogram(
-                        x[indices], mb.weights, [edges], beta, min_count
+                    _, _, _, fb, maskb, _ = _log_histogram_nd(
+                        x[indices], fit_log_weights(mb), [edges], beta, min_count
                     )
                     nb = _basin_statistics(
                         grid, fb, beta, mass_metric, limits, dividing_surface, maskb
@@ -561,7 +564,7 @@ def surface_rate_pmf(
         "weights": fit.weights,
         "statistical_inefficiency": gs,
         "effective_samples_per_stream": counts / gs,
-        "weight_ess": float(1 / (fit.weights @ fit.weights)),
+        "weight_ess": kish_ess(fit_lw),
         "solver": {"converged": fit.converged, "residual": float(fit.residual), "details": fit.diagnostics},
         "warnings": warnings,
         "energy_unit": "hartree",

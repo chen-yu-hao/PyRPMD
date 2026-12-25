@@ -8,6 +8,7 @@ Insufficient FES support stops the workflow before launching children.
 import json
 import os
 from pathlib import Path
+from pyrpmd.config.input_schema import InputError
 from pyrpmd.system import System
 
 
@@ -16,8 +17,16 @@ def build():
     channel = os.environ.get("PYRPMD_PT111_CHANNEL", "oxidation")
     if channel not in ("oxidation", "desorption"):
         raise ValueError("PYRPMD_PT111_CHANNEL must be oxidation or desorption")
-    saved = json.loads((source / "input/resolved.json").read_text())
-    system = System.from_dict(json.loads((source / "input/system.json").read_text()))
+    resolved_path = source / "input/resolved.json"
+    system_path = source / "input/system.json"
+    if not resolved_path.is_file() or not system_path.is_file():
+        missing = "input/resolved.json" if not resolved_path.is_file() else "input/system.json"
+        raise InputError(
+            f"Prerequisite surface FES run not found at {source} (missing {missing}); "
+            f"run 'pyrpmd run examples/surface/pt111/pilot.py --output {source}' first or set PYRPMD_PT111_FES"
+        )
+    saved = json.loads(resolved_path.read_text(encoding="utf-8"))
+    system = System.from_dict(json.loads(system_path.read_text(encoding="utf-8")))
     free_energy = {"directory": str(source), "axis": 1 if channel == "oxidation" else 2}
     if channel == "oxidation":
         surface = {"reactant_basin": ["2.05 angstrom", "5.8 angstrom"],

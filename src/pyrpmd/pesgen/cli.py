@@ -134,7 +134,9 @@ def register_parser(commands):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+    from ..config.input_schema import missing_dependency_hint
+
+    parser = argparse.ArgumentParser(prog="python -m pyrpmd.pesgen", description=__doc__)
     parser.add_argument("--debug", action="store_true", help="Show a traceback when a command fails")
     sub = _add_subcommands(parser.add_subparsers(dest="command", required=True))
     for action in sub.choices.values():
@@ -148,10 +150,14 @@ def main(argv=None):
     try:
         _dispatch(args, command_attr="command")
         return 0
-    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, TypeError) as exc:
+    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, SyntaxError, TypeError) as exc:
         if getattr(args, "debug", False):
             raise
         print(f"pyrpmd.pesgen error: {exc}", file=sys.stderr)
+        hint = missing_dependency_hint(exc)
+        if hint:
+            print(hint, file=sys.stderr)
+        print("Use --debug for a traceback; use 'pyrpmd info' for environment details.", file=sys.stderr)
         return 2
 
 

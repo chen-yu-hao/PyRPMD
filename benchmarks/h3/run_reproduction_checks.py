@@ -5,6 +5,11 @@ This intentionally refuses an existing case directory through the wrapper.
 """
 import argparse
 from pathlib import Path
+import sys
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from benchmarks.h3.state_selected_reproduction import Config, ROOT
 from benchmarks.h3.state_selected_sensitivity import run_sensitivity

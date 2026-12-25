@@ -195,9 +195,9 @@ physical virials consistently. See [Markland and Manolopoulos, JCP 129,
 ## Reproducing the model-solid validation
 
 The checked-in driver, models, matrix data, figures and summaries are under
-[benchmarks/condensed_phase](https://github.com/chen-yu-hao/PyRPMD/tree/codex/condensed-phase-nqe-20261102/benchmarks/condensed_phase).
-All **76 raw observation CSVs** are public in this PR's
-[results directory](https://github.com/chen-yu-hao/PyRPMD/tree/codex/condensed-phase-nqe-20261102/benchmarks/condensed_phase/results),
+[benchmarks/condensed_phase](https://github.com/chen-yu-hao/PyRPMD/tree/main/benchmarks/condensed_phase).
+All **76 raw observation CSVs** are public in the
+[results directory](https://github.com/chen-yu-hao/PyRPMD/tree/main/benchmarks/condensed_phase/results),
 alongside their summaries and provenance sidecars. The accompanying review
 archive remains available, and the driver can regenerate the observations.
 Summary filenames and checksums identify the same CSVs in the repository and
@@ -415,7 +415,7 @@ Detailed executed values and confidence intervals are in
 [the harmonic summary](../benchmarks/condensed_phase/results/harmonic_summary.json),
 [the LJ summary](../benchmarks/condensed_phase/results/lj_summary.json), and
 [the independent PIGLET calibration check](../benchmarks/condensed_phase/results/piglet_harmonic_reference.json).
-The [executed-results report](https://github.com/chen-yu-hao/PyRPMD/blob/codex/condensed-phase-nqe-20261102/benchmarks/condensed_phase/results/RESULTS.md)
+The [executed-results report](https://github.com/chen-yu-hao/PyRPMD/blob/main/benchmarks/condensed_phase/results/RESULTS.md)
 contains all LJ protocol means and intervals. The
 [paired comparisons](../benchmarks/condensed_phase/results/comparisons.json)
 retain bead/contraction differences, half-trajectory drift and the

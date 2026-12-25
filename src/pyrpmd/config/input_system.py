@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from pathlib import Path
+
+import numpy as np
 
 from .input_paths import _path, _nested_potential_paths, _resolve_potential_files
 from .input_schema import InputError
@@ -21,10 +24,27 @@ def resolve_system(d, base, runtime, *, initial_ensemble, source_pmf):
     else:
         if ("reactant" in sys_spec or "product" in sys_spec) and task != "rate":
             raise InputError("Paired system.reactant/product geometries require task='rate'")
+        if "transition_state" in sys_spec and not isinstance(sys_spec["transition_state"], (str, Path)):
+            raise InputError(
+                "system.transition_state must be an XYZ file path "
+                "(use system.geometry with system.symbols for inline coordinates)"
+            )
+        for k in ("reactant", "product"):
+            if k in sys_spec and not isinstance(sys_spec[k], (str, Path)):
+                if "symbols" not in sys_spec or not isinstance(sys_spec[k], (list, tuple, np.ndarray)):
+                    raise InputError(
+                        f"system.{k} must be an XYZ file path "
+                        "or inline (N, 3) coordinates with system.symbols"
+                    )
         for k in ("geometry", "transition_state", "reactant", "product"):
-            if isinstance(sys_spec.get(k), str):
+            if isinstance(sys_spec.get(k), (str, Path)):
                 sys_spec[k] = _path(base, sys_spec[k])
         if "reactants" in sys_spec:
+            if (
+                not isinstance(sys_spec["reactants"], (list, tuple))
+                or not all(isinstance(x, (str, Path)) for x in sys_spec["reactants"])
+            ):
+                raise InputError("system.reactants must be a list of two XYZ file paths")
             sys_spec["reactants"] = [_path(base, x) for x in sys_spec["reactants"]]
         if "separation" in sys_spec:
             sys_spec["separation_au"] = parse_quantity(
@@ -34,7 +54,7 @@ def resolve_system(d, base, runtime, *, initial_ensemble, source_pmf):
             sys_spec["fragments"] = d["reaction"]["fragments"]
         try:
             system = system_from_config(sys_spec)
-        except (ValueError, KeyError, OSError) as e:
+        except (ValueError, TypeError, KeyError, OSError) as e:
             raise InputError(str(e)) from e
     if task == "drpmd" and len(system.fragments) != 2:
         raise InputError("dRPMD requires two disjoint reactant fragments")

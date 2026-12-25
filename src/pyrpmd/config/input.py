@@ -27,6 +27,7 @@ from .input_schema import (
     _SECTIONS,
     _integer,
     _positive as _positive,
+    _standalone_command_hint,
     _unknown_fields,
     _unknown_task,
 )
@@ -402,7 +403,17 @@ class JobSpec:
                             sys.modules[name] = previous
             result.base_directory = resolved_path.parent
         else:
-            raise InputError("Input must be .inp/.toml or .py")
+            hint = None
+            if resolved_path.suffix.lower() == ".json":
+                try:
+                    parsed_json = json.loads(resolved_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    parsed_json = None
+                hint = _standalone_command_hint(parsed_json)
+            message = "Input must be .inp/.toml or .py"
+            if hint:
+                message += f" ({hint})"
+            raise InputError(message)
         result.input_path = str(resolved_path)
         return result
 
@@ -463,6 +474,9 @@ class JobSpec:
     def _resolve(self):
         task = self.data.get("task")
         if not isinstance(task, str) or task not in TASKS:
+            hint = _standalone_command_hint(self.data)
+            if hint is not None:
+                raise InputError(hint)
             raise _unknown_task(task)
         _ensure_task_registry()
         if task in ("path_sampling", "nonadiabatic", "plumed", "spectroscopy"):

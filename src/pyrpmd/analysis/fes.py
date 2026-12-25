@@ -34,8 +34,10 @@ from .rate_pmf import (
     _rate_value as _rate_value,
     mbar_rate_pmf as _mbar_rate_pmf,
 )
+from .rate_support import fit_log_weights, kish_ess
 from .umbrella import (
     _histogram,
+    _log_histogram_nd,
     umbrella_integration,
     umbrella_reduced_potentials as umbrella_reduced_potentials,
 )
@@ -213,7 +215,8 @@ def reconstruct_fes(
         raise RuntimeError(
             f"MBAR did not converge; equation residual={mbar.residual:g}"
         )
-    mass, density, count, f, mask = _histogram(x, mbar.weights, edges, beta, min_count)
+    mbar_lw = fit_log_weights(mbar)
+    mass, density, count, f, mask, _ = _log_histogram_nd(x, mbar_lw, edges, beta, min_count)
     cv_gs = np.array([cv_statistical_inefficiency(a, periods) for a in arrays])
     gs = cv_gs
     if extra is not None:
@@ -261,7 +264,7 @@ def reconstruct_fes(
             if len(set(mb.components)) > 1:
                 record["reason"] = "disconnected_overlap"
                 return record, None
-            _, _, _, fb, _ = _histogram(xb, mb.weights, edges, beta, min_count)
+            _, _, _, fb, _, _ = _log_histogram_nd(xb, fit_log_weights(mb), edges, beta, min_count)
             if np.isfinite(fb[ref]):
                 record["valid"] = True
                 return record, fb - fb[ref]
@@ -305,7 +308,7 @@ def reconstruct_fes(
     # of draws. Its spread is useful only with an explicit conditional label.
     # Point estimates and their original support mask remain unchanged.
     se[valid < bootstrap] = np.nan
-    ess = 1 / float(np.sum(mbar.weights**2))
+    ess = kish_ess(mbar_lw)
     result = {
         "free_energy": f,
         "probability_mass": mass,

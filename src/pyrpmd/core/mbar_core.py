@@ -169,10 +169,14 @@ class UmbrellaReweighting:
     converged: bool
     residual: float
     diagnostics: dict | None
+    log_weights: np.ndarray | None = None
 
     def __post_init__(self):
-        for name in ("free_energies", "weights", "overlap", "components"):
-            value = np.ascontiguousarray(getattr(self, name))
+        for name in ("free_energies", "weights", "overlap", "components", "log_weights"):
+            raw = getattr(self, name)
+            if raw is None:
+                continue
+            value = np.ascontiguousarray(raw)
             snapshot = np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
             object.__setattr__(self, name, snapshot)
         object.__setattr__(self, "diagnostics", copy.deepcopy(self.diagnostics))
@@ -180,13 +184,14 @@ class UmbrellaReweighting:
     def __reduce__(self):
         return (type(self), (self.signature, self.free_energies, self.weights,
                             self.overlap, self.components, self.converged,
-                            self.residual, self.diagnostics))
+                            self.residual, self.diagnostics, self.log_weights))
 
     @classmethod
     def from_result(cls, result, reduced_potentials, counts, overlap_threshold):
         return cls(_reweighting_signature(reduced_potentials, counts, overlap_threshold),
                    result.free_energies, result.weights, result.overlap, result.components,
-                   result.converged, result.residual, result.diagnostics)
+                   result.converged, result.residual, result.diagnostics,
+                   getattr(result, "log_weights", None))
 
     def validate_problem(self, reduced_potentials, counts, overlap_threshold):
         if self.signature != _reweighting_signature(reduced_potentials, counts, overlap_threshold):

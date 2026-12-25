@@ -154,7 +154,13 @@ def build_native(source, destination, *, fortran="mpifort", c_compiler="mpicc", 
 
 def load_build(path):
     path = Path(path).resolve()
-    record = json.loads((path / "build.json").read_text())
+    build_file = path / "build.json"
+    if not build_file.is_file():
+        raise FileNotFoundError(
+            f"Caracal native build not found at {path} (missing build.json); "
+            f"build it first with 'pyrpmd pesgen build-native <caracal-source> {path}'"
+        )
+    record = json.loads(build_file.read_text())
     if (record.get("schema") != "pyrpmd.caracal-build/1" or record.get("source_digest") != SOURCE_DIGEST
             or record.get("patch_version") != PATCH_VERSION
             or record.get("worker_source_sha256") != file_hash(_NATIVE / "worker.f90")):

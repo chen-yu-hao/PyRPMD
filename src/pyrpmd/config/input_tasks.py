@@ -201,9 +201,13 @@ def resolve_reaction(d, system, temperature=None):
     elif "Rinf" in reaction:
         reaction["rinf_au"] = parse_quantity(reaction["Rinf"], "length")
     for key in ("forming_bonds", "breaking_bonds"):
-        for bond in reaction.get(key, []):
+        bonds = reaction.get(key, [])
+        if not isinstance(bonds, (list, tuple)):
+            raise InputError(f"reaction.{key} must be a list of 0-based atom pairs")
+        for bond in bonds:
             if (
-                len(bond) != 2
+                not isinstance(bond, (list, tuple))
+                or len(bond) != 2
                 or any(
                     isinstance(i, bool)
                     or not isinstance(i, int)

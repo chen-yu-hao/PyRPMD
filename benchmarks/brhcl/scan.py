@@ -359,9 +359,10 @@ def analyze(output, *, bootstrap=None, reference=False, reference_cache=None):
     x = np.concatenate([s["samples"] for s in streams])
     geometry = np.concatenate([s["centroids"] for s in streams])
     labels = classify_centroids(geometry)
-    mass, weights, supported = result["probability_mass"], result["weights"], result["supported"]
+    _, weights, supported = result["probability_mass"], result["weights"], result["supported"]
     fractions = np.asarray([np.histogramdd(x[labels==name], result["edges"], weights=weights[labels==name])[0] for name in CHANNELS])
-    np.divide(fractions, mass[None], out=fractions, where=mass[None]>0)
+    denom = fractions.sum(axis=0)
+    np.divide(fractions, denom[None], out=fractions, where=denom[None]>0)
     fractions[:,~supported] = np.nan
     energy = np.where(supported, result["free_energy"]*AU_ENERGY_KCAL_MOL, np.nan)
     basins = select_channel_basins(CHANNELS, fractions, energy, supported)
@@ -406,7 +407,8 @@ def analyze(output, *, bootstrap=None, reference=False, reference_cache=None):
         threshold=BondThresholds(**{k:v*(1 if k=="minimum_distance" else scale) for k,v in original.items()})
         other=classify_centroids(geometry,thresholds=threshold)
         p=np.asarray([np.histogramdd(x[other==name],result["edges"],weights=weights[other==name])[0] for name in CHANNELS])
-        np.divide(p,mass[None],out=p,where=mass[None]>0);p[:,~supported]=np.nan
+        p_denom=p.sum(axis=0)
+        np.divide(p,p_denom[None],out=p,where=p_denom[None]>0);p[:,~supported]=np.nan
         selected=select_channel_basins(CHANNELS,p,energy,supported)
         threshold_checks.append({"scale":scale,"basins":selected,"raw_label_agreement":float(np.mean(other==labels))})
     summary={"schema":"pyrpmd.brhcl.analysis.v1","model":"BrHCl_LEPS1",
