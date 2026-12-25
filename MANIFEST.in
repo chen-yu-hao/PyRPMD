@@ -1,4 +1,4 @@
-include README.md README.zh-CN.md CHANGELOG.md CITATION.cff LICENSE THIRD_PARTY_NOTICES.md
+include README.md README.zh-CN.md CHANGELOG.md CITATION.cff CONTRIBUTING.md LICENSE THIRD_PARTY_NOTICES.md
 include pyproject.toml setup.py
 recursive-include packaging *.yaml *.md *.py
 include native/CMakeLists.txt native/README.md native/ABI.md native/thermal-NOTICE.md
@@ -8,14 +8,16 @@ include benchmarks/jaxpip_gpu_production.py
 include tools/data_manifest.py
 include tools/check_workflow_policy.py
 include tools/campaign_launch.py
+include tools/prepare_archive_manifest.py tools/render_release_notes.py
 recursive-include native *.cpp *.h *.hpp *.c *.cu
-recursive-include docs *.md *.json *.csv *.png *.pdf *.py *.css *.txt *.html
+recursive-include docs *.md *.json *.csv *.png *.pdf *.py *.css *.txt *.html *.bib *.gif
 prune docs/validation
-recursive-include examples *.inp *.toml *.py *.xyz *.json *.md *.slurm *.ipynb
+recursive-include examples *.inp *.in *.toml *.py *.xyz *.json *.md *.slurm *.ipynb *.txt
 recursive-include examples/tutorials *.c
 include examples/analysis/reference-rates.csv
 recursive-include tests *.py
 recursive-include tests/data *.json
+recursive-include tests/fixtures *.out
 include benchmarks/h3/*.py benchmarks/h3/*.md benchmarks/h3/*.f90 benchmarks/h3/*.inp benchmarks/h3/source.json
 include benchmarks/h3/diatomic_switch.cpp
 recursive-include benchmarks/h3_subspace *.py *.toml *.inp

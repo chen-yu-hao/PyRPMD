@@ -942,7 +942,7 @@ def main(argv=None):
         if handler is None:
             raise InputError(f"Unknown CLI command {args.command!r}")
         return int(handler(args) or 0)
-    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, SyntaxError) as exc:
+    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, SyntaxError, TypeError) as exc:
         if args.debug:
             raise
         from ..parallel import is_root

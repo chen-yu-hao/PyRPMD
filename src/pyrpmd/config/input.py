@@ -371,14 +371,27 @@ class JobSpec:
                     "_pyrpmd_input_" + hashlib.sha256(str(resolved_path).encode()).hexdigest()[:12]
                 )
                 spec = importlib.util.spec_from_file_location(name, resolved_path)
+                if spec is None or spec.loader is None:
+                    raise InputError(f"Cannot load Python input file: {resolved_path}")
                 module = importlib.util.module_from_spec(spec)
+                previous = sys.modules.get(name)
                 sys.modules[name] = module
                 try:
                     spec.loader.exec_module(module)
                 except SyntaxError as error:
+                    if previous is None:
+                        sys.modules.pop(name, None)
+                    else:
+                        sys.modules[name] = previous
                     raise InputError(
                         f"{error.filename or resolved_path}:{error.lineno}:{error.offset}: {error.msg}"
                     ) from error
+                except BaseException:
+                    if previous is None:
+                        sys.modules.pop(name, None)
+                    else:
+                        sys.modules[name] = previous
+                    raise
                 if not callable(getattr(module, "build", None)):
                     raise InputError(
                         "Python input must define build() returning JobSpec or dict"

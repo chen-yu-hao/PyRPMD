@@ -1,6 +1,9 @@
 """Explicit CLI for optional molecular PES generation."""
 import argparse
 import json
+import sys
+
+from ..core.errors import PyRPMDError
 
 
 def _add_subcommands(sub):
@@ -60,16 +63,16 @@ def _dispatch(args, command_attr="command"):
         print(build_native(args.source, args.destination, fortran=args.fortran, c_compiler=args.cc, cxx=args.cxx))
     elif cmd == "generate":
         from .workflow import generate
-        print(json.dumps(generate(args.input, args.output, resume=args.resume), indent=2))
+        print(json.dumps(generate(args.input, args.output, resume=args.resume), indent=2, allow_nan=False))
     elif cmd == "jaxpip-data":
         from .jaxpip_data import collect_dataset
-        print(json.dumps(collect_dataset(args.input, args.output, resume=args.resume), indent=2))
+        print(json.dumps(collect_dataset(args.input, args.output, resume=args.resume), indent=2, allow_nan=False))
     elif cmd == "jaxpip-fit":
         from .jaxpip_fit import fit_jaxpip
-        print(json.dumps(fit_jaxpip(args.input, args.output, resume=args.resume), indent=2))
+        print(json.dumps(fit_jaxpip(args.input, args.output, resume=args.resume), indent=2, allow_nan=False))
     elif cmd == "jaxpip-export":
         from .jaxpip_export import export_jaxpip
-        print(json.dumps(export_jaxpip(args.directory, args.exporter, args.output), indent=2))
+        print(json.dumps(export_jaxpip(args.directory, args.exporter, args.output), indent=2, allow_nan=False))
     elif cmd == "jaxpip-run":
         from .jaxpip_export import run_jaxpip_job
         print(
@@ -86,6 +89,7 @@ def _dispatch(args, command_attr="command"):
                     resume=args.resume,
                 ),
                 indent=2,
+                allow_nan=False,
                 default=str,
             )
         )
@@ -101,6 +105,7 @@ def _dispatch(args, command_attr="command"):
                     resume=args.resume,
                 ),
                 indent=2,
+                allow_nan=False,
                 default=str,
             )
         )
@@ -130,10 +135,25 @@ def register_parser(commands):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    _add_subcommands(parser.add_subparsers(dest="command", required=True))
+    parser.add_argument("--debug", action="store_true", help="Show a traceback when a command fails")
+    sub = _add_subcommands(parser.add_subparsers(dest="command", required=True))
+    for action in sub.choices.values():
+        action.add_argument(
+            "--debug",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Show a traceback when a command fails",
+        )
     args = parser.parse_args(argv)
-    _dispatch(args, command_attr="command")
+    try:
+        _dispatch(args, command_attr="command")
+        return 0
+    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, TypeError) as exc:
+        if getattr(args, "debug", False):
+            raise
+        print(f"pyrpmd.pesgen error: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
