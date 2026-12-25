@@ -8,9 +8,14 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
 import h5py
 import numpy as np
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from benchmarks.h3.mixing_analysis import solve_wham
 from pyrpmd.analysis.fes_statistics import cv_statistical_inefficiency

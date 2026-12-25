@@ -13,8 +13,9 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..sampling.opes import normalized_weights
 from .fes_result import estimate_fes_uncertainty
+from .rate_support import kish_ess
+from .umbrella import _log_histogram_nd
 
 
 def frozen_samples(stream, beta, *, equilibration_steps, freeze_after_steps,
@@ -69,9 +70,11 @@ def frozen_samples(stream, beta, *, equilibration_steps, freeze_after_steps,
 
 def weighted_histogram(values, log_weights, edges, beta):
     """Return a bin-volume-corrected PMF and weight-only effective count."""
-    weights = normalized_weights(log_weights)
+    lw = np.asarray(log_weights, float)
+    if lw.ndim != 1 or not len(lw) or not np.isfinite(lw).all():
+        raise ValueError("log weights must be a nonempty finite vector")
     values = np.asarray(values, float)
-    if values.ndim != 2 or len(weights) != len(values) or len(edges) != values.shape[1]:
+    if values.ndim != 2 or len(lw) != len(values) or len(edges) != values.shape[1]:
         raise ValueError("weighted histogram dimensions disagree")
     for edge in edges:
         edge = np.asarray(edge, float)
@@ -79,11 +82,8 @@ def weighted_histogram(values, log_weights, edges, beta):
             raise ValueError("weighted histogram edges must be finite and increasing")
     if not np.isfinite(beta) or beta <= 0 or not np.isfinite(values).all():
         raise ValueError("weighted histogram beta and samples must be finite")
-    mass = np.histogramdd(values, bins=edges, weights=weights)[0]
-    volume = np.prod(np.meshgrid(*[np.diff(edge) for edge in edges], indexing="ij"), axis=0)
-    with np.errstate(divide="ignore"):
-        free = -np.log(mass / volume) / beta
-    return free, float(1.0 / np.sum(weights**2))
+    _, _, _, _, _, log_density = _log_histogram_nd(values, lw, edges, beta)
+    return -log_density / beta, kish_ess(lw)
 
 
 def frozen_bias_fes(streams, beta, *, bins, ranges, periods, widths,

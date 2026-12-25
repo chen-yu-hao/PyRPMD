@@ -169,10 +169,14 @@ class UmbrellaReweighting:
     converged: bool
     residual: float
     diagnostics: dict | None
+    log_weights: np.ndarray | None = None
 
     def __post_init__(self):
-        for name in ("free_energies", "weights", "overlap", "components"):
-            value = np.ascontiguousarray(getattr(self, name))
+        for name in ("free_energies", "weights", "overlap", "components", "log_weights"):
+            raw = getattr(self, name)
+            if raw is None:
+                continue
+            value = np.ascontiguousarray(raw)
             snapshot = np.frombuffer(value.tobytes(), dtype=value.dtype).reshape(value.shape)
             object.__setattr__(self, name, snapshot)
         object.__setattr__(self, "diagnostics", copy.deepcopy(self.diagnostics))
@@ -180,13 +184,14 @@ class UmbrellaReweighting:
     def __reduce__(self):
         return (type(self), (self.signature, self.free_energies, self.weights,
                             self.overlap, self.components, self.converged,
-                            self.residual, self.diagnostics))
+                            self.residual, self.diagnostics, self.log_weights))
 
     @classmethod
     def from_result(cls, result, reduced_potentials, counts, overlap_threshold):
         return cls(_reweighting_signature(reduced_potentials, counts, overlap_threshold),
                    result.free_energies, result.weights, result.overlap, result.components,
-                   result.converged, result.residual, result.diagnostics)
+                   result.converged, result.residual, result.diagnostics,
+                   getattr(result, "log_weights", None))
 
     def validate_problem(self, reduced_potentials, counts, overlap_threshold):
         if self.signature != _reweighting_signature(reduced_potentials, counts, overlap_threshold):
@@ -293,7 +298,7 @@ def solve(problem, counts, target, initial, *, tolerance, max_iterations,
     newton_iterations = lbfgs_iterations = 0
     fallback = False
     if k > 1 and residual >= tolerance:
-        for _newton_iterations in range(1, min(80, max_iterations) + 1):
+        for _ in range(min(80, max_iterations)):
             new, value, gradient, hessian, _, _ = evaluate(f, 1)
             residual = float(np.max(abs(new - f)))
             if residual < tolerance:
@@ -335,6 +340,7 @@ def solve(problem, counts, target, initial, *, tolerance, max_iterations,
             if not accepted:
                 fallback = True
                 break
+            newton_iterations += 1
             if residual < tolerance:
                 break
             # Chord-Newton reuse: when the cached Hessian contracts rapidly
@@ -379,12 +385,13 @@ def solve(problem, counts, target, initial, *, tolerance, max_iterations,
         residual = np.inf
     polish_iterations = 0
     if k > 1 and residual >= tolerance:
-        for _polish_iterations in range(max_iterations):
+        for _ in range(max_iterations):
             new = evaluate(f)[0]
             residual = float(np.max(abs(new - f)))
             if residual < tolerance:
                 break
             f = new
+            polish_iterations += 1
     new, _, _, gram, logw, states = evaluate(f, 3 if return_state_weights else 2)
     residual = float(np.max(abs(new - f)))
     logw = logw - reduce_log(logw)
@@ -557,11 +564,12 @@ def solve_mbar(
         lbfgs_iterations = int(fit.nit)
     # Independently certify the exact MBAR equations, including fallback cases.
     polish_iterations = 0
-    for _polish_iterations in range(max_iterations):
+    for _ in range(max_iterations):
         new, _, residual = equations(f)
         if residual < tolerance:
             break
         f = new
+        polish_iterations += 1
     _, logd, residual = equations(f)
     unique_weights = np.exp(f[:, None] - u - logd[None]).T
     logw = -target - logd

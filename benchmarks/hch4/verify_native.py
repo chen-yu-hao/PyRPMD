@@ -8,11 +8,15 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import sys
 import time
 
 import numpy as np
 
-from pyrpmd import _native
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from pyrpmd.bias import CompositeBias, FluxMetricBias, UmbrellaBias
 from pyrpmd.constants import AMU_TO_AU, AU_RATE_TO_CM3_S, FS_TO_AU, KB_AU
 from pyrpmd.dynamics import Dynamics, State
@@ -22,8 +26,6 @@ from pyrpmd.workflows.rate import project_momenta, project_positions, rate_coord
 
 from benchmarks.hch4.reproduction_input import PROTOCOL, resolve_pilot
 from benchmarks.hch4.verify import paper_geometries
-
-ROOT = Path(__file__).resolve().parents[2]
 
 
 def sha256(path):
@@ -51,6 +53,8 @@ def independent_xi(q, masses, reference):
 
 
 def run(library):
+    from pyrpmd import _native
+
     started_wall, started_cpu = time.perf_counter(), time.process_time()
     limits = PROTOCOL["native_probe_predeclared_gates"]
     seed = PROTOCOL["campaign"]["calibration_seed_excluded_from_primary"]

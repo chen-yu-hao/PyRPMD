@@ -7,14 +7,18 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import sys
 import time
 
 import numpy as np
 
-from .build_eam4 import sha256_file
-from .eam4 import EAM4StaticReference
-
 ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from benchmarks.materials_reference.build_eam4 import sha256_file
+from benchmarks.materials_reference.eam4 import EAM4StaticReference
+
 PROTOCOL = Path(__file__).with_name("eam4_static_protocol.json")
 
 

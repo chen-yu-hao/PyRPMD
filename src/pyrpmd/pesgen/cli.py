@@ -1,6 +1,7 @@
 """Explicit CLI for optional molecular PES generation."""
 import argparse
 import json
+import sys
 
 
 def _add_subcommands(sub):
@@ -129,11 +130,33 @@ def register_parser(commands):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    _add_subcommands(parser.add_subparsers(dest="command", required=True))
+    from ..config.input_schema import missing_dependency_hint
+    from ..core.errors import PyRPMDError
+
+    parser = argparse.ArgumentParser(prog="python -m pyrpmd.pesgen", description=__doc__)
+    parser.add_argument("--debug", action="store_true", help="Show a traceback when a command fails")
+    sub = _add_subcommands(parser.add_subparsers(dest="command", required=True))
+    for action in sub.choices.values():
+        action.add_argument(
+            "--debug",
+            action="store_true",
+            default=argparse.SUPPRESS,
+            help="Show a traceback when a command fails",
+        )
     args = parser.parse_args(argv)
-    _dispatch(args, command_attr="command")
+    try:
+        _dispatch(args, command_attr="command")
+        return 0
+    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, SyntaxError) as exc:
+        if getattr(args, "debug", False):
+            raise
+        print(f"PyRPMD error: {exc}", file=sys.stderr)
+        hint = missing_dependency_hint(exc)
+        if hint:
+            print(hint, file=sys.stderr)
+        print("Use --debug for a traceback; use 'pyrpmd info' for environment details.", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

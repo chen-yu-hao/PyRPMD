@@ -3,7 +3,7 @@
 **English** · [中文](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/zh/automatic-rate.md)
 
 > **Maturity:** `rate.auto` is classified as **`beta`** (`feature:auto_rate`) in
-> [`src/pyrpmd/stability.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/src/pyrpmd/stability.py),
+> [`src/pyrpmd/app/stability.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/src/pyrpmd/app/stability.py),
 > while the underlying manual `rate` workflow remains `stable`.
 
 Set `rate.auto = true` to let the gas-phase rate workflow choose and refine its

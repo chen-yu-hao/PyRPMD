@@ -4,16 +4,16 @@
 
 | 路径 | 职责 |
 | --- | --- |
-| `src/pyrpmd/input.py`、`units.py`、`system.py` | 输入检查、单位、分子与周期身份 |
-| `src/pyrpmd/runner.py`、`cli.py` | Python 与命令行入口、工作流分派 |
-| `src/pyrpmd/dynamics.py`、`native/` | 环积分器、恒温器、约束、C++17/OpenMP |
+| `src/pyrpmd/config/input.py`、`core/units.py`、`core/system.py` | 输入检查、单位、分子与周期身份 |
+| `src/pyrpmd/app/runner.py`、`app/cli.py` | Python 与命令行入口、工作流分派 |
+| `src/pyrpmd/engine/dynamics.py`、`native/` | 环积分器、恒温器、约束、C++17/OpenMP |
 | `src/pyrpmd/potentials/` | provider 生命周期、单位与批处理约定 |
-| `src/pyrpmd/cv.py`、`bias.py` | CV 与 Jacobian、偏置与测度 |
+| `src/pyrpmd/cv/cv.py`、`cv/bias.py`、`sampling/` | CV 与 Jacobian、偏置、测度与增强采样 |
 | `src/pyrpmd/workflows/` | rate、FES、材料、表面、PCET 等工作流 |
 | `src/pyrpmd/analysis/` | 自由能、扩散与统计分析 |
-| `src/pyrpmd/pcet.py`、`pcet_input.py` | PCET 内核与模型输入 |
-| `src/pyrpmd/nonadiabatic.py`、`potentials/diabatic.py` | NRPMD mapping 变量、矩阵势与 MInt 传播 |
-| `src/pyrpmd/checkpoint.py`、`io.py` | 原子提交、校验与科学身份 |
+| `src/pyrpmd/nonadiabatic/pcet.py`、`config/pcet_input.py` | PCET 内核与模型输入 |
+| `src/pyrpmd/nonadiabatic/nonadiabatic.py`、`potentials/diabatic.py` | NRPMD mapping 变量、矩阵势与 MInt 传播 |
+| `src/pyrpmd/core/checkpoint.py`、`core/io.py` | 原子提交、校验与科学身份 |
 | `src/pyrpmd/parallel/` | 任务进程、珠子池、MPI 与 GPU 放置 |
 | `examples/`、`tests/`、`benchmarks/` | 可运行示例、回归测试、固定来源的基准 |
 
@@ -41,7 +41,7 @@ manifest 身份；提供 `extras` 时使用采样流身份，排除纯分析与�
 
 | 模块组 | 职责 |
 | --- | --- |
-| `input.py`、`input_*.py` | `JobSpec` 加载、覆盖和解析顺序；字段模式、科学选项、路径、运行参数、系统/provider 和任务约束分别实现。 |
+| `config/input.py`、`config/input_*.py` | `JobSpec` 加载、覆盖和解析顺序；字段模式、科学选项、路径、运行参数、系统/provider 和任务约束分别实现。 |
 | `workflows/drpmd.py`、`drpmd_*.py` | 分派、采样、轨迹传播、出射通道判定、分析和续跑约定。 |
 | `workflows/rate.py`、`rate_*.py` | 流程协调、约束几何、选项、PMF 准备、父/子轨迹和统计汇总。 |
 | `analysis/fes.py` | FES 重建与既有分析导入入口。 |

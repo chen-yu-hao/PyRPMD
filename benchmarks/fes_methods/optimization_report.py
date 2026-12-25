@@ -13,13 +13,17 @@ from functools import lru_cache
 import json
 from pathlib import Path
 import shutil
+import sys
 
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 import numpy as np
 
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
 from ogre_benchmark import oracle
+
+plt = None
 
 SEEDS = (4101, 4102, 4103)
 COLORS = ("#236b8e", "#d16f32", "#6f5393")
@@ -331,18 +335,18 @@ def meta_scan_figure(pairs,performance,out):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--baseline",type=Path,default=Path("/workspace/work/rpmd-fes-review/ogre"))
-    p.add_argument("--optimized",type=Path,default=Path("/workspace/work/rpmd-fes-optimization/production"))
-    p.add_argument("--output",type=Path,default=Path("/workspace/work/rpmd-fes-optimization/report"))
-    p.add_argument("--settings",type=Path,default=Path("/workspace/work/rpmd-fes-optimization/settings"))
-    p.add_argument("--meta",type=Path,default=Path("/workspace/work/metadynamics-opt"))
+    p.add_argument("--baseline",type=Path,required=True)
+    p.add_argument("--optimized",type=Path,required=True)
+    p.add_argument("--output",type=Path,required=True)
+    p.add_argument("--settings",type=Path,default=None)
+    p.add_argument("--meta",type=Path,default=None)
     p.add_argument("--require-complete",action="store_true")
     p.add_argument("--collect-only",action="store_true")
     args=p.parse_args();args.output.mkdir(parents=True,exist_ok=True)
     cases,failures,pending=collect(args.baseline,args.optimized)
     pairs,missing=match_comparisons(cases,args.require_complete)
     own,paired=aggregates(cases,pairs)
-    performance=json.loads((args.meta/"performance.json").read_text()) if (args.meta/"performance.json").exists() else []
+    performance=json.loads((args.meta/"performance.json").read_text()) if args.meta and (args.meta/"performance.json").exists() else []
     result=dict(cases=cases,failures=failures,pending=pending,missing_required=missing,
                 aggregate=own,paired_comparisons=pairs,paired_aggregate=paired,metadynamics_cache_performance=performance,
                 limitations=["All completed optimization attempts are retained; absence of a FES is not a successful result.",
@@ -361,11 +365,18 @@ def main():
                          "bin_width_x":d["bin_widths"][0],"bin_width_y":d["bin_widths"][1]})
     csv_rows(args.output/"all_cases.csv",flat)
     csv_rows(args.output/"paired_comparisons.csv",pairs)
-    for filename in ("settings_summary.json","settings_summary.csv","settings_scan.png","settings_scan.pdf"):
-        if (args.settings/filename).exists():shutil.copy2(args.settings/filename,args.output/filename)
-    for filename in ("performance.json","common_support.csv","common_support.json","history_diagnosis.json"):
-        if (args.meta/filename).exists():shutil.copy2(args.meta/filename,args.output/("metadynamics_"+filename))
+    if args.settings is not None:
+        for filename in ("settings_summary.json","settings_summary.csv","settings_scan.png","settings_scan.pdf"):
+            if (args.settings/filename).exists():shutil.copy2(args.settings/filename,args.output/filename)
+    if args.meta is not None:
+        for filename in ("performance.json","common_support.csv","common_support.json","history_diagnosis.json"):
+            if (args.meta/filename).exists():shutil.copy2(args.meta/filename,args.output/("metadynamics_"+filename))
     if not args.collect_only:
+        global plt
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as _plt
+        plt = _plt
         plt.rcParams.update({"font.size":10,"axes.spines.top":False,"axes.spines.right":False})
         overview(pairs,args.output)
         paired_figure(pairs,args.output,"double_well_equal_budget",

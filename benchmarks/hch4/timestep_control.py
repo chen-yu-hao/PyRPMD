@@ -5,9 +5,14 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import sys
 import time
 
 import numpy as np
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from benchmarks.hch4.reproduction_input import PROTOCOL, resolve_pilot
 from benchmarks.hch4.verify import paper_geometries

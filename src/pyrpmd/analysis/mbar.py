@@ -175,11 +175,12 @@ def solve_mbar(
         lbfgs_iterations = int(fit.nit)
     # Independently certify the exact MBAR equations, including fallback cases.
     polish_iterations = 0
-    for _polish_iterations in range(max_iterations):
+    for _ in range(max_iterations):
         new, _, residual = equations(f)
         if residual < tolerance:
             break
         f = new
+        polish_iterations += 1
     _, logd, residual = equations(f)
     unique_weights = np.exp(f[:, None] - u - logd[None]).T
     logw = -target - logd

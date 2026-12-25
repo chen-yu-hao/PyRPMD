@@ -21,10 +21,15 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import time
 
 import numpy as np
 from scipy.stats import beta as beta_distribution
+
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from pyrpmd.constants import AMU_TO_AU, EV_TO_AU, FS_TO_AU, WAVENUMBER_TO_AU, BOHR_ANGSTROM
 from pyrpmd.dynamics import Dynamics, State
@@ -32,8 +37,6 @@ from pyrpmd.initial_states import prepare_initial_ensemble
 from pyrpmd.workflows.drpmd import _rotation
 from benchmarks.h3.drpmd import H3ExchangeClassifier
 from benchmarks.h3.pes import BKMP2Potential
-
-ROOT = Path(__file__).resolve().parents[2]
 MASS = 1.00782503223 * AMU_TO_AU
 BOND = 1.4014719755049045
 OMEGA = 4407.0 * WAVENUMBER_TO_AU
