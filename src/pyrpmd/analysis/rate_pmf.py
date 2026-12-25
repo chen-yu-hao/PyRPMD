@@ -1503,9 +1503,12 @@ def _assemble_rate_pmf_report(pe, block_ctx, boot_ctx, cfg: RatePMFConfig):
     def endpoint_details(bracket):
         if bracket is None:
             return None
+        nbins = len(grid)
         items = []
         for index in sorted(set(bracket[:2])):
-            selected = (x >= edges[index]) & (x < edges[index + 1])
+            selected = (x >= edges[index]) & (
+                (x < edges[index + 1]) | ((index == nbins - 1) & (x == edges[-1]))
+            )
             lw = log_weights[selected]
             items.append({
                 "bin": index, "center": float(grid[index]),

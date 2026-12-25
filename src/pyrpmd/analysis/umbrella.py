@@ -38,6 +38,61 @@ def _histogram(x, weights, edges, beta, min_count=1):
     return mass, density, count, f, mask
 
 
+def _log_histogram_nd(x, log_weights, edges, beta, min_count=1):
+    """Weighted ND density histogram accumulated in the log domain per cell."""
+    pts = np.asarray(x, float)
+    if pts.ndim == 1:
+        pts = pts[:, None]
+    n_samples, ndim = pts.shape
+    lw = np.asarray(log_weights, float).reshape(-1)
+    if lw.shape != (n_samples,):
+        raise ValueError("one log weight per sample is required")
+    finite_lw = np.isfinite(lw)
+    if np.any(finite_lw):
+        lw = lw - float(logsumexp(lw[finite_lw]))
+    edge_list = [np.asarray(e, float) for e in edges]
+    shape = tuple(len(e) - 1 for e in edge_list)
+    total_bins = int(np.prod(shape))
+    in_bounds = np.ones(n_samples, dtype=bool)
+    flat = np.zeros(n_samples, dtype=np.int64)
+    stride = 1
+    log_volumes = np.zeros(shape, dtype=float)
+    for axis in range(ndim - 1, -1, -1):
+        e = edge_list[axis]
+        nb = shape[axis]
+        coord = pts[:, axis]
+        idx = np.searchsorted(e, coord, side="right") - 1
+        idx[coord == e[-1]] = nb - 1
+        valid = np.isfinite(coord) & (idx >= 0) & (idx < nb)
+        in_bounds &= valid
+        flat += np.where(valid, idx, 0) * stride
+        stride *= nb
+        v_shape = [1] * ndim
+        v_shape[axis] = nb
+        log_volumes = log_volumes + np.log(np.diff(e)).reshape(v_shape)
+    count = np.bincount(flat[in_bounds], minlength=total_bins).astype(float).reshape(shape)
+    active = in_bounds & finite_lw
+    peak = np.full(total_bins, -np.inf, dtype=float)
+    total = np.zeros(total_bins, dtype=float)
+    if np.any(active):
+        b = flat[active]
+        lwa = lw[active]
+        np.maximum.at(peak, b, lwa)
+        np.add.at(total, b, np.exp(lwa - peak[b]))
+    with np.errstate(divide="ignore"):
+        log_mass = np.where(total > 0.0, peak + np.log(total), -np.inf).reshape(shape)
+    log_density = log_mass - log_volumes
+    with np.errstate(over="ignore", under="ignore"):
+        mass = np.exp(log_mass)
+        density = np.exp(log_density)
+    mask = (count < min_count) | ~np.isfinite(log_density)
+    f = np.full(shape, np.nan, dtype=float)
+    f[~mask] = -log_density[~mask] / beta
+    if np.any(~mask):
+        f[~mask] -= np.nanmin(f)
+    return mass, density, count, f, mask, log_density
+
+
 def umbrella_integration(samples, centers, kappa, beta, grid):
     """RPMDrate 1D Gaussian umbrella integration, using sampled mean/variance.
 
