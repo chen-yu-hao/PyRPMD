@@ -16,13 +16,15 @@ import tomllib
 
 import numpy as np
 
+from .. import __version__
 from ..core.checkpoint import atomic_savez
-from ..core.constants import ATOMIC_TIME_S
+from ..core.constants import ATOMIC_TIME_S, KB_AU
 from ..engine.dynamics import CayleyIntegrator
 from ..core.io import file_sha256, jsonable, write_json
 from ..nonadiabatic.nonadiabatic import positive_integer as _positive_integer
 from ..potentials.python import import_object
 from ..nonadiabatic.thermal_nrpmd import ThermalNRPMDDynamics, ThermalNRPMDSampler, thermal_population_rate
+from .run_state import checkout_git_commit
 
 
 def _fields(value, allowed, label):
@@ -283,14 +285,35 @@ def run_nonadiabatic_rate(input_or_mapping, output):
                 close()
             raise
     identity = hashlib.sha256(json.dumps(jsonable(provenance), sort_keys=True, allow_nan=False).encode()).hexdigest()
+    git_commit = checkout_git_commit()
+    temperature_kelvin = float(1.0 / (KB_AU * config["beta"]))
+    units = {
+        "length": "bohr",
+        "energy": "hartree",
+        "mass": "electron_mass",
+        "time": "atomic_time",
+        "rate": "s^-1",
+    }
+    manifest_base = {
+        "schema": "PyRPMD.nonadiabatic-rate.v1",
+        "software": "PyRPMD",
+        "version": __version__,
+        "git_commit": git_commit,
+        "temperature_K": temperature_kelvin,
+        "beads": config["beads"],
+        "seed": config["seed"],
+        "hamiltonian_convention": "seo_thermal_nrpmd_beta_over_P",
+        "units": units,
+        "physics_fingerprint": identity,
+        **provenance,
+    }
     try:
         sampler = ThermalNRPMDSampler(potential, config["masses"], config["beta"], config["q"],
                                       config["nstates"], seed=config["seed"],
                                       nuclear_step=config["sampling"]["nuclear_step"],
                                       centroid_step=config["sampling"]["centroid_step"])
         output.mkdir(parents=True, exist_ok=True)
-        write_json(output/"manifest.json", {"schema": "PyRPMD.nonadiabatic-rate.v1", "status": "running",
-                                           "physics_fingerprint": identity, **provenance})
+        write_json(output/"manifest.json", {**manifest_base, "status": "running"})
         ensemble = sampler.sample(config["sampling"]["samples"], burn_in=config["sampling"]["burn_in"],
                                   stride=config["sampling"]["stride"])
         parents = {key: np.stack([getattr(state, key) for state in ensemble.states])
@@ -314,7 +337,10 @@ def run_nonadiabatic_rate(input_or_mapping, output):
         summary = correlation.summarize(start=rate.get("plateau_start"), stop=rate.get("plateau_stop"),
                                         block_size=rate.get("block_size"), relative_tolerance=rate["relative_tolerance"])
         candidate = summary.get("candidate_rate")
-        summary.update(task="nonadiabatic_rate", method="seo_thermal_nrpmd", physics_fingerprint=identity,
+        summary.update(software="PyRPMD", version=__version__, git_commit=git_commit,
+                       task="nonadiabatic_rate", method="seo_thermal_nrpmd",
+                       temperature_K=temperature_kelvin, beads=config["beads"], seed=config["seed"],
+                       units=units, physics_fingerprint=identity,
                        sampling=ensemble.sampling_diagnostics,
                        candidate_rate_s_inv=candidate/ATOMIC_TIME_S if candidate is not None else None,
                        formal_rate_s_inv=None,
@@ -322,8 +348,7 @@ def run_nonadiabatic_rate(input_or_mapping, output):
                                     "single-chain sampling; supplied blocks must resolve correlation",
                                     "real diabatic electronic states; no thermal QD extension"])
         write_json(output/"results"/"summary.json", summary)
-        write_json(output/"manifest.json", {"schema": "PyRPMD.nonadiabatic-rate.v1", "status": "complete",
-                                           "physics_fingerprint": identity, **provenance})
+        write_json(output/"manifest.json", {**manifest_base, "status": "complete"})
         return summary
     finally:
         potential.close()

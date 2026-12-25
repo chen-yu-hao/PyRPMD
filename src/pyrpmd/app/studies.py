@@ -22,13 +22,16 @@ from pathlib import Path
 
 import numpy as np
 
+from .. import __version__
 from ..core.constants import KB_AU, KCAL_MOL_TO_AU
 from ..config.input import InputError, JobSpec
+from ..config.input_rate_pmf import implicit_rate_kappa
 from ..config.input_tasks import evaluate_reaction_electronic
 from ..core.io import fingerprint, jsonable, referenced_files, write_json
 from ..core.system import System
 from ..core.units import parse_quantity, time_steps
 from ..core.validation import checked_integer
+from ..workflows.run_state import checkout_git_commit
 
 _AXES = {"beads": None, "timestep": "time", "separation": "length", "bmax": "length"}
 _RATE_TASKS = ("rate", "site_rate", "surface_rate", "drpmd")
@@ -193,6 +196,24 @@ def _study_spec(value, base_directory=None):
     return value, spec
 
 
+def _scale_stage_sampling(spec, old_dt, new_dt):
+    """Scale explicit step-count stage budgets while keeping time strings untouched."""
+    if not isinstance(spec, dict):
+        return
+    for key in ("equilibration", "production", "sample_every"):
+        entry = spec.get(key)
+        if isinstance(entry, dict) and "steps" in entry:
+            entry["steps"] = time_steps(
+                float(entry["steps"]) * old_dt, new_dt, allow_zero=key == "equilibration"
+            )
+    thermostat = spec.get("thermostat")
+    if isinstance(thermostat, dict):
+        for key in ("refresh_every", "mean_refresh_interval"):
+            entry = thermostat.get(key)
+            if isinstance(entry, dict) and "steps" in entry:
+                entry["steps"] = time_steps(float(entry["steps"]) * old_dt, new_dt)
+
+
 def _preserve_durations(config, old_dt, new_dt):
     """Hold physical lengths and observation/thermostat cadences fixed."""
     groups = {
@@ -206,10 +227,43 @@ def _preserve_durations(config, old_dt, new_dt):
         for key in keys:
             if key in table:
                 table[key] = time_steps(float(table[key]) * old_dt, new_dt, allow_zero=key == "equilibration_steps")
+    parent_thermostat = config.get("recrossing", {}).get("parent_thermostat")
+    if isinstance(parent_thermostat, dict) and "andersen_interval" in parent_thermostat:
+        parent_thermostat["andersen_interval"] = time_steps(
+            float(parent_thermostat["andersen_interval"]) * old_dt, new_dt
+        )
+        if "thermostat_params" in parent_thermostat and "interval_steps" in parent_thermostat["thermostat_params"]:
+            parent_thermostat["thermostat_params"]["interval_steps"] = parent_thermostat["andersen_interval"]
+    umbrella = config.get("umbrella", {})
+    if isinstance(umbrella, dict):
+        for collection in ("windows", "regions"):
+            for entry in umbrella.get(collection, ()):
+                if isinstance(entry, dict) and "sampling" in entry:
+                    _scale_stage_sampling(entry["sampling"], old_dt, new_dt)
     sampling = config["sampling"]
     sampling["dt_au"] = sampling["timestep"] = new_dt
     if "thermostat_params" in sampling and "interval_steps" in sampling["thermostat_params"]:
         sampling["thermostat_params"]["interval_steps"] = sampling["andersen_interval"]
+    if not math.isclose(old_dt, new_dt, rel_tol=1e-15, abs_tol=0.0):
+        nprod = sampling.get("production_steps")
+        for bias_name in ("metadynamics", "opes"):
+            bias_cfg = config.get(bias_name)
+            if isinstance(bias_cfg, dict):
+                if "pace" in bias_cfg or "freeze_after_steps" in bias_cfg:
+                    old_pace = float(bias_cfg.get("pace", 100))
+                    new_pace = max(1, int(round(old_pace * old_dt / new_dt)))
+                    bias_cfg["pace"] = new_pace
+                if "freeze_after_steps" in bias_cfg:
+                    old_freeze = float(bias_cfg["freeze_after_steps"])
+                    multiples = max(1, int(round((old_freeze * old_dt) / (new_pace * new_dt))))
+                    if isinstance(nprod, int) and nprod >= new_pace:
+                        multiples = min(multiples, nprod // new_pace)
+                    bias_cfg["freeze_after_steps"] = multiples * new_pace
+                if "freeze_equilibration_steps" in bias_cfg:
+                    old_relax = float(bias_cfg["freeze_equilibration_steps"])
+                    bias_cfg["freeze_equilibration_steps"] = (
+                        0 if old_relax == 0 else max(1, int(round(old_relax * old_dt / new_dt)))
+                    )
     config["dt_au"] = new_dt
     config.setdefault("dynamics", {})["timestep"] = new_dt
 
@@ -301,6 +355,12 @@ Numerical quantities follow PyRPMD atomic units; strings accept explicit units.
     z = float(raw.get("confidence_z", 1.959963984540054))
     if not np.isfinite([rtol, atol, z]).all() or min(rtol, atol) < 0 or rtol + atol <= 0 or z <= 0:
         raise InputError("Study tolerances must be finite, nonnegative and not both zero; confidence_z must be positive")
+    raw_job = spec.data if isinstance(spec.data, dict) else {}
+    raw_pmf = raw_job.get("rate", {}).get("pmf", {}) if isinstance(raw_job.get("rate"), dict) else {}
+    raw_pmf_umb = raw_pmf.get("umbrella", raw_job.get("umbrella", {})) if isinstance(raw_pmf, dict) else {}
+    implicit_pmf_kappa = isinstance(raw_pmf_umb, dict) and not any(
+        k in raw_pmf_umb for k in ("stiffness", "stiffness_au", "kappa", "force_constant", "force_matrix")
+    )
     cases = []
     for temperature, label, setting, replica in itertools.product(temps, isotope_masses, settings, range(replicates)):
         config = deepcopy(original)
@@ -311,6 +371,17 @@ Numerical quantities follow PyRPMD atomic units; strings accept explicit units.
         config.update(temperature=temperature, temperature_K=temperature, beta=1 / (KB_AU * temperature),
                       beads=setting["beads"], seed=case_seed)
         _preserve_durations(config, original["dt_au"], setting["timestep"])
+        pmf_stage = config.get("rate", {}).get("pmf_stage")
+        if isinstance(pmf_stage, dict) and isinstance(pmf_stage.get("config"), dict):
+            stage_cfg = pmf_stage["config"]
+            stage_cfg.update(temperature=temperature, temperature_K=temperature,
+                             beta=config["beta"], beads=setting["beads"], seed=case_seed)
+            if "timestep" in axes:
+                _preserve_durations(stage_cfg, stage_cfg["dt_au"], setting["timestep"])
+            if implicit_pmf_kappa and pmf_stage.get("sampler") == "umbrella":
+                stage_cfg.setdefault("umbrella", {})["kappa"] = implicit_rate_kappa(
+                    config["beta"], stage_cfg.get("schema_version", 1)
+                )
         isotope_system = System.from_dict(system.to_dict())
         isotope_system.masses[:] = isotope_masses[label]
         for key in ("masses_amu", "isotopes"):
@@ -354,11 +425,15 @@ Numerical quantities follow PyRPMD atomic units; strings accept explicit units.
     ids = [case.case_id for case in cases]
     if len(set(ids)) != len(ids):
         raise InputError("Duplicate study case identities")
+    rate_unit = "s^-1" if task in ("site_rate", "surface_rate") else "cm^3 molecule^-1 s^-1"
     return {"schema": "pyrpmd.rate-study", "schema_version": 1, "task": task,
-            "design": design, "axes": axes, "finest_settings": finest,
+            "design": design, "seed": seed, "axes": axes, "finest_settings": finest,
             "temperatures_K": temps, "isotopologues": list(isotope_masses), "kie_reference": kie_reference,
             "replicates": replicates, "relative_tolerance": rtol, "absolute_tolerance": atol,
-            "confidence_z": z, "cases": cases,
+            "confidence_z": z,
+            "units": {"temperature": "K", "length": "bohr", "time": "atomic_time",
+                      "mass": "electron_mass", "rate": rate_unit},
+            "cases": cases,
             "scope": "numerical equivalence on tested grid; independent case random streams; physical durations fixed"}
 
 
@@ -451,7 +526,9 @@ def analyze_rate_study(plan, records):
                 else:
                     check["reason"] = "Positive accepted rates and full standard errors (or independent replicas) are required"
                 checks.append(check)
-    return {"schema": "pyrpmd.rate-study.results", "schema_version": 1, "rate_unit": unit,
+    return {"schema": "pyrpmd.rate-study.results", "schema_version": 1,
+            "software": "PyRPMD", "version": __version__, "git_commit": checkout_git_commit(),
+            "rate_unit": unit,
             "rows": rows, "arrhenius": fits, "kinetic_isotope_effects": kies, "convergence_checks": checks,
             "numerically_converged_on_tested_grid": bool(checks) and all(c["passed"] for c in checks),
             "notes": ["Only accepted workflow rates are fitted; diagnostic rate_estimate values are never substituted.",
@@ -477,7 +554,9 @@ def run_rate_study(study, *, output, resume=False, base_directory=None):
         raise InputError("Study output is not empty; use resume with the same plan")
     target.mkdir(parents=True, exist_ok=True)
     if not resume:
-        write_json(manifest, {**public, "identity": identity, "files": files})
+        write_json(manifest, {"software": "PyRPMD", "version": __version__,
+                              "git_commit": checkout_git_commit(),
+                              **public, "identity": identity, "files": files})
     records = []
     for case in plan["cases"]:
         destination = target / case.case_id

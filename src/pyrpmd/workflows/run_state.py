@@ -7,6 +7,7 @@ import importlib.metadata
 import json
 import platform
 from pathlib import Path
+import re
 import shutil
 import sys
 
@@ -19,7 +20,63 @@ from ..core.io import (
     windows_drive_files,
     write_json,
 )
+from ..core.provenance import energy_convention_identity, geometry_convention_identity
 from ..core.system import System
+
+_HEX_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40,64}")
+
+
+def checkout_git_commit(anchor: str | Path | None = None) -> str | None:
+    """Return the Git commit SHA when running from a PyRPMD checkout, else None."""
+    start = Path(__file__ if anchor is None else anchor).resolve()
+    candidates = (start, *start.parents) if start.is_dir() else tuple(start.parents)
+    for root in candidates:
+        dot_git = root / ".git"
+        if not dot_git.exists():
+            continue
+        if anchor is None and not (
+            (root / "pyproject.toml").is_file() and (root / "src" / "pyrpmd").is_dir()
+        ):
+            return None
+        try:
+            if dot_git.is_file():
+                first = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+                if not first.startswith("gitdir:"):
+                    return None
+                gitdir = (root / first[7:].strip()).resolve()
+            elif dot_git.is_dir():
+                gitdir = dot_git
+            else:
+                return None
+            commondir = gitdir
+            commondir_file = gitdir / "commondir"
+            if commondir_file.is_file():
+                commondir = (gitdir / commondir_file.read_text(encoding="utf-8").strip()).resolve()
+            head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+            if _HEX_COMMIT_RE.fullmatch(head):
+                return head.lower()
+            if not head.startswith("ref:"):
+                return None
+            ref = head[4:].strip()
+            for base in (gitdir, commondir):
+                ref_file = base / ref
+                if ref_file.is_file():
+                    value = ref_file.read_text(encoding="utf-8").strip()
+                    if _HEX_COMMIT_RE.fullmatch(value):
+                        return value.lower()
+            packed = commondir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith(("#", "^")):
+                        continue
+                    parts = stripped.split(None, 1)
+                    if len(parts) == 2 and parts[1].strip() == ref and _HEX_COMMIT_RE.fullmatch(parts[0]):
+                        return parts[0].lower()
+        except (OSError, IndexError, UnicodeDecodeError):
+            return None
+        return None
+    return None
 
 
 def _read_identity(config, directory):
@@ -185,6 +242,8 @@ def _initialize_output(config, system, output, resume=False, initialized_from=No
         "physics_identity": "execution-independent-v2",
         "software": "PyRPMD",
         "version": __version__,
+        "git_commit": checkout_git_commit(),
+        "task": config.get("task"),
         "python": sys.version,
         "platform": platform.platform(),
         "dependencies": versions,
@@ -204,6 +263,15 @@ def _initialize_output(config, system, output, resume=False, initialized_from=No
             "time": "atomic",
         },
     }
+    for key in ("seed", "temperature_K", "beads", "dt_au"):
+        if config.get(key) is not None:
+            manifest[key] = config[key]
+    cv_convention = geometry_convention_identity(config, system)
+    if cv_convention is not None:
+        manifest["cv_geometry_convention"] = cv_convention
+    pes_convention = energy_convention_identity(config)
+    if pes_convention is not None:
+        manifest["potential_energy_convention"] = pes_convention
     if config.get("warm_start"):
         # Provenance only: the imported configuration itself is part of the
         # resolved input and therefore of this run's own physics fingerprint.

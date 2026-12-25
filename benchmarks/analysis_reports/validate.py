@@ -61,7 +61,7 @@ def short_fes_config(dimension=1, *, adaptive=False):
 def short_meta_config():
     config = short_fes_config(2)
     config.pop("umbrella")
-    config.update(task="metadynamics", beta=2.0, temperature_K=1 / (2 * KB_AU),
+    config.update(task="fes", fes={"method": "metadynamics"}, beta=2.0, temperature_K=1 / (2 * KB_AU),
                   beads=3, dt_au=0.02, seed=321)
     config["sampling"] = {"equilibration_steps": 3, "production_steps": 24,
                           "sample_interval": 2, "andersen_interval": 4, "replicas": 2}
