@@ -45,10 +45,16 @@ def init_project(directory, task="fes"):
                 f"Starter directory is not empty: {target}; choose a new or empty directory. "
                 "Existing files are never overwritten."
             )
+    else:
+        for parent in target.parents:
+            if parent.exists():
+                if not parent.is_dir():
+                    raise InputError(f"Starter destination is not a directory: {parent}")
+                break
     resources = files("pyrpmd").joinpath("templates")
     contents = {("quickstart.inp" if index == 0 else name): resources.joinpath(name).read_text(encoding="utf-8")
                 for index, name in enumerate(templates[task])}
-    created_directory = not target.exists()
+    created_directories = [p for p in (target, *target.parents) if not p.exists()]
     target.mkdir(parents=True, exist_ok=True)
     input_path = target / "quickstart.inp"
     created = []
@@ -62,11 +68,11 @@ def init_project(directory, task="fes"):
     except OSError:
         for path in created:
             path.unlink(missing_ok=True)
-        if created_directory:
+        for directory_path in created_directories:
             try:
-                target.rmdir()
+                directory_path.rmdir()
             except OSError:
-                pass  # Preserve files created by another process.
+                break  # Preserve files or subdirectories created concurrently.
         raise
     output = target / "run"
     command = [sys.executable, "-m", "pyrpmd"]
