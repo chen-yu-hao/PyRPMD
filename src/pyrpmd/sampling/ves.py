@@ -43,23 +43,28 @@ from ..core.validation import checked_integer, finite_positive
 
 
 def infer_cv_natoms(cv) -> int:
+    from ..cv.advanced_cv import Dihedral
+    from ..cv.cv import PeriodicDistance
+    from ..cv.cv_periodic import (
+        FractionalCoordinate,
+        LinearProjection,
+        PeriodicAngle,
+        PeriodicBondDifference,
+    )
+
     kind = type(cv)
-    if kind is Distance:
+    if kind in (Distance, PeriodicDistance, Angle, PeriodicAngle, Dihedral):
         return max(cv.atoms) + 1
-    if kind is BondDifference:
+    if kind in (BondDifference, PeriodicBondDifference):
         return max(a for bond in cv.bonds for a in bond) + 1
     if kind is Cartesian:
         return int(cv.atom) + 1
-    if kind is Angle:
-        return max(cv.atoms) + 1
-    if kind is COMDistance:
+    if kind in (COMDistance, SurfaceHeight, SurfaceLateral, LinearProjection, FractionalCoordinate):
         return len(cv.weights)
     if kind is RPMDrateCoordinate:
         return len(cv.com.weights)
     if kind is RateSurface:
         return len(cv.coordinate.com.weights)
-    if kind in (SurfaceHeight, SurfaceLateral):
-        return len(cv.direction)
     if kind is CVStack:
         return max(infer_cv_natoms(c) for c in cv.cvs)
     return 1
@@ -67,38 +72,48 @@ def infer_cv_natoms(cv) -> int:
 
 def is_unmodified_builtin_cv(cv) -> bool:
     """Return True if ``cv`` is an unmodified supported built-in CV."""
-    from ..cv.cv_periodic import FractionalCoordinate, LinearProjection
+    from ..cv.advanced_cv import Dihedral
+    from ..cv.cv import PeriodicDistance
+    from ..cv.cv_periodic import (
+        FractionalCoordinate,
+        LinearProjection,
+        PeriodicAngle,
+        PeriodicBondDifference,
+    )
+    from ..cv.lowering import check_unmodified_native
 
+    builtin_scalars = (
+        Angle,
+        BondDifference,
+        Cartesian,
+        COMDistance,
+        Dihedral,
+        Distance,
+        FractionalCoordinate,
+        LinearProjection,
+        PeriodicAngle,
+        PeriodicBondDifference,
+        PeriodicDistance,
+        RateSurface,
+        RPMDrateCoordinate,
+        SurfaceHeight,
+        SurfaceLateral,
+    )
     kind = type(cv)
     if kind is CVStack:
-        if any(name in cv.__dict__ for name in ("value", "value_and_jacobian")):
-            return False
-        if type(cv).value is not CVStack.value or type(cv).value_and_jacobian is not CVStack.value_and_jacobian:
-            pass
         try:
-            cv.native_descriptor(infer_cv_natoms(cv))
-            return True
-        except NotNative as exc:
-            msg = str(exc)
-            if msg.startswith(("custom ", "overridden ")):
-                return False
-            return all(is_unmodified_builtin_cv(c) for c in cv.cvs)
-        except Exception:
+            check_unmodified_native(cv, CVStack, CVStack._NATIVE_METHODS, "CV stack")
+        except NotNative:
             return False
-    if kind in (LinearProjection, FractionalCoordinate):
-        return (
-            "value" not in cv.__dict__
-            and "value_and_jacobian" not in cv.__dict__
-            and "_affine_gradient" not in cv.__dict__
-        )
-    if not callable(getattr(cv, "native_descriptor", None)):
+        return all(is_unmodified_builtin_cv(c) for c in cv.cvs)
+    if kind not in builtin_scalars or not callable(getattr(cv, "native_descriptor", None)):
         return False
     try:
         cv.native_descriptor(infer_cv_natoms(cv))
         return True
     except NotNative as exc:
         msg = str(exc)
-        return not msg.startswith(("custom ", "overridden "))
+        return not msg.startswith(("CV ", "custom ", "overridden "))
     except Exception:
         return False
 

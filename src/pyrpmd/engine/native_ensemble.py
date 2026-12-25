@@ -952,6 +952,7 @@ def main(argv=None) -> int:
     import argparse
     import tomllib
 
+    from ..core.io import write_json
     from ..core.units import time_steps
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -984,7 +985,7 @@ def main(argv=None) -> int:
         summary.update(frames=len(result["samples"]), fingerprint=engine.fingerprint,
                        checkpoint=str(checkpoint),
                        units={"length": "bohr", "time": "atomic", "energy": "hartree", "pressure": "hartree/bohr^3"})
-        (output/"summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False)+"\n")
+        write_json(output / "summary.json", summary)
         print(json.dumps(summary, indent=2, allow_nan=False))
         return 0
     except (ValueError, TypeError, KeyError, OSError, RuntimeError, NotImplementedError) as exc:

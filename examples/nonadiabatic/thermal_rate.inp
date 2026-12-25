@@ -1,5 +1,6 @@
 # Smoke example only: all numerical quantities here use atomic units.
 # This small sample does not establish a kinetic plateau or a physical rate.
+# Run with: pyrpmd nonadiabatic-rate examples/nonadiabatic/thermal_rate.inp --output runs/thermal-rate
 task = "nonadiabatic_rate"
 masses = [1.0]
 q = [[0.0, 0.0, 0.0]]

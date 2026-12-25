@@ -13,13 +13,66 @@ import inspect
 import json
 from numbers import Integral
 from pathlib import Path
+import re
 import sys
 from types import ModuleType, SimpleNamespace
 
 import numpy as np
 
+from .. import __version__
 from .input import InputError, JobSpec
+from ..core.io import file_sha256
 from ..core.units import parse_quantity, time_steps, unit_factor
+
+_HEX_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40,64}")
+
+
+def _checkout_git_commit(anchor: str | Path | None = None) -> str | None:
+    start = Path(__file__ if anchor is None else anchor).resolve()
+    candidates = (start, *start.parents) if start.is_dir() else tuple(start.parents)
+    for root in candidates:
+        dot_git = root / ".git"
+        if not dot_git.exists():
+            continue
+        if anchor is None and not (
+            (root / "pyproject.toml").is_file() and (root / "src" / "pyrpmd").is_dir()
+        ):
+            return None
+        try:
+            if dot_git.is_file():
+                first = dot_git.read_text(encoding="utf-8").splitlines()[0].strip()
+                if not first.startswith("gitdir:"):
+                    return None
+                gitdir = (root / first[7:].strip()).resolve()
+            elif dot_git.is_dir():
+                gitdir = dot_git
+            else:
+                return None
+            commondir = gitdir
+            if (gitdir / "commondir").is_file():
+                commondir = (gitdir / (gitdir / "commondir").read_text(encoding="utf-8").strip()).resolve()
+            head = (gitdir / "HEAD").read_text(encoding="utf-8").strip()
+            if _HEX_COMMIT_RE.fullmatch(head):
+                return head.lower()
+            if not head.startswith("ref:"):
+                return None
+            ref = head[4:].strip()
+            for base in (gitdir, commondir):
+                if (base / ref).is_file():
+                    val = (base / ref).read_text(encoding="utf-8").strip()
+                    if _HEX_COMMIT_RE.fullmatch(val):
+                        return val.lower()
+            if (commondir / "packed-refs").is_file():
+                for line in (commondir / "packed-refs").read_text(encoding="utf-8").splitlines():
+                    s = line.strip()
+                    if s and not s.startswith(("#", "^")):
+                        parts = s.split(None, 1)
+                        if len(parts) == 2 and parts[1].strip() == ref and _HEX_COMMIT_RE.fullmatch(parts[0]):
+                            return parts[0].lower()
+        except (OSError, IndexError, UnicodeDecodeError):
+            return None
+        return None
+    return None
 
 
 UPSTREAM_COMMIT = "710670c6f753b1159c0147c817e82998c2cc8486"
@@ -210,8 +263,12 @@ def _permutation(base, equivalent, symbols):
 
 def _convert(path, temperature, beads, pes_module):
     namespace, calls, imports = _execute(path, temperature, beads)
-    report = {"format": "PyRPMD.rpmdrate-import.v1", "source": str(path),
+    report = {"format": "PyRPMD.rpmdrate-import.v1",
+              "software": "PyRPMD", "version": __version__,
+              "git_commit": _checkout_git_commit(),
+              "source": str(path), "source_sha256": file_sha256(path),
               "upstream_commit": UPSTREAM_COMMIT, "temperature_K": temperature, "beads": beads,
+              "units": {"length": "bohr", "energy": "hartree", "time": "autime", "temperature": "K"},
               "calls": calls, "pes_imports": imports, "unmapped": [], "defaults": {}}
 
     def unmapped(record, setting, reason, replacement):

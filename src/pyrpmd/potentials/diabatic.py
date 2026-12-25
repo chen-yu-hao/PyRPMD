@@ -98,12 +98,21 @@ class DiabaticPythonPotential(Potential):
         b, natoms, _ = shape
         matrices = []
         gradients = []
+        statuses = []
+        messages = []
         for frame in q_scaled:
             single = _as_single_frame(self.fn(frame), natoms)
             validated = validate_diabatic_result(single, (1, natoms, 3))
             matrices.append(validated.matrix[0])
             gradients.append(validated.gradients[0])
-        return DiabaticResult(np.stack(matrices, axis=0), np.stack(gradients, axis=0))
+            statuses.append(int(validated.status[0]))
+            messages.append(validated.messages[0])
+        return DiabaticResult(
+            np.stack(matrices, axis=0),
+            np.stack(gradients, axis=0),
+            np.asarray(statuses, dtype=int),
+            tuple(messages),
+        )
 
     def _raw_evaluate(self, q_scaled, shape):
         from .nonadiabatic_types import DiabaticResult, validate_diabatic_result
@@ -129,7 +138,12 @@ class DiabaticPythonPotential(Potential):
             single = _as_single_frame(raw, natoms)
             validated = validate_diabatic_result(single, (1, natoms, 3))
             self._batched = False
-            return DiabaticResult(validated.matrix.copy(), validated.gradients.copy())
+            return DiabaticResult(
+                validated.matrix.copy(),
+                validated.gradients.copy(),
+                validated.status.copy(),
+                validated.messages,
+            )
         if m_arr.ndim != 3:
             try:
                 result = self._eval_unbatched(q_scaled, shape)
@@ -146,13 +160,18 @@ class DiabaticPythonPotential(Potential):
         from .nonadiabatic_types import DiabaticResult
 
         q = coordinates(q)
-        q_scaled = q / self.length_factor
+        with np.errstate(over="ignore", invalid="ignore"):
+            q_scaled = q / self.length_factor
+        if not np.isfinite(q_scaled).all():
+            raise PotentialError("diabatic PES coordinates overflowed during unit scaling")
         result = self._raw_evaluate(q_scaled, q.shape)
         grad_scale = self._derivative_sign * (self.energy_factor / self.length_factor)
-        return DiabaticResult(
-            result.matrix * self.energy_factor,
-            result.gradients * grad_scale,
-        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            matrix = np.ascontiguousarray(result.matrix * self.energy_factor)
+            gradients = np.ascontiguousarray(result.gradients * grad_scale)
+        if not np.isfinite(matrix).all() or not np.isfinite(gradients).all():
+            raise PotentialError("diabatic PES returned nonfinite values")
+        return DiabaticResult(matrix, gradients, result.status, result.messages)
 
     def close(self):
         close = getattr(self.obj, "close", None)
@@ -184,16 +203,17 @@ def check_diabatic_potential(potential, q, nstates, epsilon=1e-5):
     if not np.isfinite(epsilon) or epsilon <= 0:
         raise ValueError("epsilon must be positive and finite")
     result = validate_diabatic_result(potential.evaluate(q), q.shape, nstates)
-    numerical = np.empty_like(result.gradients)
+    gradients = np.array(result.gradients, copy=True)
+    numerical = np.empty_like(gradients)
     for a in range(q.shape[1]):
         for c in range(3):
             plus, minus = q.copy(), q.copy()
             plus[:, a, c] += epsilon
             minus[:, a, c] -= epsilon
-            vp = validate_diabatic_result(potential.evaluate(plus), q.shape, nstates).matrix
+            vp = np.array(validate_diabatic_result(potential.evaluate(plus), q.shape, nstates).matrix, copy=True)
             vm = validate_diabatic_result(potential.evaluate(minus), q.shape, nstates).matrix
             numerical[..., a, c] = (vp - vm) / (2 * epsilon)
-    delta = result.gradients - numerical
+    delta = gradients - numerical
     return {"max_absolute_gradient_error": float(np.max(np.abs(delta))),
             "rms_gradient_error": float(np.sqrt(np.mean(np.abs(delta) ** 2))),
             "gradient_unit": "hartree/bohr", "finite_difference_step_bohr": epsilon}

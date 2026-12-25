@@ -674,7 +674,7 @@ def _resume_with_path_scoped(path, config, system, *, parallel, execution, adapt
             state_path = path / "auto-rate" / "state.json"
             if state_path.is_file():
                 try:
-                    saved_state = json.loads(state_path.read_text())
+                    saved_state = json.loads(state_path.read_text(encoding="utf-8"))
                     candidate = saved_state.get("sampling_directory")
                     if isinstance(candidate, str) and candidate:
                         resolved_dir = (

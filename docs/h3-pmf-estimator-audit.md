@@ -19,14 +19,14 @@
 
 设 β=1/(kBT)，P 为珠子数，Hₚ 是未加偏置的总环哈密顿量，
 g=∇ξ 为相对 centroid 的梯度。
-[bias.py](../src/pyrpmd/bias.py) 加入的能量为
+[bias.py](../src/pyrpmd/cv/bias.py) 加入的能量为
 
 $$
 P W_i(\xi)-\frac{P}{\beta}\ln f_\xi,
 \qquad f_\xi=\sqrt{\frac{g^T M^{-1}g}{2\pi\beta}}.
 $$
 
-[dynamics.py](../src/pyrpmd/dynamics.py) 按 β/P 采样，因此窗口分布满足
+[dynamics.py](../src/pyrpmd/engine/dynamics.py) 按 β/P 采样，因此窗口分布满足
 
 $$
 \pi_i(q)\propto e^{-\beta H_P(q)/P}\,f_\xi(q)\,e^{-\beta W_i(\xi(q))}.
@@ -40,7 +40,7 @@ MBAR 使用 βWᵢ 去掉窗口间不同的 umbrella，公共的物理势与 met
 
 ## 2. 分界面、参考点与归一化
 
-[cv.py](../src/pyrpmd/cv.py) 的 ξ=s₀/(s₀−s₁) 与约束面满足
+[cv.py](../src/pyrpmd/cv/cv.py) 的 ξ=s₀/(s₀−s₁) 与约束面满足
 
 $$
 S_{\xi_*}=(s_0-s_1)(\xi-\xi_*),\qquad

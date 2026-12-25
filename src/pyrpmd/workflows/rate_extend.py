@@ -327,9 +327,12 @@ def _finish_extension(prepared, summary):
     ledger = copy.deepcopy(prepared["ledger"])
     request = ledger["requests"][-1]
     config = prepared["config"]
+    from .run_state import checkout_git_commit
+    git_commit = checkout_git_commit()
     if summary.get("kappa") is not None and not (generation / "recrossing.npz").is_file():
         raise InputError("The rate result is missing its recrossing arrays")
     summary = {**summary, "software": "PyRPMD", "version": __version__,
+               "git_commit": git_commit,
                "output": str(path), "preset": config.get("preset", "pilot"),
                "input_warnings": config.get("_warnings", []),
                "original_production_steps": ledger["original_production_steps"],
@@ -342,7 +345,8 @@ def _finish_extension(prepared, summary):
              "umbrella/summary.json"]
     names.extend(file.relative_to(generation).as_posix() for file in sorted(
         (generation / "umbrella" / "checkpoints").glob("window_*_replica_*.npz")))
-    receipt = {"format": RECEIPT_FORMAT, "generation": request["generation"],
+    receipt = {"format": RECEIPT_FORMAT, "software": "PyRPMD", "version": __version__,
+               "git_commit": git_commit, "generation": request["generation"],
                "physics_fingerprint": ledger["physics_fingerprint"],
                "production_steps": request["production_steps"],
                "artifacts": {name: file_sha256(generation / name)

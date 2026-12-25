@@ -2,7 +2,7 @@
 
 ## RPMDrate input conversion
 
-`src/pyrpmd/rpmdrate_import.py` implements the input-call contract and adapts the
+`src/pyrpmd/config/rpmdrate_import.py` implements the input-call contract and adapts the
 ordered equivalent-transition-state atom correspondence from
 `chen-yu-hao/RPMDrate`, commit `710670c6f753b1159c0147c817e82998c2cc8486`,
 `rpmdrate/input.py` and `rpmdrate/main.py`. The force-constant convention is
@@ -170,4 +170,6 @@ The complete upstream MIT permission/warranty text (blob
 `benchmarks/condensed_phase/ipi_MIT_license.txt`. Attribution: i-PI developers,
 https://github.com/i-pi/i-pi. Cite Ceriotti and Manolopoulos, PRL 109, 100604
 (2012), https://doi.org/10.1103/PhysRevLett.109.100604, when using PIGLET.
+See also `native/thermal-NOTICE.md` for the MIT-licensed C++ barostat convention
+reference in `native/thermal.hpp`.
 
