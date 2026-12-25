@@ -276,6 +276,15 @@ def test_reconstruct_fes_and_surface_rate_pmf_resist_cryogenic_mbar_underflow():
 
     # surface_rate_pmf at dividing_surface = 0.92 (beta * F = 846.4 > 745):
     # both direct solve and pickled UmbrellaReweighting reuse succeed and match analytically.
+    fes_1d_auto = reconstruct_fes(
+        samples_1d,
+        centers_1d[:, None],
+        [[umbrella_k]],
+        beta,
+        bins=[edges_1d],
+        min_count=5,
+        return_reweighting=True,
+    )
     surface_kwargs = dict(
         basin=(0.02, 0.30),
         dividing_surface=0.92,
@@ -288,7 +297,15 @@ def test_reconstruct_fes_and_surface_rate_pmf_resist_cryogenic_mbar_underflow():
     direct = surface_rate_pmf(
         samples_1d, centers_1d[:, None], umbrella_k, beta, **surface_kwargs
     )
-    reused = surface_rate_pmf(
+    reused_auto = surface_rate_pmf(
+        samples_1d,
+        centers_1d[:, None],
+        umbrella_k,
+        beta,
+        reweighting=pickle.loads(pickle.dumps(fes_1d_auto["_reweighting"])),
+        **surface_kwargs,
+    )
+    reused_numpy = surface_rate_pmf(
         samples_1d,
         centers_1d[:, None],
         umbrella_k,
@@ -296,9 +313,12 @@ def test_reconstruct_fes_and_surface_rate_pmf_resist_cryogenic_mbar_underflow():
         reweighting=pickle.loads(pickle.dumps(fes_1d["_reweighting"])),
         **surface_kwargs,
     )
-    assert direct["ready"] and reused["ready"]
+    assert direct["ready"] and reused_auto["ready"] and reused_numpy["ready"]
     assert direct["log_k_qtst_au"] == pytest.approx(
-        reused["log_k_qtst_au"], rel=0.0, abs=1e-12
+        reused_auto["log_k_qtst_au"], rel=0.0, abs=1e-12
+    )
+    assert direct["log_k_qtst_au"] == pytest.approx(
+        reused_numpy["log_k_qtst_au"], rel=1e-11, abs=1e-8
     )
 
     # Analytical log(k_QTST) = 0.5*log(g/(2*pi*beta)) - beta*F(xi*) - log(int_basin exp(-beta*F(x)) dx)

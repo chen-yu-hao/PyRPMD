@@ -17,7 +17,6 @@ import hashlib
 import json
 import math
 import multiprocessing
-import os
 from pathlib import Path
 import platform
 import subprocess
@@ -32,7 +31,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pyrpmd.constants import AMU_TO_AU, EV_TO_AU, FS_TO_AU, WAVENUMBER_TO_AU, BOHR_ANGSTROM
-from pyrpmd.dynamics import Dynamics, State
+from pyrpmd.dynamics import Dynamics
 from pyrpmd.initial_states import prepare_initial_ensemble
 from pyrpmd.workflows.drpmd import _rotation
 from benchmarks.h3.drpmd import H3ExchangeClassifier
@@ -133,7 +132,7 @@ def prepare_paper_state(config, prepared, trajectory_id):
                round(config.total_energy_ev * 1_000_000),
                1 if config.method == "qct" else 2, config.beads, trajectory_id])
     initial_rng, launch_rng = map(np.random.default_rng, sequence.spawn(2))
-    for attempts in range(1, 10001):
+    for attempts in range(1, 10001):  # noqa: B007
         state = prepared.sample(initial_rng)
         q, p = state.q, state.p
         # Equal H masses: remove the beadwise molecular COM, not vibration.

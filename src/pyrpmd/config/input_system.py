@@ -5,6 +5,8 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
 
+import numpy as np
+
 from .input_paths import _path, _nested_potential_paths, _resolve_potential_files
 from .input_schema import InputError
 from ..core.system import System, system_from_config
@@ -22,12 +24,18 @@ def resolve_system(d, base, runtime, *, initial_ensemble, source_pmf):
     else:
         if ("reactant" in sys_spec or "product" in sys_spec) and task != "rate":
             raise InputError("Paired system.reactant/product geometries require task='rate'")
-        for k in ("transition_state", "reactant", "product"):
+        if "transition_state" in sys_spec and not isinstance(sys_spec["transition_state"], (str, Path)):
+            raise InputError(
+                "system.transition_state must be an XYZ file path "
+                "(use system.geometry with system.symbols for inline coordinates)"
+            )
+        for k in ("reactant", "product"):
             if k in sys_spec and not isinstance(sys_spec[k], (str, Path)):
-                raise InputError(
-                    f"system.{k} must be an XYZ file path "
-                    "(use system.geometry with system.symbols for inline coordinates)"
-                )
+                if "symbols" not in sys_spec or not isinstance(sys_spec[k], (list, tuple, np.ndarray)):
+                    raise InputError(
+                        f"system.{k} must be an XYZ file path "
+                        "or inline (N, 3) coordinates with system.symbols"
+                    )
         for k in ("geometry", "transition_state", "reactant", "product"):
             if isinstance(sys_spec.get(k), (str, Path)):
                 sys_spec[k] = _path(base, sys_spec[k])

@@ -22,8 +22,11 @@ ROOT = Path(__file__).resolve().parent
 
 
 def _git_head() -> str | None:
-    res = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
-                         capture_output=True, text=True, check=False)
+    try:
+        res = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                             capture_output=True, text=True, check=False)
+    except OSError:
+        return None
     return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
 RADIUS_W = np.sqrt(3.)
 MASS = 2000.

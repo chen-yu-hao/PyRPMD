@@ -35,14 +35,48 @@ def test_malformed_system_reaction_and_path_fields_report_input_error_without_tr
     }
     base_pot = {"provider": "harmonic", "params": {"k": 1.0}}
 
-    for field in ("transition_state", "reactant", "product"):
-        sys_cfg = {"symbols": ["H", "H"], field: [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]]}
-        if field == "reactant":
-            sys_cfg["product"] = "prod.xyz"
-        elif field == "product":
-            sys_cfg["reactant"] = "react.xyz"
-        with pytest.raises(InputError, match=rf"system\.{field} must be an XYZ file path"):
-            JobSpec.from_mapping({"task": "rate", "system": sys_cfg, "potential": base_pot}).resolve()
+    with pytest.raises(InputError, match=r"system\.transition_state must be an XYZ file path"):
+        JobSpec.from_mapping(
+            {
+                "task": "rate",
+                "system": {"symbols": ["H", "H"], "transition_state": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]]},
+                "potential": base_pot,
+            }
+        ).resolve()
+
+    # Inline (N, 3) reactant/product endpoints ARE valid when system.symbols is supplied,
+    # whereas omitting system.symbols or passing non-path scalars must raise InputError.
+    resolved_ep, sys_ep = JobSpec.from_mapping(
+        {
+            "task": "rate",
+            "system": {
+                "symbols": ["H", "H"],
+                "reactant": [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]],
+                "product": [[0.0, 0.0, 0.0], [0.0, 0.0, 2.8]],
+            },
+            "potential": base_pot,
+        }
+    ).resolve()
+    assert resolved_ep["task"] == "rate" and sys_ep.natoms == 2
+
+    for field in ("reactant", "product"):
+        other = "product" if field == "reactant" else "reactant"
+        with pytest.raises(InputError, match=rf"system\.{field} must be an XYZ file path or inline"):
+            JobSpec.from_mapping(
+                {
+                    "task": "rate",
+                    "system": {field: [[0.0, 0.0, 0.0], [0.0, 0.0, 1.4]], other: "other.xyz"},
+                    "potential": base_pot,
+                }
+            ).resolve()
+        with pytest.raises(InputError, match=rf"system\.{field} must be an XYZ file path or inline"):
+            JobSpec.from_mapping(
+                {
+                    "task": "rate",
+                    "system": {"symbols": ["H", "H"], field: 123, other: "other.xyz"},
+                    "potential": base_pot,
+                }
+            ).resolve()
 
     for bad_reactants in ("reactant_a.xyz", 123, [[[0.0, 0.0, 0.0]], [[0.0, 0.0, 2.0]]]):
         with pytest.raises(InputError, match=r"system\.reactants must be a list of two XYZ file paths"):
@@ -100,8 +134,11 @@ def test_subspace_correct_validates_tables_and_rejects_typos_without_traceback(t
     with pytest.raises(InputError, match=r"Unknown source fields: rate_dir.*'rate_run'"):
         read_specification({"source": {"rate_dir": "runs/r"}})
 
-    merged, _ = read_specification({"source": {"rate_run": "runs/r"}, "execution": None})
+    merged, _ = read_specification(
+        {"source": {"rate_run": "runs/r"}, "rpmd": {"backend": "native", "threads": 2}, "execution": None}
+    )
     assert merged["source"]["rate_run"] == "runs/r"
+    assert merged["rpmd"]["backend"] == "native" and merged["rpmd"]["threads"] == 2
 
 
 def test_standalone_inputs_passed_to_validate_or_run_name_their_dedicated_commands(tmp_path):

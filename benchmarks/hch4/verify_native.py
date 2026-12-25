@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from pyrpmd.bias import CompositeBias, FluxMetricBias, UmbrellaBias
-from pyrpmd.constants import AMU_TO_AU, AU_RATE_TO_CM3_S, FS_TO_AU, KB_AU
+from pyrpmd.constants import AMU_TO_AU, AU_RATE_TO_CM3_S, FS_TO_AU
 from pyrpmd.dynamics import Dynamics, State
 from pyrpmd.potentials import make_potential
 from pyrpmd.workflows.fes import separate_reactants_to_xi

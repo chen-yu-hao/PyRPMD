@@ -24,7 +24,7 @@ _QUANTUM = {"spacing_1d", "spacing_2d", "refinement", "absorber_fraction", "thre
             "truncation_kt", "truncation_min", "padding", "dense_limit", "reference_kt",
             "reference_density_tolerance", "product_drop_kt"}
 _RPMD = {"windows", "walkers", "burn_in", "sweeps", "leapfrog_steps", "hmc_dt", "trajectories",
-         "md_dt", "md_time", "plateau_fraction", "bootstrap", "seed"}
+         "md_dt", "md_time", "plateau_fraction", "bootstrap", "seed", "backend", "threads"}
 
 
 def _table(value, fields, name):
@@ -112,7 +112,7 @@ def rate_subspace_options(config):
     minima = {"max_steps": 1, "asymptote_patience": 1, "least_action_points": 2, "instanton_beads": 1,
               "instanton_max_iterations": 1, "refinement": 1, "dense_limit": 1, "windows": 4,
               "walkers": 2, "burn_in": 0, "sweeps": 2, "leapfrog_steps": 1,
-              "trajectories": 2, "bootstrap": 2, "seed": 0}
+              "trajectories": 2, "bootstrap": 2, "seed": 0, "threads": 1}
     for group, fields in (("path", _PATH), ("quantum", _QUANTUM), ("rpmd", _RPMD)):
         table = _table(options.get(group, {}), fields, f"{_SECTION}.{group}")
         for key, value in table.items():
@@ -122,6 +122,9 @@ def rate_subspace_options(config):
                            "pmf_minimum")
                 if value not in sources:
                     raise InputError(f"{name} must be one of {', '.join(sources)}")
+            elif key == "backend":
+                if value not in ("auto", "python", "native"):
+                    raise InputError(f"{name} must be auto, python or native")
             elif key == "reactant_xi":
                 # Any finite value: 0 is R_inf, negative values lie beyond it.
                 table[key] = finite_real(value, name, allow_strings=False, error_type=InputError)

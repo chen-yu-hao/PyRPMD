@@ -254,6 +254,11 @@ class System:
 
 
 def _xyz_data(path):
+    if not isinstance(path, (str, Path)) or not str(path):
+        raise ValueError(
+            "XYZ geometry path must be a non-empty file path "
+            "(or provide system.symbols for inline coordinates)"
+        )
     lines = Path(path).read_text(encoding="utf-8").splitlines()
     try:
         n = int(lines[0].strip())
@@ -329,7 +334,7 @@ def system_from_config(spec):
     isotopes = spec.get("isotopes", ())
     charge = spec.get("charge", 0)
     multiplicity = spec.get("multiplicity", 1)
-    inline = "symbols" in spec and "geometry" in spec and not isinstance(spec["geometry"], str)
+    inline = "symbols" in spec and "geometry" in spec and not isinstance(spec["geometry"], (str, Path))
     cell = spec.get("cell")
     if cell is not None:
         raw_cell = np.asarray(cell)
@@ -345,7 +350,7 @@ def system_from_config(spec):
     if (
         "symbols" in spec
         and "geometry" in spec
-        and not isinstance(spec["geometry"], str)
+        and not isinstance(spec["geometry"], (str, Path))
     ):
         symbols = tuple(spec["symbols"])
         # Numerical Python geometry is canonical AU unless explicitly declared.

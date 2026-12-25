@@ -236,7 +236,7 @@ def select_channel_basins(channel_names, fractions, free_energy, supported, *, m
         raise ValueError("minimum_fraction must be finite in (0,1]")
     usable = support & np.isfinite(free)
     local = fraction[:, usable]
-    if (not np.isfinite(local).all() or np.any(local < 0) or np.any(local > 1)
+    if (not np.isfinite(local).all() or np.any(local < -1e-12) or np.any(local > 1 + 1e-10)
             or np.any(local.sum(axis=0) > 1 + 1e-10)):
         raise ValueError("supported conditional channel fractions must be finite probabilities")
     basins = {}

@@ -13,7 +13,6 @@ import hashlib
 import json
 import platform
 import subprocess
-import sys
 from pathlib import Path
 import numpy as np
 import scipy
@@ -74,8 +73,11 @@ def sample(method, i, dt, times, seed):
     return out
 
 def _git_head() -> str | None:
-    res=subprocess.run(["git","-C",str(ROOT),"rev-parse","HEAD"],
-                       capture_output=True,text=True,check=False)
+    try:
+        res=subprocess.run(["git","-C",str(ROOT),"rev-parse","HEAD"],
+                           capture_output=True,text=True,check=False)
+    except OSError:
+        return None
     return res.stdout.strip() if res.returncode==0 and res.stdout.strip() else None
 
 def run(method,n,dt,seed,times):

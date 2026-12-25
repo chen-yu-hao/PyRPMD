@@ -1695,6 +1695,7 @@ _SUBSPACE_SECTIONS = {
     "quantum": set(DEFAULTS["quantum"]) | {"memory_limit_mb"},
     "rpmd": set(DEFAULTS["rpmd"]) | {
         "leapfrog_steps", "hmc_dt", "md_dt", "md_time", "plateau_fraction", "bootstrap",
+        "backend", "threads",
     },
     "output": set(DEFAULTS["output"]),
     "execution": {
