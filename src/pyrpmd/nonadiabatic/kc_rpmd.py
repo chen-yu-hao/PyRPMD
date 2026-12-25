@@ -314,7 +314,8 @@ class KCRPMDSampler:
             trial.q += self.rng.normal(scale=self.position_step, size=state.q.shape)
             trial.y += self.rng.normal(scale=self.auxiliary_step)
             new = self.dynamics.log_sampling_density(trial)
-            accepted = np.log(self.rng.random()) < min(0.0, new - old)
+            u = float(self.rng.random())
+            accepted = (-np.inf if u == 0.0 else float(np.log(u))) < min(0.0, new - old)
         except BaseException:
             self.rng.bit_generator.state = saved_rng
             raise

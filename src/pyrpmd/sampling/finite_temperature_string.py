@@ -41,6 +41,7 @@ def _json(value):
 
 def _is_constant_metric_centroid_cv(cv):
     """Whether unmodified built-in CV has a position-independent centroid Jacobian."""
+    from ..cv.cv import SurfaceHeight, SurfaceLateral
     from ..cv.cv_periodic import FractionalCoordinate, LinearProjection
 
     kind = type(cv)
@@ -48,12 +49,8 @@ def _is_constant_metric_centroid_cv(cv):
         if not is_unmodified_builtin_cv(cv):
             return False
         return all(_is_constant_metric_centroid_cv(c) for c in cv.cvs)
-    if kind is Cartesian:
+    if kind in (Cartesian, SurfaceHeight, SurfaceLateral, LinearProjection, FractionalCoordinate):
         return is_unmodified_builtin_cv(cv) and getattr(cv, "estimator", None) == "centroid"
-    if kind in (LinearProjection, FractionalCoordinate):
-        return (getattr(cv, "estimator", None) == "centroid"
-                and "value_and_jacobian" not in cv.__dict__
-                and "value" not in cv.__dict__)
     return False
 
 
