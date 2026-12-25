@@ -1682,7 +1682,30 @@ def pipeline_identity(root, options):
                                 "options": numerical, "implementation": implementation})
 
 
+_SUBSPACE_SECTIONS = {
+    "source": {"rate_run"},
+    "path": set(DEFAULTS["path"]) | {
+        "mep_displacement", "ts_gradient_tolerance", "pmf_constraint_tolerance",
+        "instanton_beads", "instanton_max_iterations", "crossover_temperature",
+    },
+    "subspace": set(DEFAULTS["subspace"]),
+    "validity": set(DEFAULTS["validity"]) | {
+        "submerged_surface", "max_submerged_kt", "folded_ribbon", "max_curvature_width",
+    },
+    "quantum": set(DEFAULTS["quantum"]) | {"memory_limit_mb"},
+    "rpmd": set(DEFAULTS["rpmd"]) | {
+        "leapfrog_steps", "hmc_dt", "md_dt", "md_time", "plateau_fraction", "bootstrap",
+    },
+    "output": set(DEFAULTS["output"]),
+    "execution": {
+        "backend", "cpus", "workers", "blas_threads", "memory_limit_mb", "checkpoint_dir", "resume",
+    },
+}
+
+
 def read_specification(specification):
+    from ...config.input_schema import InputError, _unknown_fields
+
     base = None
     if isinstance(specification, (str, Path)):
         path = Path(specification)
@@ -1695,7 +1718,23 @@ def read_specification(specification):
             spec = tomllib.loads(text)
         base = path.resolve().parent
     else:
+        if not isinstance(specification, Mapping):
+            raise InputError("subspace-correct specification must be a table/object")
         spec = dict(specification)
+    if not isinstance(spec, Mapping):
+        raise InputError("subspace-correct specification must be a table/object")
+    unknown = set(spec) - set(_SUBSPACE_SECTIONS)
+    if unknown:
+        raise _unknown_fields(unknown, set(_SUBSPACE_SECTIONS), "subspace-correct")
+    for section, value in spec.items():
+        if section == "execution" and value is None:
+            continue
+        if not isinstance(value, Mapping):
+            hint = ", e.g. [source] rate_run = 'path/to/run'" if section == "source" else ""
+            raise InputError(f"subspace-correct '{section}' must be a table{hint}")
+        bad = set(value) - _SUBSPACE_SECTIONS[section]
+        if bad:
+            raise _unknown_fields(bad, _SUBSPACE_SECTIONS[section], section)
     return _merge(DEFAULTS, spec), base
 
 

@@ -17,7 +17,8 @@ def metadynamics(*, production=False):
         bound = {"lower": "6.8 angstrom"} if atom < 3 else {"upper": "7.9 angstrom" if atom < 12 else "5.8 angstrom"}
         walls.append({"cv": name, **bound, "kappa": "150 eV/angstrom^2"})
     return {
-        "task": "metadynamics", "temperature": "600 K", "beads": 1, "seed": 999999999,
+        "task": "fes", "fes": {"method": "metadynamics"},
+        "temperature": "600 K", "beads": 1, "seed": 999999999,
         "system": json.loads((ROOT / "system.json").read_text()),
         "cvs": cvs,
         "potential": {"provider": "python", "factory": str(ROOT / "eann.py") + ":build",

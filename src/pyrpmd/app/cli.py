@@ -304,9 +304,11 @@ def _job(args):
 
 # Importable module name -> the PyRPMD extra that provides it.
 _OPTIONAL_MODULES = {
-    "torch": "gpu", "ase": "ase", "mpi4py": "mpi", "openmm": "openmm", "lammps": "lammps",
+    "torch": "gpu", "jax": "jax", "equinox": "jaxpip",
+    "ase": "ase", "mpi4py": "mpi", "openmm": "openmm", "lammps": "lammps",
     "matplotlib": "plots", "pymbar": "analysis", "pyscf": "pyscf", "tblite": "tblite",
     "mace": "mace", "nequip": "nequip", "deepmd": "deepmd", "fairchem": "fairchem",
+    "metatomic": "metatomic", "vesin": "mace-batched",
 }
 
 

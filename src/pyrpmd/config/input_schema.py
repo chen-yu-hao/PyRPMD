@@ -37,6 +37,80 @@ TASKS = (
 )
 
 
+def _standalone_command_hint(data):
+    """Identify standalone PyRPMD workflow specs passed to ``pyrpmd validate``/``run``."""
+    if not isinstance(data, Mapping):
+        return None
+    task = data.get("task")
+    if isinstance(task, str):
+        norm = task.strip().lower().replace("-", "_")
+        if norm == "nonadiabatic_rate":
+            return (
+                f"task={task!r} uses the standalone command: "
+                "pyrpmd nonadiabatic-rate INPUT --output DIR"
+            )
+        if norm == "instanton":
+            return f"task={task!r} uses the standalone command: pyrpmd instanton INPUT [--output FILE]"
+        if norm == "vtst":
+            return f"task={task!r} uses the standalone command: pyrpmd vtst INPUT --output DIR"
+        if norm == "subspace_correct":
+            return f"task={task!r} uses the standalone command: pyrpmd subspace-correct INPUT"
+        return None
+    if task is not None:
+        return None
+    schema = data.get("schema")
+    if isinstance(schema, str):
+        if schema.startswith("pyrpmd.pesgen/"):
+            return (
+                f"Input declares schema={schema!r}; run it with: "
+                "pyrpmd pesgen generate INPUT --output DIR"
+            )
+        if schema.startswith("pyrpmd.jaxpip-data/"):
+            return (
+                f"Input declares schema={schema!r}; run it with: "
+                "pyrpmd pesgen jaxpip-data INPUT --output DIR"
+            )
+        if schema.startswith("pyrpmd.jaxpip-fit/"):
+            return (
+                f"Input declares schema={schema!r}; run it with: "
+                "pyrpmd pesgen jaxpip-fit INPUT --output DIR"
+            )
+    if data.get("schema_version") == "native-ensembles/1":
+        return (
+            "Input declares schema_version='native-ensembles/1'; run it with: "
+            "pyrpmd-native INPUT [--output DIR]"
+        )
+    if data.get("format") == "PyRPMD.precision.request.v1":
+        return (
+            "Input is a precision request specification; pass it via: "
+            "pyrpmd precision plan RATE_INPUT --spec SPEC --output DIR"
+        )
+    if "bead_counts" in data and ("potential_identity" in data or "initial_path" in data):
+        return (
+            "Input looks like an instanton convergence study; run it with: "
+            "pyrpmd instanton INPUT [--output FILE]"
+        )
+    if "job" in data and set(data) <= {
+        "schema_version", "job", "temperatures", "isotopologues", "convergence", "replicates",
+        "seed", "design", "relative_tolerance", "absolute_tolerance", "confidence_z", "kie_reference",
+    }:
+        return (
+            "Input looks like a rate study specification; inspect or run it with: "
+            "pyrpmd study INPUT --plan (or --output DIR)"
+        )
+    if isinstance(data.get("source"), Mapping) and "rate_run" in data["source"]:
+        return (
+            "Input looks like a subspace-correction specification; run it with: "
+            "pyrpmd subspace-correct INPUT"
+        )
+    if ("objects" in data or "compiler" in data) and "system" not in data:
+        return (
+            "Input looks like a C ABI PES build manifest, not a simulation task; use: "
+            "pyrpmd pes build OBJECT --manifest MANIFEST"
+        )
+    return None
+
+
 def _unknown_task(task):
     """Describe a missing or misspelled task before any task-specific check runs."""
     choices = ", ".join(TASKS[:-2])
