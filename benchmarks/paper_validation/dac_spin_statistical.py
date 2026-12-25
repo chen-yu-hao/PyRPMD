@@ -13,11 +13,18 @@ import argparse
 import hashlib
 import json
 import platform
+import subprocess
 from pathlib import Path
 
 import numpy as np
 
 ROOT = Path(__file__).resolve().parent
+
+
+def _git_head() -> str | None:
+    res = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"],
+                         capture_output=True, text=True, check=False)
+    return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
 RADIUS_W = np.sqrt(3.)
 MASS = 2000.
 
@@ -198,9 +205,12 @@ def simulate(momentum, n, dt, seed, replica, methods, *, retain=False):
                  "wigner_x_variance":0.5,"wigner_p_variance":0.5,
                  "initial_diabatic_state":0,"nuclear_beads":1},
       "execution":{"n":n,"dt":dt,"seed":seed,"replica":replica,
-                   "numpy":np.__version__,"python":platform.python_version()},
+                   "numpy":np.__version__,"python":platform.python_version(),
+                   "driver_sha256":hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                   "git_head":_git_head()},
       "methods":summary,
       "claims":{"exact_quantum_propagator":False,
+                "physical_converged":False,
                 "paper_level_method_agreement_certified":False,
                 "warning":"One nuclear bead; focused W differs from paper full-sphere SPM-W; no physical method error tolerance asserted"}}
     return payload, raw_data

@@ -8,10 +8,15 @@ import hashlib
 import json
 from pathlib import Path
 import platform
+import sys
 import time
 
 import numpy as np
 from scipy.constants import N_A
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from pyrpmd.constants import BOHR_ANGSTROM, HARTREE_J, AU_ENERGY_KCAL_MOL
 from pyrpmd.potentials.base import validate_result

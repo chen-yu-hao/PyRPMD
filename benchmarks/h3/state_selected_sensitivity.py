@@ -44,9 +44,14 @@ import os
 from pathlib import Path
 import platform
 import subprocess
+import sys
 import time
 
 import numpy as np
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
 
 from benchmarks.h3 import state_selected_reproduction as driver
 

@@ -4,16 +4,16 @@
 
 | Path | Responsibility |
 | --- | --- |
-| `src/pyrpmd/input.py`, `units.py`, `system.py` | Input validation, units, molecular and periodic identity |
-| `src/pyrpmd/runner.py`, `cli.py` | Python and CLI entry points, workflow dispatch |
-| `src/pyrpmd/dynamics.py`, `native/` | Ring integrators, thermostats, constraints, C++17/OpenMP |
+| `src/pyrpmd/config/input.py`, `core/units.py`, `core/system.py` | Input validation, units, molecular and periodic identity |
+| `src/pyrpmd/app/runner.py`, `app/cli.py` | Python and CLI entry points, workflow dispatch |
+| `src/pyrpmd/engine/dynamics.py`, `native/` | Ring integrators, thermostats, constraints, C++17/OpenMP |
 | `src/pyrpmd/potentials/` | Provider lifecycle, units and the batch contract |
-| `src/pyrpmd/cv.py`, `bias.py` | CVs and Jacobians, biases and measures |
+| `src/pyrpmd/cv/cv.py`, `cv/bias.py`, `sampling/` | CVs and Jacobians, biases, measures and enhanced samplers |
 | `src/pyrpmd/workflows/` | rate, FES, materials, surface, PCET and the other workflows |
 | `src/pyrpmd/analysis/` | Free-energy, diffusion and statistical analysis |
-| `src/pyrpmd/pcet.py`, `pcet_input.py` | PCET kernels and model input |
-| `src/pyrpmd/nonadiabatic.py`, `potentials/diabatic.py` | NRPMD mapping variables, matrix potentials and MInt propagation |
-| `src/pyrpmd/checkpoint.py`, `io.py` | Atomic commits, verification and scientific identity |
+| `src/pyrpmd/nonadiabatic/pcet.py`, `config/pcet_input.py` | PCET kernels and model input |
+| `src/pyrpmd/nonadiabatic/nonadiabatic.py`, `potentials/diabatic.py` | NRPMD mapping variables, matrix potentials and MInt propagation |
+| `src/pyrpmd/core/checkpoint.py`, `core/io.py` | Atomic commits, verification and scientific identity |
 | `src/pyrpmd/parallel/` | Task processes, bead pools, MPI and GPU placement |
 | `examples/`, `tests/`, `benchmarks/` | Runnable examples, regression tests, source-pinned benchmarks |
 
@@ -48,7 +48,7 @@ The following paths are relative to `src/pyrpmd/`:
 
 | Family | Responsibility |
 | --- | --- |
-| `input.py`, `input_*.py` | `JobSpec` loading, overrides and resolution order; separate schema, scientific-option, path, runtime, system/provider and task-contract modules. |
+| `config/input.py`, `config/input_*.py` | `JobSpec` loading, overrides and resolution order; separate schema, scientific-option, path, runtime, system/provider and task-contract modules. |
 | `workflows/drpmd.py`, `drpmd_*.py` | Dispatch, sampling, trajectory propagation, outcome classification, analysis and restart conventions. |
 | `workflows/rate.py`, `rate_*.py` | Coordination, constrained geometry, options, PMF preparation, parent/child trajectories and statistical aggregation. |
 | `analysis/fes.py` | FES reconstruction and established analysis imports. |

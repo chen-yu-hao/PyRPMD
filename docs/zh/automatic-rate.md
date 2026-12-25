@@ -2,7 +2,7 @@
 
 [English](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/automatic-rate.md) · **中文**
 
-> **成熟度分级：** `rate.auto` 在 [`src/pyrpmd/stability.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/src/pyrpmd/stability.py)
+> **成熟度分级：** `rate.auto` 在 [`src/pyrpmd/app/stability.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/src/pyrpmd/app/stability.py)
 > 中标定为 **`beta`**（`feature:auto_rate`），底层手动 `rate` 工作流保持 `stable`。
 
 设置 `rate.auto = true` 后，气相速率工作流会自动选择并迭代优化采样预算。控制器先执行

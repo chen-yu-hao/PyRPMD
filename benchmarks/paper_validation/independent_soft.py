@@ -8,7 +8,6 @@ No PyRPMD propagator is used by this script. Atomic units.
 import argparse,csv,hashlib,json
 from pathlib import Path
 import numpy as np
-from scipy.linalg import eigh
 HERE=Path(__file__).resolve().parent
 def run(points,dt,halfwidth=15.):
     if 2800/dt!=round(2800/dt) or any((t/dt)!=round(t/dt) for t in range(0,2801,40)):
@@ -19,7 +18,7 @@ def run(points,dt,halfwidth=15.):
     c=.005*np.exp(-x*x)
     V=np.zeros((points,2,2),float)
     V[:,0,0]=z;V[:,1,1]=-z;V[:,0,1]=V[:,1,0]=c
-    e,u=eigh(V)
+    e,u=np.linalg.eigh(V)
     Uhalf=np.einsum("nai,ni,nbi->nab",u,np.exp(-.5j*dt*e),u)
     k=2*np.pi*np.fft.fftfreq(points,d=dx)
     Tfull=np.exp(-.5j*dt*k*k/m)

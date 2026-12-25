@@ -1,6 +1,6 @@
 # Workflow stability and compatibility
 
-The executable registry is [`src/pyrpmd/stability.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/src/pyrpmd/stability.py).
+The executable registry is [`src/pyrpmd/app/stability.py`](https://github.com/chen-yu-hao/PyRPMD/blob/main/src/pyrpmd/app/stability.py).
 It classifies a workflow's supported interface and validation scope. A label
 does not change `ready`, `converged`, uncertainty, failed-history counts or a
 withheld rate in a calculation result. Method-specific overrides take priority;
