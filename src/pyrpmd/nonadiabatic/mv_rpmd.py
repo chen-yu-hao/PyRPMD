@@ -349,7 +349,8 @@ class MVRPMDSampler:
             trial.mapping_p += self.rng.normal(scale=self.mapping_step, size=state.mapping_p.shape)
             try:
                 new = self.dynamics.log_sampling_density(trial)
-                accepted = np.log(self.rng.random()) < min(0.0, new - old)
+                u = float(self.rng.random())
+                accepted = (-np.inf if u == 0.0 else float(np.log(u))) < min(0.0, new - old)
             except MappingNodeError:
                 accepted = False
         except BaseException:

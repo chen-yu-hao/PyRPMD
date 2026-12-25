@@ -372,23 +372,35 @@ class JobSpec:
                     "_pyrpmd_input_" + hashlib.sha256(str(resolved_path).encode()).hexdigest()[:12]
                 )
                 spec = importlib.util.spec_from_file_location(name, resolved_path)
+                if spec is None or spec.loader is None:
+                    raise InputError(f"Cannot load Python input file: {resolved_path}")
                 module = importlib.util.module_from_spec(spec)
+                previous = sys.modules.get(name)
                 sys.modules[name] = module
+                succeeded = False
                 try:
-                    spec.loader.exec_module(module)
-                except SyntaxError as error:
-                    raise InputError(
-                        f"{error.filename or resolved_path}:{error.lineno}:{error.offset}: {error.msg}"
-                    ) from error
-                if not callable(getattr(module, "build", None)):
-                    raise InputError(
-                        "Python input must define build() returning JobSpec or dict"
-                    )
-                result = module.build()
-            if isinstance(result, Mapping):
-                result = cls.from_mapping(result, base_directory=resolved_path.parent)
-            if not isinstance(result, cls):
-                raise InputError("build() must return JobSpec or dict")
+                    try:
+                        spec.loader.exec_module(module)
+                    except SyntaxError as error:
+                        raise InputError(
+                            f"{error.filename or resolved_path}:{error.lineno}:{error.offset}: {error.msg}"
+                        ) from error
+                    if not callable(getattr(module, "build", None)):
+                        raise InputError(
+                            "Python input must define build() returning JobSpec or dict"
+                        )
+                    result = module.build()
+                    if isinstance(result, Mapping):
+                        result = cls.from_mapping(result, base_directory=resolved_path.parent)
+                    if not isinstance(result, cls):
+                        raise InputError("build() must return JobSpec or dict")
+                    succeeded = True
+                finally:
+                    if not succeeded:
+                        if previous is None:
+                            sys.modules.pop(name, None)
+                        else:
+                            sys.modules[name] = previous
             result.base_directory = resolved_path.parent
         else:
             hint = None

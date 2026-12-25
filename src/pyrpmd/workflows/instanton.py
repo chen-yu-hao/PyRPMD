@@ -17,6 +17,7 @@ import runpy
 import numpy as np
 from scipy.interpolate import CubicSpline
 
+from .. import __version__
 from ..engine.instanton import (InstantonError, RingPolymerAction, mask_and_masses as _mask_and_masses,
                         crossover_temperature, optimize_instanton)
 from ..core.io import file_sha256, fingerprint_payload, write_json
@@ -24,6 +25,7 @@ from ..engine.low_temperature import HarmonicState, harmonic_compatible as _comp
 from ..potentials.base import coordinates
 from ..engine.tunnelling import tunnelling_splitting
 from ..core.validation import finite_positive, finite_real
+from .run_state import checkout_git_commit
 
 
 _SCHEMA = "PyRPMD.instanton-workflow.v1"
@@ -217,7 +219,26 @@ def run_instanton(potential, masses, initial_path, *, bead_counts, potential_ide
                         splitting_options=splitting)
 
     identity = _portable(identity, "scientific_identity")
-    report = {"schema": _SCHEMA, "mode": mode,
+    units = {
+        "length": "bohr",
+        "energy": "hartree",
+        "mass": "electron_mass",
+        "time": "atomic_time",
+        "action": "hbar",
+    }
+    if mode == "rate":
+        n_reactants = len(identity["reactants"])
+        if identity["rate_options"]["rigid_body"] and n_reactants > 1:
+            units["rate"] = (
+                "cm^3 molecule^-1 s^-1" if n_reactants == 2
+                else f"cm^{3 * (n_reactants - 1)} molecule^-{n_reactants - 1} s^-1"
+            )
+        else:
+            units["rate"] = "s^-1"
+    else:
+        units["splitting"] = "hartree"
+    report = {"schema": _SCHEMA, "software": "PyRPMD", "version": __version__,
+              "git_commit": checkout_git_commit(), "mode": mode, "units": units,
               "physics_fingerprint": fingerprint_payload(identity), "scientific_identity": identity,
               "rows": [],
               "convergence_scope": "stationarity_and_requested_discretization_only",

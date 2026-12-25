@@ -13,6 +13,7 @@ import math
 
 import numpy as np
 
+from .. import __version__
 from ..core.constants import KB_AU
 from ..nonadiabatic.golden_rule_partition import harmonic_segment_log_partition
 from ..engine.instanton import InstantonError, mask_and_masses as _mask_and_masses
@@ -21,6 +22,7 @@ from ..engine.low_temperature import HarmonicState, harmonic_compatible as _comp
 from ..potentials.base import coordinates
 from ..core.validation import finite_positive, finite_real, positive_integer
 from ._instanton_common import (_convergence, _mapping, _options, _portable, _provider_identity)
+from .run_state import checkout_git_commit
 
 
 _SCHEMA = "PyRPMD.golden-rule-instanton-workflow.v1"
@@ -261,7 +263,11 @@ def run_golden_rule_study(potential, masses, initial_path, *, bead_counts,
                           "rate_options": kinetic, "reactant_partition": partition_identity,
                           "convergence_relative_tolerance": tolerance,
                           "convergence_criterion": dict(_CRITERION)}, "golden-rule scientific_identity")
-    report = {"schema": _SCHEMA, "mode": "golden_rule", "scientific_identity": identity,
+    report = {"schema": _SCHEMA, "software": "PyRPMD", "version": __version__,
+              "git_commit": checkout_git_commit(), "mode": "golden_rule",
+              "units": {"length": "bohr", "energy": "hartree", "mass": "electron_mass",
+                        "time": "atomic_time", "action": "hbar", "rate": "s^-1"},
+              "scientific_identity": identity,
               "physics_fingerprint": fingerprint_payload(identity), "rows": [],
               "convergence_scope": "stationarity_and_requested_segment_discretizations_only",
               "limitations": ["constant coupling, weak-coupling golden-rule and leading semiclassical approximations",

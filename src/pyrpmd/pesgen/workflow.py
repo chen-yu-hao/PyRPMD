@@ -5,10 +5,11 @@ are not a certification of transferability or of an RPMD rate.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import asdict
-import fcntl
 import importlib.metadata
 import json
+import os
 from pathlib import Path
 import shutil
 import tempfile
@@ -252,6 +253,38 @@ def verify_bundle(directory):
     return data
 
 
+@contextmanager
+def _generation_lock(output: Path):
+    with open(output / ".lock", "a+b") as lock:
+        if os.name == "posix":
+            import fcntl
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("another PES generation process owns this directory") from exc
+            try:
+                yield
+            finally:
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        elif os.name == "nt":
+            import msvcrt
+            if lock.tell() == 0:
+                lock.write(b"\0")
+                lock.flush()
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise RuntimeError("another PES generation process owns this directory") from exc
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            yield
+
+
 def generate(input_file, output, *, resume=False):
     """Run/restart an offline PES job, atomically caching complete QM references."""
     cfg = load_spec(input_file)
@@ -259,11 +292,7 @@ def generate(input_file, output, *, resume=False):
     if output.exists() and any(output.iterdir()) and not resume:
         raise FileExistsError("output is not empty; use resume explicitly")
     output.mkdir(parents=True, exist_ok=True)
-    with open(output / ".lock", "a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise RuntimeError("another PES generation process owns this directory") from exc
+    with _generation_lock(output):
         manifest = output / "manifest.json"
         if manifest.exists():
             old = json.loads(manifest.read_text())

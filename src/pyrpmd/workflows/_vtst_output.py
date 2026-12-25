@@ -17,6 +17,7 @@ from .. import __version__
 from ..config.input import InputError
 from ..core.io import atomic_replace, atomic_write_text, referenced_files, write_json
 from ..vtst import MEPOptions
+from .run_state import checkout_git_commit
 
 _SCHEMA = "pyrpmd.vtst-run"
 _SCHEMA_VERSION = 1
@@ -194,6 +195,9 @@ def _summary(result: Mapping[str, Any], output: Path, fingerprint: str) -> dict[
     return {
         "schema": "pyrpmd.vtst-summary",
         "schema_version": 1,
+        "software": "PyRPMD",
+        "version": __version__,
+        "git_commit": checkout_git_commit(),
         "task": "vtst",
         "output": str(output),
         "physics_fingerprint": fingerprint,
@@ -236,6 +240,7 @@ def _publish(
             "schema_version": _SCHEMA_VERSION,
             "software": "PyRPMD",
             "version": __version__,
+            "git_commit": checkout_git_commit(),
             "physics_fingerprint": fingerprint,
             "physics_identity": identity,
             "restartable": False,

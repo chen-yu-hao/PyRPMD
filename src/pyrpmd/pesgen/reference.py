@@ -29,7 +29,7 @@ def atomic_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
-        with os.fdopen(fd, "w") as stream:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
             json.dump(value, stream, indent=2, sort_keys=True, allow_nan=False)
             stream.write("\n")
             stream.flush()
@@ -196,6 +196,9 @@ class PySCFReference:
     def __init__(self, settings: PySCFSettings | dict | None = None):
         self.settings = settings if isinstance(settings, PySCFSettings) else PySCFSettings(**(settings or {}))
         import pyscf
+        from pyscf import gto as _gto  # noqa: F401
+        if not hasattr(pyscf, "__version__"):
+            raise ImportError("PySCFReference requires the optional 'pyscf' package")
         self.version = pyscf.__version__
         self._atom_cache = {}
 

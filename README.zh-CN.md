@@ -60,7 +60,7 @@ pyrpmd analyze first-run/run
 ## 引用
 
 按 [CITATION.cff](CITATION.cff) 引用软件的确切版本或 Git commit，并引用实际使用的
-方法与势能论文；见[方法出处](docs/manual/references.md)及 [BibTeX](docs/references.bib)。
+方法与势能论文；见[方法出处](docs/zh/manual/references.md)及 [BibTeX](docs/references.bib)。
 当前 checkout 未分配软件 DOI。
 
 [更新记录](CHANGELOG.md) · [开发与验证历史](docs/development/stability.md#developer-and-validation-records) ·

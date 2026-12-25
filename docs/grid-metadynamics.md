@@ -1,6 +1,7 @@
 # Grid metadynamics and fixed substrates
 
-`task="metadynamics"` supports fixed atoms and fixed periodic cells, with the
+`task="fes"` with `[fes] method="metadynamics"` (or the deprecated `task="metadynamics"` alias)
+supports fixed atoms and fixed periodic cells, with the
 same PES and CV contracts as surface umbrella sampling. An optional bias grid
 makes each force evaluation independent of the number of deposited hills.
 Existing inputs continue to sum their Gaussian history directly.

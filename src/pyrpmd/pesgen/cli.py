@@ -3,6 +3,8 @@ import argparse
 import json
 import sys
 
+from ..core.errors import PyRPMDError
+
 
 def _add_subcommands(sub):
     build = sub.add_parser("build-native", help="build a locally supplied pinned Caracal checkout")
@@ -61,16 +63,16 @@ def _dispatch(args, command_attr="command"):
         print(build_native(args.source, args.destination, fortran=args.fortran, c_compiler=args.cc, cxx=args.cxx))
     elif cmd == "generate":
         from .workflow import generate
-        print(json.dumps(generate(args.input, args.output, resume=args.resume), indent=2))
+        print(json.dumps(generate(args.input, args.output, resume=args.resume), indent=2, allow_nan=False))
     elif cmd == "jaxpip-data":
         from .jaxpip_data import collect_dataset
-        print(json.dumps(collect_dataset(args.input, args.output, resume=args.resume), indent=2))
+        print(json.dumps(collect_dataset(args.input, args.output, resume=args.resume), indent=2, allow_nan=False))
     elif cmd == "jaxpip-fit":
         from .jaxpip_fit import fit_jaxpip
-        print(json.dumps(fit_jaxpip(args.input, args.output, resume=args.resume), indent=2))
+        print(json.dumps(fit_jaxpip(args.input, args.output, resume=args.resume), indent=2, allow_nan=False))
     elif cmd == "jaxpip-export":
         from .jaxpip_export import export_jaxpip
-        print(json.dumps(export_jaxpip(args.directory, args.exporter, args.output), indent=2))
+        print(json.dumps(export_jaxpip(args.directory, args.exporter, args.output), indent=2, allow_nan=False))
     elif cmd == "jaxpip-run":
         from .jaxpip_export import run_jaxpip_job
         print(
@@ -87,6 +89,7 @@ def _dispatch(args, command_attr="command"):
                     resume=args.resume,
                 ),
                 indent=2,
+                allow_nan=False,
                 default=str,
             )
         )
@@ -102,6 +105,7 @@ def _dispatch(args, command_attr="command"):
                     resume=args.resume,
                 ),
                 indent=2,
+                allow_nan=False,
                 default=str,
             )
         )
@@ -131,7 +135,6 @@ def register_parser(commands):
 
 def main(argv=None):
     from ..config.input_schema import missing_dependency_hint
-    from ..core.errors import PyRPMDError
 
     parser = argparse.ArgumentParser(prog="python -m pyrpmd.pesgen", description=__doc__)
     parser.add_argument("--debug", action="store_true", help="Show a traceback when a command fails")
@@ -147,10 +150,10 @@ def main(argv=None):
     try:
         _dispatch(args, command_attr="command")
         return 0
-    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, SyntaxError) as exc:
+    except (PyRPMDError, OSError, ImportError, ValueError, RuntimeError, SyntaxError, TypeError) as exc:
         if getattr(args, "debug", False):
             raise
-        print(f"PyRPMD error: {exc}", file=sys.stderr)
+        print(f"pyrpmd.pesgen error: {exc}", file=sys.stderr)
         hint = missing_dependency_hint(exc)
         if hint:
             print(hint, file=sys.stderr)

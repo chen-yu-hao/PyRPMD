@@ -263,7 +263,7 @@ def test_tblite_failure_resets_warm_start_state():
 def test_pyscf_periodic_and_explicit_method_guards():
     with pytest.raises(PotentialError, match="molecules only"):
         PySCFPotential(["H"], cell=np.eye(3))
-    pytest.importorskip("pyscf")
+    pytest.importorskip("pyscf.gto")
     for kwargs, message in (({"method": "DFT"}, "xc"),
                             ({"method": "RHF", "multiplicity": 2}, "singlet"),
                             ({"method": "CCSD"}, "method"),
@@ -302,7 +302,7 @@ def test_real_tblite_periodic_cell_strain_virial():
 
 
 def test_real_pyscf_h2_force_reuse_and_scf_failure():
-    pytest.importorskip("pyscf")
+    pytest.importorskip("pyscf.gto")
     # Avoid process-wide thread changes; the test harness controls OMP threads.
     x = np.array([[[0., 0., -.7], [0., 0., .7]], [[0., 0., -.8], [0., 0., .8]]])
     with PySCFPotential(["H", "H"], basis="sto-3g", conv_tol=1e-12) as pes:
@@ -322,7 +322,7 @@ def test_real_pyscf_h2_force_reuse_and_scf_failure():
 
 
 def test_real_pyscf_open_shell_and_dft():
-    pytest.importorskip("pyscf")
+    pytest.importorskip("pyscf.gto")
     with PySCFPotential(["H"], basis="sto-3g", multiplicity=2) as pes:
         assert pes.method == "UHF"
         out = pes.evaluate(np.zeros((1, 1, 3)))
@@ -336,7 +336,7 @@ def test_real_pyscf_open_shell_and_dft():
 
 @pytest.mark.parametrize("warm_start", [False, True])
 def test_real_pyscf_initial_density_does_not_leak_between_batch_slots(warm_start):
-    pytest.importorskip("pyscf")
+    pytest.importorskip("pyscf.gto")
     x = np.array([[[0., 0., -.7], [0., 0., .7]],
                   [[0., 0., -1.1], [0., 0., 1.1]]])
     with PySCFPotential(["H", "H"], basis="sto-3g", warm_start=warm_start) as pes:

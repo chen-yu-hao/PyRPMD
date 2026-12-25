@@ -232,10 +232,10 @@ def _validate_common_spec(config, kind, _nested):
         )
         if not is_harmonic:
             raise PotentialError("potential.k and potential.center are supported only for harmonic potentials")
-    if kind == "python" and "batched" in config:
+    if kind in ("python", "diabatic_python") and "batched" in config:
         batched = config["batched"]
         if not (isinstance(batched, (bool, np.bool_)) or batched == "auto"):
-            raise PotentialError("python batched must be a boolean or 'auto'")
+            raise PotentialError(f"{kind} batched must be a boolean or 'auto'")
     if "finite_diff_step" in config:
         if kind != "python":
             raise PotentialError("potential.finite_diff_step is supported only for provider='python'")
@@ -246,7 +246,7 @@ def _validate_common_spec(config, kind, _nested):
         except ValueError as error:
             raise PotentialError(str(error)) from error
     if "trajectory_batch_safe" in config:
-        if kind not in ("ase", "mace", "nequip", "fairchem"):
+        if kind not in ("ase", "mace", "nequip", "fairchem", "diabatic_python"):
             raise PotentialError(
                 "potential.trajectory_batch_safe is an explicit ASE-calculator contract; "
                 "other providers must declare their capabilities in provider metadata"
@@ -457,7 +457,11 @@ def make_potential(config, system=None):
     validate_periodic_spec(config, system)
     provider = _make_potential(config, system)
     try:
-        if isinstance(config, dict) and "trajectory_batch_safe" in config:
+        if (
+            isinstance(config, dict)
+            and "trajectory_batch_safe" in config
+            and hasattr(provider, "_declare_trajectory_batch_safe")
+        ):
             provider._declare_trajectory_batch_safe(config["trajectory_batch_safe"])
         bind = getattr(provider, "bind_system", None)
         if callable(bind) and system is not None:
@@ -567,8 +571,24 @@ def _build_diabatic_python(spec, kind, params, system, cell, pbc):
     importer = globals().get("import_object")
     if importer is None:
         from .python import import_object as importer
-    obj = importer(spec["factory"])(**params) if "factory" in spec else importer(spec["function"])
-    return DiabaticPythonPotential(obj, units=spec.get("units"), derivative=spec.get("derivative", "gradient"))
+    if "factory" in spec:
+        obj = importer(spec["factory"])(**params)
+    elif "function" in spec:
+        obj = importer(spec["function"])
+    else:
+        raise ValueError("Diabatic Python PES requires factory or function")
+    try:
+        return DiabaticPythonPotential(
+            obj,
+            units=spec.get("units"),
+            derivative=spec.get("derivative", "gradient"),
+            batched=spec.get("batched", "auto"),
+            trajectory_batch_safe=spec.get("trajectory_batch_safe"),
+        )
+    except BaseException:
+        if "factory" in spec and callable(getattr(obj, "close", None)):
+            obj.close()
+        raise
 
 
 def _build_python(spec, kind, params, system, cell, pbc):
@@ -633,12 +653,20 @@ def _build_ase(spec, kind, params, system, cell, pbc):
     from .optional import ASEPotential
     from .python import import_object
 
-    return ASEPotential(
-        _system_attr(system, "symbols"),
-        import_object(spec["factory"])(**params),
-        cell=cell,
-        pbc=pbc,
-    )
+    if "factory" not in spec:
+        raise ValueError("ASE PES requires factory")
+    calc = import_object(spec["factory"])(**params)
+    try:
+        return ASEPotential(
+            _system_attr(system, "symbols"),
+            calc,
+            cell=cell,
+            pbc=pbc,
+        )
+    except BaseException:
+        if callable(getattr(calc, "close", None)):
+            calc.close()
+        raise
 
 
 def _build_openmm(spec, kind, params, system, cell, pbc):

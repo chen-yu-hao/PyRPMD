@@ -280,7 +280,8 @@ from pyrpmd import (
 )
 ```
 
-`task="opes"` uses the standard run/prepare/resume/analyze entry points.
+`task="fes"` with `[fes] method="opes"` (or legacy alias `task="opes"`) uses the
+standard `run`/`prepare`/`resume_run`/`analyze_run` entry points.
 `OPESBias` also supports direct integration through explicit `update()` events;
 force evaluations do not change the probability estimate.
 See [OPES](../opes.md) for fixed-bandwidth and frozen-production conventions.

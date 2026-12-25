@@ -632,7 +632,8 @@ class SteeredMD:
                     before = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
                     self.dynamics.step(self.state, self.bias)
                     after = self.dynamics.energy(self.state, self.bias) / self.dynamics.nbeads
-                    accepted = np.log(self.dynamics.rng.random()) < -self.dynamics.beta * (after - before)
+                    u = self.dynamics.rng.random()
+                    accepted = (-math.inf if u == 0.0 else math.log(u)) < -self.dynamics.beta * (after - before)
                     if not accepted:
                         self.state.q[:] = proposal_start.q
                         self.state.p[:] = -proposal_start.p
