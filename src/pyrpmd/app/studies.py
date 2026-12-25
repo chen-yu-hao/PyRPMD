@@ -382,6 +382,10 @@ Numerical quantities follow PyRPMD atomic units; strings accept explicit units.
                 stage_cfg.setdefault("umbrella", {})["kappa"] = implicit_rate_kappa(
                     config["beta"], stage_cfg.get("schema_version", 1)
                 )
+        elif task == "rate" and implicit_pmf_kappa and config.get("rate", {}).get("pmf_source") is None:
+            config.setdefault("umbrella", {})["kappa"] = implicit_rate_kappa(
+                config["beta"], config.get("schema_version", 1)
+            )
         isotope_system = System.from_dict(system.to_dict())
         isotope_system.masses[:] = isotope_masses[label]
         for key in ("masses_amu", "isotopes"):

@@ -294,7 +294,6 @@ def solve(problem, counts, target, initial, *, tolerance, max_iterations,
     fallback = False
     if k > 1 and residual >= tolerance:
         for _ in range(min(80, max_iterations)):
-            newton_iterations += 1
             new, value, gradient, hessian, _, _ = evaluate(f, 1)
             residual = float(np.max(abs(new - f)))
             if residual < tolerance:
@@ -336,6 +335,7 @@ def solve(problem, counts, target, initial, *, tolerance, max_iterations,
             if not accepted:
                 fallback = True
                 break
+            newton_iterations += 1
             if residual < tolerance:
                 break
             # Chord-Newton reuse: when the cached Hessian contracts rapidly

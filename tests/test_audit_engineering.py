@@ -233,8 +233,23 @@ def test_jobspec_from_file_cleans_sys_modules_on_failed_python_load(tmp_path):
         JobSpec.from_file(bad_runtime)
     assert expected_rt_name not in sys.modules
 
+    no_build = tmp_path / "missing_build.py"
+    no_build.write_text("X = 1\n", encoding="utf-8")
+    expected_nb_name = "_pyrpmd_input_" + hashlib.sha256(str(no_build.resolve()).encode()).hexdigest()[:12]
+    with pytest.raises(InputError, match="build"):
+        JobSpec.from_file(no_build)
+    assert expected_nb_name not in sys.modules
+
+    bad_ret = tmp_path / "bad_return.py"
+    bad_ret.write_text("def build():\n    return 123\n", encoding="utf-8")
+    expected_br_name = "_pyrpmd_input_" + hashlib.sha256(str(bad_ret.resolve()).encode()).hexdigest()[:12]
+    with pytest.raises(InputError, match="JobSpec or dict"):
+        JobSpec.from_file(bad_ret)
+    assert expected_br_name not in sys.modules
+
 
 def test_native_ensemble_cli_writes_atomic_summary_json(tmp_path, monkeypatch):
+    pytest.importorskip("pyrpmd._thermal")
     import pyrpmd.core.io as core_io
     from pyrpmd.engine import native_ensemble
 

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
 
 import numpy as np
+import pytest
 
 from pyrpmd.analysis.mbar import solve_mbar as analysis_solve_mbar
 from pyrpmd.core import constants
@@ -18,6 +20,8 @@ from pyrpmd.core.units import parse_quantity
 from pyrpmd.cv.advanced_cv import Dihedral
 from pyrpmd.cv.cv import (
     Cartesian,
+    CollectiveVariable,
+    CVResult,
     CVStack,
     Distance,
     PeriodicDistance,
@@ -50,6 +54,13 @@ from pyrpmd.sampling.ves import (
     infer_cv_natoms,
     is_unmodified_builtin_cv,
 )
+
+
+def _has_module(name: str) -> bool:
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
 
 
 class _HarmonicPotential(Potential):
@@ -114,13 +125,22 @@ def test_mbar_newton_and_polish_iteration_diagnostics_and_gaussian_free_energy()
     expected_f = np.array([exact_f(c_k, k_k) - exact_f(centers[0], stiff[0])
                            for c_k, k_k in zip(centers, stiff, strict=True)])
 
-    for backend in ("numpy", "native"):
+    mbar_backends = ("numpy", "native") if _has_module("pyrpmd._mbar") else ("numpy",)
+    for backend in mbar_backends:
         res = core_solve_mbar(prob, counts, backend=backend, return_state_weights=False)
         assert res.converged
         assert res.diagnostics["method"] == "damped_newton"
         assert res.diagnostics["newton_iterations"] >= 1
         assert res.diagnostics["polish_iterations"] == 0
         np.testing.assert_allclose(res.free_energies, expected_f, atol=0.06)
+
+    # Already-converged warm start executes zero Newton steps.
+    res_warm = core_solve_mbar(
+        prob, counts, initial_free_energies=res.free_energies, backend="numpy", return_state_weights=False
+    )
+    assert res_warm.converged
+    assert res_warm.diagnostics["newton_iterations"] == 0
+    assert res_warm.diagnostics["polish_iterations"] == 0
 
     # Single-state K=1 takes zero Newton and zero polish iterations.
     u1 = umbrella_problem(x[:400], np.array([[0.0]]), np.array([[[4.0]]]), beta)
@@ -211,6 +231,37 @@ def test_cv_natoms_inference_and_builtin_trust_across_surface_and_periodic_cvs()
         assert is_unmodified_builtin_cv(CVStack([Distance((0, 1))])) is False
     finally:
         CVStack.value = orig_value
+
+    # Custom CollectiveVariable / LinearProjection / SurfaceHeight subclasses must never
+    # be trusted as unmodified built-in CVs or skip bead-uniformity checks.
+    class _BrokenBeadSubclassCV(CollectiveVariable):
+        def value_and_jacobian(self, q):
+            jac = np.zeros((1,) + q.shape)
+            jac[0, 0, 0, 0] = 1.0
+            return CVResult(np.array([0.0]), jac)
+
+    class _CustomProjectionSubclass(LinearProjection):
+        def value_and_jacobian(self, q):
+            jac = np.zeros((1,) + q.shape)
+            jac[0, 0, 0, 0] = 1.0
+            return CVResult(np.array([0.0]), jac)
+
+    class _CustomSurfaceSubclass(SurfaceHeight):
+        pass
+
+    sub_cv = _BrokenBeadSubclassCV(estimator="centroid")
+    sub_lp = _CustomProjectionSubclass(0, (1.0, 0.0, 0.0), masses_5)
+    sub_sh = _CustomSurfaceSubclass([0], masses_5, normal=(0, 0, 1))
+    for custom_cv in (sub_cv, sub_lp, sub_sh):
+        assert is_unmodified_builtin_cv(custom_cv) is False
+        assert _is_trusted_centroid_cv(custom_cv) is False
+        assert _is_constant_metric_centroid_cv(custom_cv) is False
+
+    from pyrpmd.sampling.ves import VESBias
+
+    ves_bias = VESBias(sub_lp, beta=1.0, ranges=[[-2.0, 2.0]], orders=2)
+    with pytest.raises(ValueError, match="identical on every bead"):
+        ves_bias.energy_force(np.zeros((4, 5, 3)))
 
 
 class _ZeroRandomGenerator:
@@ -307,7 +358,8 @@ def test_constants_units_cayley_symplecticity_and_quantum_harmonic_virial():
     rng = np.random.default_rng(42)
     q0 = rng.normal(size=(nbeads, 2, 3))
     p0 = rng.normal(size=(nbeads, 2, 3)) * 30.0
-    for native in (False, True):
+    has_native = _has_module("pyrpmd._native")
+    for native in ((False, True) if has_native else (False,)):
         integ = CayleyIntegrator(masses, beta, nbeads, dt, native=native, scheme="cayley-bcb")
         q_full, p_full = q0.copy(), p0.copy()
         integ.free_step(q_full, p_full)
@@ -318,7 +370,7 @@ def test_constants_units_cayley_symplecticity_and_quantum_harmonic_virial():
         np.testing.assert_allclose(p_half, p_full, rtol=1e-13, atol=1e-13)
 
     # Exact normal-mode-bab preserves free-ring energy identically
-    integ_nm = CayleyIntegrator(masses, beta, nbeads, dt, native=True, scheme="normal-mode-bab")
+    integ_nm = CayleyIntegrator(masses, beta, nbeads, dt, native=has_native, scheme="normal-mode-bab")
     dq0 = q0 - np.roll(q0, -1, axis=0)
     e0 = np.sum(p0**2 / (2 * masses[None, :, None])) + 0.5 * (nbeads / beta) ** 2 * np.sum(
         masses[None, :, None] * dq0**2
@@ -370,12 +422,15 @@ def test_nonadiabatic_mapping_flow_conservation_and_spin_mapping_trace():
     g = 0.5 * (raw_g + raw_g.swapaxes(2, 3).conj())
 
     z_np, dp_np = electronic_mapping_flow(z0, v, g, 0.05, gamma=0.73, backend="numpy")
-    z_nat, dp_nat = electronic_mapping_flow(z0, v, g, 0.05, gamma=0.73, backend="native")
-    z_th, dp_th = electronic_mapping_flow(z0, v, g, 0.05, gamma=0.73, backend="torch")
-    np.testing.assert_allclose(z_nat, z_np, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(dp_nat, dp_np, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(z_th, z_np, rtol=1e-13, atol=1e-13)
-    np.testing.assert_allclose(dp_th, dp_np, rtol=1e-13, atol=1e-13)
+    has_elec_native = _has_module("pyrpmd._electronic")
+    if has_elec_native:
+        z_nat, dp_nat = electronic_mapping_flow(z0, v, g, 0.05, gamma=0.73, backend="native")
+        np.testing.assert_allclose(z_nat, z_np, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(dp_nat, dp_np, rtol=1e-13, atol=1e-13)
+    if _has_module("torch"):
+        z_th, dp_th = electronic_mapping_flow(z0, v, g, 0.05, gamma=0.73, backend="torch")
+        np.testing.assert_allclose(z_th, z_np, rtol=1e-13, atol=1e-13)
+        np.testing.assert_allclose(dp_th, dp_np, rtol=1e-13, atol=1e-13)
     # Unitary electronic propagation preserves |z|^2 on every bead
     np.testing.assert_allclose(np.sum(np.abs(z_np) ** 2, axis=-1), np.sum(np.abs(z0) ** 2, axis=-1))
 
@@ -383,7 +438,15 @@ def test_nonadiabatic_mapping_flow_conservation_and_spin_mapping_trace():
     diab = _TwoStateLinearCoupling()
     masses = np.array([200.0])
     nuc = State(np.full((4, 1, 3), 0.15), np.full((4, 1, 3), -1.2))
-    nrpmd = NRPMDDynamics(diab, masses, beta=3.0, nbeads=4, dt=0.02, nstates=2, electronic_backend="native")
+    nrpmd = NRPMDDynamics(
+        diab,
+        masses,
+        beta=3.0,
+        nbeads=4,
+        dt=0.02,
+        nstates=2,
+        electronic_backend="native" if has_elec_native else "numpy",
+    )
     n_state = NRPMDState.from_nuclear(nuc, nstates=2, initial_state=0, rng=5)
     e_start = nrpmd.energy(n_state)
     for _ in range(25):

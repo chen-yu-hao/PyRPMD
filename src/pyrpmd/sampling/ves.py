@@ -72,8 +72,33 @@ def infer_cv_natoms(cv) -> int:
 
 def is_unmodified_builtin_cv(cv) -> bool:
     """Return True if ``cv`` is an unmodified supported built-in CV."""
+    from ..cv.advanced_cv import Dihedral
+    from ..cv.cv import PeriodicDistance
+    from ..cv.cv_periodic import (
+        FractionalCoordinate,
+        LinearProjection,
+        PeriodicAngle,
+        PeriodicBondDifference,
+    )
     from ..cv.lowering import check_unmodified_native
 
+    builtin_scalars = (
+        Angle,
+        BondDifference,
+        Cartesian,
+        COMDistance,
+        Dihedral,
+        Distance,
+        FractionalCoordinate,
+        LinearProjection,
+        PeriodicAngle,
+        PeriodicBondDifference,
+        PeriodicDistance,
+        RateSurface,
+        RPMDrateCoordinate,
+        SurfaceHeight,
+        SurfaceLateral,
+    )
     kind = type(cv)
     if kind is CVStack:
         try:
@@ -81,14 +106,14 @@ def is_unmodified_builtin_cv(cv) -> bool:
         except NotNative:
             return False
         return all(is_unmodified_builtin_cv(c) for c in cv.cvs)
-    if not callable(getattr(cv, "native_descriptor", None)):
+    if kind not in builtin_scalars or not callable(getattr(cv, "native_descriptor", None)):
         return False
     try:
         cv.native_descriptor(infer_cv_natoms(cv))
         return True
     except NotNative as exc:
         msg = str(exc)
-        return not msg.startswith(("custom ", "overridden "))
+        return not msg.startswith(("CV ", "custom ", "overridden "))
     except Exception:
         return False
 

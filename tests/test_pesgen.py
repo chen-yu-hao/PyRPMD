@@ -78,7 +78,7 @@ def test_native_header_is_current():
 
 @pytest.fixture(scope='module')
 def real_reference():
-    pytest.importorskip('pyscf')
+    pytest.importorskip('pyscf.gto')
     return PySCFReference(PySCFSettings(basis='sto-3g',conv_tol=1e-11))
 
 
@@ -97,7 +97,7 @@ def test_real_pyscf_hessian_force_and_populations(real_reference):
 
 @pytest.mark.parametrize('method,spin,xc',[('UHF',2,None),('RKS',0,'pbe'),('UKS',2,'pbe')])
 def test_real_pyscf_other_scf_methods(method,spin,xc):
-    pytest.importorskip('pyscf')
+    pytest.importorskip('pyscf.gto')
     engine=PySCFReference(PySCFSettings(method=method,basis='sto-3g',spin=spin,xc=xc,grid_level=2))
     q=np.array([[0.,0,0],[0,0,1.7]])
     p=engine.calculate(('H','H'),q,hessian=False)
@@ -116,7 +116,7 @@ def test_real_pyscf_finite_difference_hessian(real_reference):
 
 
 def test_scf_nonconvergence_is_not_a_reference():
-    pytest.importorskip('pyscf')
+    pytest.importorskip('pyscf.gto')
     engine=PySCFReference(PySCFSettings(basis='sto-3g',max_cycle=1,conv_tol=1e-14))
     with pytest.raises(RuntimeError,match='converge'):
         engine.calculate(('O','H','H'),[[0,0,0],[0,1.4,1.1],[0,-1.4,1.1]])

@@ -173,6 +173,47 @@ def test_rate_study_preserves_pmf_stage_parent_thermostat_and_window_step_durati
         umb_prod_durations.add(round(stage["sampling"]["production_steps"] * stage["dt_au"], 9))
     assert len(umb_prod_durations) == 1
 
+    # Top-level [umbrella] (without [rate.pmf]) must also refresh implicit kappa across temperatures.
+    legacy_umb = {
+        "task": "rate",
+        "temperature": "300 K",
+        "beads": 4,
+        "seed": 5,
+        "system": {
+            "symbols": ["H", "H", "H"],
+            "geometry": [[0.0, 0.0, -1.5], [0.0, 0.0, 0.0], [0.0, 0.0, 1.5]],
+        },
+        "potential": {"provider": "free"},
+        "dynamics": {"timestep": "0.1 fs"},
+        "sampling": {
+            "equilibration": "1 fs",
+            "production": "10 fs",
+            "interval": "1 fs",
+            "andersen_interval": 10,
+        },
+        "reaction": {
+            "fragments": [[0, 1], [2]],
+            "forming_bonds": [[1, 2]],
+            "breaking_bonds": [[0, 1]],
+            "rinf": 6.0,
+        },
+        "umbrella": {"centers": [0.0, 0.5, 1.0]},
+        "recrossing": {
+            "parent_samples": 1,
+            "equilibration": "1 fs",
+            "parent_interval": "1 fs",
+            "child_pairs": 1,
+            "child_time": "1 fs",
+        },
+    }
+    plan_legacy_umb = plan_rate_study({"job": legacy_umb, "temperatures": ["300 K", "900 K"]})
+    for case in plan_legacy_umb["cases"]:
+        assert rate_pmf_stage(case.config, case.system) is None
+        expected_legacy_kappa = implicit_rate_kappa(
+            case.config["beta"], case.config.get("schema_version", 1)
+        )
+        assert case.config["umbrella"]["kappa"] == pytest.approx(expected_legacy_kappa)
+
     plan_res = plan_rate_study({
         "job": str(ROOT / "examples" / "rate" / "research.inp"),
         "convergence": {"timestep": ["0.2 fs", "0.1 fs"]},
