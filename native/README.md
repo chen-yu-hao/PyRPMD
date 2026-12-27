@@ -5,8 +5,13 @@ Python buffer API, C++17, and OpenMP on Linux; it does not depend on the NumPy C
 ABI or require pybind11. Build from a checkout with:
 
 ```bash
-python setup.py build_ext --inplace
+python -m pip install -e . --no-deps
 ```
+
+The checkout declares `setuptools>=77` because its PEP 621 license metadata uses
+the PEP 639 form. The command above uses an isolated build environment and works
+even when the active environment has an older setuptools release. With a matching
+setuptools installation, `python setup.py build_ext --inplace` is also supported.
 
 `CC` and `CXX` select compilers. `PYRPMD_NO_NATIVE=1` installs the NumPy reference
 implementation only. `PYRPMD_NO_OPENMP=1` builds the native single-thread kernel.
