@@ -140,6 +140,8 @@ PyObject* free_step_batch(PyObject*, PyObject* args) {
         }
         if (overlaps(q, p)) throw std::invalid_argument("q and p must not alias");
         const Py_ssize_t count = q.len() / stride_bytes;
+        q.check_shape({count, c->beads, c->nd / 3, 3});
+        p.check_shape({count, c->beads, c->nd / 3, 3});
         auto* qb = q.doubles();
         auto* pb = p.doubles();
         const Py_ssize_t wsize = c->workspace_size();
@@ -148,9 +150,15 @@ PyObject* free_step_batch(PyObject*, PyObject* args) {
             ReleaseGIL release;
             c->propagate(qb, pb, work.data());
         } else if (c->threads > 1 && count * elems >= kOmpMinCayleyElements) {
-            const int nthreads = static_cast<int>(std::min<Py_ssize_t>(c->threads, count));
+            // Only subdivide underfilled batches of large cyclic Cayley rings.
+            // Every coordinate tile retains the entire periodic bead chain.
+            const Py_ssize_t tiles = (c->nd + kCacheLineDoubles - 1) / kCacheLineDoubles;
+            const Py_ssize_t slices = count < c->threads && c->scheme == 0 && c->beads >= 3
+                ? std::min({c->threads / count, tiles, elems / kOmpCayleyWorkPerThread}) : 1;
+            const Py_ssize_t jobs = slices > 1 ? count * slices : count;
+            const int nthreads = static_cast<int>(std::min<Py_ssize_t>(c->threads, jobs));
             const size_t total_work = pyrpmd_native::checked_mul_size(
-                static_cast<size_t>(nthreads), static_cast<size_t>(wsize),
+                static_cast<size_t>(std::min<Py_ssize_t>(count, nthreads)), static_cast<size_t>(wsize),
                 "cayley batch workspace overflow");
             std::vector<double> work(total_work);
             ReleaseGIL release;
@@ -163,12 +171,21 @@ PyObject* free_step_batch(PyObject*, PyObject* args) {
 #else
                 const Py_ssize_t tid = 0;
 #endif
-                double* tw = work.data() + tid * wsize;
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
-                for (Py_ssize_t k = 0; k < count; ++k) {
-                    c->propagate_serial(qb + k * elems, qb + k * elems, pb + k * elems, tw);
+                for (Py_ssize_t i = 0; i < jobs; ++i) {
+                    if (slices > 1) {
+                        const Py_ssize_t k = i / slices, part = i % slices;
+                        const Py_ssize_t j0 = (part * tiles / slices) * kCacheLineDoubles;
+                        const Py_ssize_t j1 = ((part + 1) * tiles / slices) * kCacheLineDoubles;
+                        // cayley_rows offsets its scratch by (beads + 2) * j0.
+                        c->cayley_rows(qb + k * elems, qb + k * elems, pb + k * elems,
+                                       work.data() + k * wsize, j0, std::min(j1, c->nd));
+                    } else {
+                        c->propagate_serial(qb + i * elems, qb + i * elems, pb + i * elems,
+                                            work.data() + tid * wsize);
+                    }
                 }
             }
         } else {
@@ -316,6 +333,7 @@ PyMODINIT_FUNC PyInit__native() {
             || PyModule_AddIntConstant(result, "BLOCK_DIAGNOSTICS_API", 1) < 0
             || PyModule_AddIntConstant(result, "BLOCK_STEP_ENERGIES_API", 1) < 0
             || PyModule_AddIntConstant(result, "MOMENTUM_REFRESH_API", 1) < 0
+            || PyModule_AddIntConstant(result, "MIXED_RADIX_FFT_API", 1) < 0
             || PyModule_AddIntConstant(result, "SAMPLING_FREE_API", 1) < 0
             || PyModule_AddIntConstant(result, "SAMPLING_BLOCK_API", 1) < 0
             || PyModule_AddIntConstant(result, "CENTROID_FRICTION_API", 1) < 0

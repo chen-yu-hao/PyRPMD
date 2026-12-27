@@ -184,3 +184,41 @@ def test_propagate_reuses_endpoint_forces_unless_stateful(native_library, statef
     np.testing.assert_array_equal(result.values, expected.values)
     assert (result.initial_energy, result.minimum_energy, result.maximum_energy) == (
         expected.initial_energy, expected.minimum_energy, expected.maximum_energy)
+
+
+@pytest.mark.parametrize("lanes,atoms,beads", [(2, 513, 32), (3, 73, 128), (7, 5, 192), (9, 65, 64)])
+def test_cayley_batch_parallel_tiles_match_each_serial_ring(lanes, atoms, beads):
+    from pyrpmd import _native
+    from pyrpmd.dynamics import CayleyIntegrator
+
+    if not _native.has_openmp():
+        pytest.skip("OpenMP required")
+    q, p = np.random.default_rng(42).normal(size=(2, lanes, beads, atoms, 3))
+    x, y = q.copy(), p.copy()
+    masses = np.linspace(1., 3., atoms)
+    one = CayleyIntegrator(masses, 8., beads, .01, native="required")
+    many = CayleyIntegrator(masses, 8., beads, .01, threads=4, native="required")
+    for _ in range(7):
+        _native.free_step_batch(many._context, q, p)
+        for i in range(lanes):
+            one.free_step(x[i], y[i])
+    np.testing.assert_array_equal(q, x)
+    np.testing.assert_array_equal(p, y)
+
+
+@pytest.mark.parametrize("bad_buffer", ["q", "p"])
+def test_cayley_batch_rejects_repartitioned_rings_before_writing(bad_buffer):
+    from pyrpmd import _native
+    from pyrpmd.dynamics import CayleyIntegrator
+
+    c = CayleyIntegrator(np.ones(3), 8., 32, .01, native="required")
+    q, p = np.random.default_rng(42).normal(size=(2, 2, 32, 3, 3))
+    before = q.copy(), p.copy()
+    if bad_buffer == "q":
+        q = q.reshape(2, 16, 6, 3)
+    else:
+        p = p.reshape(2, 16, 6, 3)
+    with pytest.raises(ValueError, match="shape"):
+        _native.free_step_batch(c._context, q, p)
+    np.testing.assert_array_equal(q.ravel(), before[0].ravel())
+    np.testing.assert_array_equal(p.ravel(), before[1].ravel())

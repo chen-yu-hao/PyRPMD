@@ -27,11 +27,12 @@ def _pair(beads=8, atoms=2, seed=19):
     ("trpmd", {"friction_scale": 0.5}),
 ])
 @requires_native
-def test_native_sampling_block_matches_repeated_steps(thermostat, kwargs):
-    actual, expected = _pair(), _pair()
-    dynamics = Dynamics(HarmonicPotential(0.4), [1.0, 2.0], 3.0, 8, 0.01,
+@pytest.mark.parametrize("beads", [8, 48, 80, 112])
+def test_native_sampling_block_matches_repeated_steps(thermostat, kwargs, beads):
+    actual, expected = _pair(beads), _pair(beads)
+    dynamics = Dynamics(HarmonicPotential(0.4), [1.0, 2.0], 3.0, beads, 0.01,
                         native=True, seed=101)
-    reference = Dynamics(HarmonicPotential(0.4), [1.0, 2.0], 3.0, 8, 0.01,
+    reference = Dynamics(HarmonicPotential(0.4), [1.0, 2.0], 3.0, beads, 0.01,
                          native=True, seed=101)
     result = propagate_sampling_block(
         dynamics, actual, 6, observe=np.array([1, 0, 1, 0, 1, 1], dtype=np.uint8),
@@ -76,6 +77,21 @@ def test_native_sampling_block_bias_and_observation_mask_are_bitwise_stable():
     assert dynamics.rng.bit_generator.state == reference.rng.bit_generator.state
     assert result.steps.tolist() == [6, 8, 9]
     assert result.values.shape == (3, 1)
+
+
+@requires_native
+def test_mixed_ring_with_old_extension_keeps_numpy_sampler(monkeypatch):
+    from pyrpmd import _native
+
+    monkeypatch.delattr(_native, "MIXED_RADIX_FFT_API", raising=False)
+    dyn = Dynamics(HarmonicPotential(0.4), [1., 2.], 3., 48, .01, native=True, seed=101)
+    ref = Dynamics(HarmonicPotential(0.4), [1., 2.], 3., 48, .01, native=False, seed=101)
+    actual, expected = _pair(48), _pair(48)
+    assert propagate_sampling_block(dyn, actual, 3).backend == "python"
+    propagate_sampling_block(ref, expected, 3)
+    np.testing.assert_array_equal(actual.q, expected.q)
+    np.testing.assert_array_equal(actual.p, expected.p)
+    assert dyn.rng.bit_generator.state == ref.rng.bit_generator.state
 
 
 def test_unsupported_ring_falls_back_and_native_backend_rejects():

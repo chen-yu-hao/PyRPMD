@@ -147,8 +147,15 @@ pointer directly without reacquiring the GIL. There is no Python/ASE/Torch/socke
 fallback, and opaque mutable contexts are not configured through this input.
 
 Independent replicas use the existing serial/process/MPI task executor. Each
-trajectory must use `mode="serial"`, one bead worker and one thread/rank. This
-change does not implement native bead-MPI, GPU or socket force dispatch.
+trajectory uses `mode="serial"`, `bead_workers=1` and `pes_ranks=1`.
+Set `parallel.threads_per_rank` to share work within a trajectory through
+OpenMP. The default is one thread. This setting also applies to both PILE-L
+equilibration and NVE production in native diffusion. It can change on restart.
+
+Budget CPU cores for concurrent replicas times threads per rank, with a separate
+allowance for external PES libraries. The execution team may use fewer threads
+for small systems. Increasing threads does not create extra replicas or split
+external PES calls across bead workers.
 
 ## Checkpoint and observation cost
 

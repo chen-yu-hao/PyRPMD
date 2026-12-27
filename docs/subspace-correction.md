@@ -732,8 +732,9 @@ copies SciPy's cubic B-spline knots and coefficients and evaluates the same
 potential and analytic gradient in C++. HMC proposal trajectories and paired
 recrossing trajectories release the GIL and run without Python callbacks.
 OpenMP distributes independent ring polymers across threads; SIMD covers the
-normal-mode updates. Free ring propagation uses the existing FFT implementation
-(direct Fourier transforms for non-power-of-two bead counts).
+normal-mode updates. Free ring propagation uses radix-2 and
+[mixed-radix FFTs](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/integrators.md#native-and-python-execution) with a direct
+Fourier transform for the remaining bead counts.
 
 Python still owns the NumPy random stream, randomized proposal lengths, the
 Metropolis test, shared burn-in step-size adaptation, walker statistics, TI,

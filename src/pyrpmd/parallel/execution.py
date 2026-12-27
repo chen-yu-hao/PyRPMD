@@ -9,9 +9,10 @@ inserted into an integration step.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 import copy
 import multiprocessing as mp
 from multiprocessing.util import Finalize
@@ -19,7 +20,7 @@ import os
 import pickle
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from threadpoolctl import threadpool_limits
@@ -71,7 +72,34 @@ def is_root():
 def broadcast(value, root=0):
     """World broadcast for multi-stage workflows; identity without MPI."""
     world = _optional_world()
-    return value if world is None else world.bcast(value, root=root)
+    if world is None or world.Get_size() == 1:
+        return value
+
+    # Object bcast pickles before entering MPI. Report failures before peers
+    # wait for data, then send the already serialized buffer directly.
+    sender = world.Get_rank() == root
+    header = None
+    if sender:
+        try:
+            packet = pickle.dumps(value, protocol=pickle.HIGHEST_PROTOCOL)
+            header = (len(packet), None)
+        except Exception as exc:
+            header = (0, _result_error(exc))
+    size, error = world.bcast(header, root=root)
+    if error:
+        raise RootCallError("MPI broadcast serialization failed: " + error)
+    if not sender:
+        packet = bytearray(size)
+    world.Bcast(packet, root=root)
+    # Match mpi4py's object broadcast: even root sees the reconstructed value.
+    try:
+        value = pickle.loads(packet)
+    except Exception as exc:
+        error = _result_error(exc)
+    errors = world.allgather(error)
+    if any(errors):
+        raise RootCallError("MPI broadcast deserialization failed: " + next(e for e in errors if e))
+    return value
 
 
 class RootCallError(PyRPMDError, RuntimeError):
@@ -174,15 +202,24 @@ def root_call(function, *args, **kwargs):
             payload = (function(*args, **kwargs), None)
         except Exception as exc:
             serializable_type = _serializable_exc_type(exc)
-            payload = (None, (serializable_type, _result_error(exc), str(exc)))
+            message = _error_text(exc)
+            payload = (None, (serializable_type, f"{type(exc).__name__}: {message}", message))
     value, error = broadcast(payload)
     if error is not None:
         raise _make_root_error(error)
     return value
 
 
+def _error_text(exc):
+    # A provider exception with a broken __str__ must still reach the collective.
+    try:
+        return str(exc)
+    except Exception:
+        return "<unprintable exception>"
+
+
 def _result_error(exc):
-    return f"{type(exc).__name__}: {exc}"
+    return f"{type(exc).__name__}: {_error_text(exc)}"
 
 
 def _combine(results):
@@ -307,11 +344,14 @@ class _MPIBeadPotential:
             self.metadata["pes_ranks"] = self.engine_comm.Get_size()
             if isinstance(spec, dict) and "communicator" in spec.get("params", {}):
                 raise ValueError("The MPI executor owns the LAMMPS communicator")
-        self.comm.bcast(("create", self.identifier, spec, system), root=0)
+        # A provider-specific decoder may fail on one rank. Keep it outside
+        # the service command broadcast so that rank still participates in cleanup.
+        packet = pickle.dumps((spec, system), protocol=pickle.HIGHEST_PROTOCOL)
+        self.comm.bcast(("create", self.identifier, packet), root=0)
         local_error = None
         self.local = None
         try:
-            self.local = _make_mpi_potential(spec, system, self.engine_comm)
+            self.local = _load_mpi_potential(packet, self.engine_comm)
         except Exception as exc:
             local_error = _result_error(exc)
         errors = self.comm.gather(local_error, root=0)
@@ -334,22 +374,12 @@ class _MPIBeadPotential:
         x = np.ascontiguousarray(positions, dtype=np.float64)
         if x.ndim != 3 or x.shape[-1] != 3 or len(x) < 1:
             raise ValueError("PES positions must have shape [B,N,3]")
-        ranks = 1 if self.engine_comm is None else self.engine_comm.Get_size()
-        parts = [np.ascontiguousarray(y)
-                 for y in np.array_split(x, self.comm.Get_size() // ranks)]
-        # Send each coordinate chunk once; its private engine communicator
-        # broadcasts to the ranks that jointly evaluate it.
-        if ranks > 1:
-            parts = [part if rank == 0 else None
-                     for part in parts for rank in range(ranks)]
-        self.comm.bcast(("evaluate", self.identifier), root=0)
-        local = _scatter_mpi_coordinates(self.comm, parts, self.engine_comm)
-        response = _evaluate_mpi_response(self.local, local, self.engine_comm)
-        responses = self.comm.gather(response, root=0)
-        errors = [r[1] for r in responses if r[1] is not None]
-        if errors:
-            raise RuntimeError("MPI bead PES failure: " + "; ".join(errors))
-        return _combine([r[0] for r in responses if r[0] is not None])
+        self.comm.bcast(("evaluate", self.identifier, x.shape), root=0)
+        local = _scatter_mpi_coordinates(self.comm, x, x.shape, self.engine_comm)
+        responses, error = _evaluate_mpi_response(self.local, local, self.comm, self.engine_comm)
+        if error:
+            raise RuntimeError("MPI bead PES failure: " + error)
+        return _combine(responses)
 
     def _task_reuse_allowed(self):
         return _can_reuse_potential(self.local)
@@ -383,6 +413,24 @@ def _evaluate_response(provider, x):
         return None, _result_error(exc)
 
 
+def _load_mpi_potential(packet, engine_comm):
+    """Report any failed decode before a collective provider constructor."""
+    error = None
+    try:
+        spec, system = pickle.loads(packet)
+    except Exception as exc:
+        if engine_comm is None:
+            raise
+        error = _result_error(exc)
+    if engine_comm is not None:
+        # No member may enter a collective LAMMPS constructor if a peer
+        # failed to decode its configuration.
+        errors = engine_comm.allgather(error)
+        if any(errors):
+            raise RuntimeError(next(e for e in errors if e))
+    return _make_mpi_potential(spec, system, engine_comm)
+
+
 def _make_mpi_potential(spec, system, engine_comm):
     """Inject a private live communicator only after config distribution.
 
@@ -403,18 +451,65 @@ def _make_mpi_potential(spec, system, engine_comm):
     return make_potential(spec, system)
 
 
-def _scatter_mpi_coordinates(comm, parts, engine_comm):
-    local = comm.scatter(parts, root=0)
-    return local if engine_comm is None else engine_comm.bcast(local, root=0)
+def _scatter_mpi_coordinates(comm, x, shape, engine_comm):
+    """Split as np.array_split, sending each float64 chunk only to its engine leader."""
+    from mpi4py import MPI
+
+    ranks = 1 if engine_comm is None else engine_comm.Get_size()
+    workers = comm.Get_size() // ranks
+    width, extra = divmod(shape[0], workers)
+    worker, member = divmod(comm.Get_rank(), ranks)
+    local = np.empty((width + (worker < extra), *shape[1:]), dtype=np.float64)
+    source = None
+    if x is not None:
+        counts = [0] * comm.Get_size()
+        for i in range(workers):
+            counts[i * ranks] = (width + (i < extra)) * shape[1] * 3
+        source = [x, counts, MPI.DOUBLE]
+    comm.Scatterv(source, [local, 0 if member else local.size, MPI.DOUBLE], root=0)
+    if engine_comm is not None:
+        engine_comm.Bcast(local, root=0)
+    return local
 
 
-def _evaluate_mpi_response(provider, x, engine_comm):
+def _gather_mpi_results(comm, result, error):
+    """Gather serialized task or PES packets and decode only on their leader."""
+    from mpi4py import MPI
+
+    try:
+        packet = pickle.dumps((result, error), protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception as exc:
+        packet = pickle.dumps((None, "Result serialization failed: " + _result_error(exc)))
+    # Use buffer collectives so a large packet is never pickled a second time.
+    root = comm.Get_rank() == 0
+    sizes = np.empty(comm.Get_size(), dtype=np.int64) if root else None
+    comm.Gather(np.int64(len(packet)), sizes, root=0)
+    if root:
+        data = np.empty(sizes.sum(), dtype=np.uint8)
+    comm.Gatherv([packet, MPI.BYTE], [data, sizes, MPI.BYTE] if root else None, root=0)
+    if not root:
+        return None, None
+    values, errors, offset = [], [], 0
+    for size in sizes:
+        try:
+            value, error = pickle.loads(memoryview(data)[offset:offset + size])
+        except Exception as exc:
+            return None, "Result deserialization failed: " + _result_error(exc)
+        if error:
+            errors.append(error)
+        elif value is not None:
+            values.append(value)
+        offset += size
+    return values, "; ".join(errors)
+
+
+def _evaluate_mpi_response(provider, x, comm, engine_comm):
     result, error = _evaluate_response(provider, x)
     # All engine ranks evaluate collectively, but each bead result is returned
     # exactly once. Keep errors from every rank for collective failure handling.
     if engine_comm is not None and engine_comm.Get_rank() != 0:
         result = None
-    return result, error
+    return _gather_mpi_results(comm, result, error)
 
 
 def _mpi_service(comm, engine_comm=None):
@@ -425,17 +520,16 @@ def _mpi_service(comm, engine_comm=None):
         if op == "finish":
             break
         if op == "create":
-            _, key, spec, system = command
+            _, key, packet = command
             error = None
             try:
-                providers[key] = _make_mpi_potential(spec, system, engine_comm)
+                providers[key] = _load_mpi_potential(packet, engine_comm)
             except Exception as exc:
                 error = _result_error(exc)
             comm.gather(error, root=0)
         elif op == "evaluate":
-            x = _scatter_mpi_coordinates(comm, None, engine_comm)
-            response = _evaluate_mpi_response(providers.get(command[1]), x, engine_comm)
-            comm.gather(response, root=0)
+            x = _scatter_mpi_coordinates(comm, None, command[2], engine_comm)
+            _evaluate_mpi_response(providers.get(command[1]), x, comm, engine_comm)
         elif op == "close":
             provider = providers.pop(command[1], None)
             error = None
@@ -574,11 +668,16 @@ def _can_reuse_potential(provider):
     check = getattr(provider, "_task_reuse_allowed", None)
     if callable(check):
         return bool(check())
+    from ..potentials.base import metadata_flag
+
     metadata = getattr(provider, "metadata", {}) or {}
-    capabilities = metadata.get("capabilities", {}) or {}
-    return (metadata.get("reuse_across_tasks", True) is not False
-            and metadata.get("stateful", False) is not True
-            and capabilities.get("stateful", False) is not True)
+    for source in (metadata, metadata.get("capabilities") or {}):
+        if metadata_flag(source, "reuse_across_tasks", True) is not True:
+            return False
+        if any(metadata_flag(source, key, False) is not False
+               for key in ("stateful", "history_dependent", "time_dependent")):
+            return False
+    return True
 
 
 @contextmanager
@@ -591,13 +690,13 @@ def task_potential(spec, system, *, reuse=True):
     and custom dispatch keep working.
     Outside ``run_tasks`` this is an ordinary create/close context manager.
     Stateful plugins can declare ``metadata['reuse_across_tasks']=False``;
-    callers can opt out with ``reuse=False``.
+    callers can opt out with ``reuse=False`` or ``parallel.reuse_potentials=False``.
     """
     if not isinstance(reuse, (bool, np.bool_)):
         raise ValueError("reuse_potentials must be a boolean")
     context = _current_context()
     key = None
-    if reuse and context is not None and isinstance(spec, dict):
+    if reuse and context is not None and context.plan.reuse_potentials and isinstance(spec, dict):
         try:
             key = (_potential_cache_token(spec), _potential_cache_token(system))
         except TypeError:
@@ -817,7 +916,42 @@ def _dynamic_worker(function, tasks, plan, slot, group, control, engine_comm=Non
             control.send(packet, dest=0, tag=_RESULT_TAG)
 
 
-def _mpi_run(function, tasks, plan):
+def _mpi_inputs(world, tasks, config):
+    """Agree on the collective schedule before any rank enters a split."""
+    try:
+        plan = execution_plan(config)
+        tasks = list(tasks)
+        layout = (plan.mode, plan.scheduling, plan.coordinator_ranks, plan.trajectory_groups,
+                  plan.bead_workers, plan.pes_ranks, plan.trajectory_batch_size, plan.reuse_potentials)
+        request = (layout, len(tasks), None)
+    except Exception as exc:
+        request = (None, None, _result_error(exc))
+    requests = world.allgather(request)
+    for rank, (_, _, error) in enumerate(requests):
+        if error:
+            raise ValueError(f"MPI task setup failed on rank {rank}: {error}")
+    if len({layout for layout, _, _ in requests}) != 1:
+        raise ValueError("Every MPI rank must supply the same execution topology")
+    if len({count for _, count, _ in requests}) != 1:
+        raise ValueError("Every MPI rank must supply the same task count")
+    return tasks, plan
+
+
+def _mpi_static_results(world, results, count, error):
+    chunks, error = _gather_mpi_results(world, None if error else results, error)
+    error = world.bcast(error, root=0)
+    if error:
+        raise RuntimeError("MPI task failed: " + error)
+    if chunks is None:
+        return None
+    ordered = [None] * count
+    for chunk in chunks:
+        for index, value in chunk:
+            ordered[index] = value
+    return ordered
+
+
+def _mpi_run(function, tasks, config):
     try:
         from mpi4py import MPI
     except (ImportError, RuntimeError, OSError) as exc:
@@ -825,6 +959,7 @@ def _mpi_run(function, tasks, plan):
             "MPI backend requires the optional mpi4py package and an MPI runtime"
         ) from exc
     world = MPI.COMM_WORLD
+    tasks, plan = _mpi_inputs(world, tasks, config)
     group_size = plan.bead_workers * plan.pes_ranks
     expected = plan.coordinator_ranks + plan.trajectory_groups * group_size
     if world.Get_size() != expected:
@@ -841,23 +976,25 @@ def _mpi_run(function, tasks, plan):
         # CUDA device IDs are local to each node / CUDA_VISIBLE_DEVICES. Global
         # rank arithmetic is wrong when the launcher scatters ranks over nodes.
         local = world.Split_type(MPI.COMM_TYPE_SHARED, key=rank)
-        workers = local.allgather(worker_rank >= 0)
-        device_slot = sum(workers[:local.Get_rank()])
-        expected_local = len(plan.devices) * plan.trajectories_per_gpu
+        mapping = (plan.devices, plan.trajectories_per_gpu) if worker_rank >= 0 else None
+        placements = local.allgather(mapping)
+        device_slot = sum(p is not None for p in placements[:local.Get_rank()])
+        workers = [p for p in placements if p is not None]
         local_error = None
-        local_workers = sum(workers)
-        if local_workers and local_workers != expected_local:
+        expected_local = len(workers[0][0]) * workers[0][1] if workers else 0
+        if len(set(workers)) > 1:
+            local_error = f"MPI GPU node {MPI.Get_processor_name()} has inconsistent worker device mappings"
+        elif len(workers) != expected_local:
             local_error = (
-                f"MPI GPU node {MPI.Get_processor_name()} has {local_workers} worker ranks; "
+                f"MPI GPU node {MPI.Get_processor_name()} has {len(workers)} worker ranks; "
                 f"expected len(devices)*trajectories_per_gpu={expected_local}"
             )
         local.Free()
         placement_errors = world.allgather(local_error)
         if any(placement_errors):
             raise ValueError("; ".join(sorted(set(e for e in placement_errors if e))))
-    task_counts = world.allgather(len(tasks))
-    if len(set(task_counts)) != 1:
-        raise ValueError("Every MPI rank must supply the same task list")
+    if not tasks:
+        return [] if rank == 0 else None
     group = world.Split(group_id, rank)
     engine_comm = None
     if worker_rank >= 0 and plan.pes_ranks > 1:
@@ -887,24 +1024,18 @@ def _mpi_run(function, tasks, plan):
             _mpi_service(group, engine_comm)
         except Exception as exc:
             error = _result_error(exc)
-    all_errors = world.allgather(error)
     if control is not None:
         control.Free()
-        gathered = None
-    else:
-        gathered = world.gather(results if group.Get_rank() == 0 else [], root=0)
     if worker_rank >= 0:
         if engine_comm is not None:
             engine_comm.Free()
         group.Free()
+    if plan.scheduling == "static":
+        return _mpi_static_results(world, results, len(tasks), error)
+    all_errors = world.allgather(error)
     if any(all_errors):
         raise RuntimeError("MPI task failed: " + "; ".join(e for e in all_errors if e))
-    if rank != 0:
-        return None
-    if plan.scheduling == "dynamic":
-        return results
-    flat = [item for sub in gathered for item in sub]
-    return [value for _, value in sorted(flat, key=lambda pair: pair[0])]
+    return results if rank == 0 else None
 
 
 def run_tasks(function, tasks, parallel_config=None):
@@ -915,10 +1046,15 @@ def run_tasks(function, tasks, parallel_config=None):
     MPI dynamic scheduling uses one coordinator and refills complete trajectory
     groups; each group's bead ranks remain attached to that group.
     """
+    if parallel_config is not None and not isinstance(parallel_config, dict):
+        parallel_config = dict(parallel_config)
+    if parallel_config and parallel_config.get("backend") == "mpi":
+        return _mpi_run(function, tasks, parallel_config)
+    return _local_map(function, tasks, execution_plan(parallel_config))
+
+
+def _local_map(function, tasks, plan, pool=None):
     tasks = list(tasks)
-    plan = execution_plan(parallel_config)
-    if plan.backend == "mpi":
-        return _mpi_run(function, tasks, plan)
     world = _optional_world()
     if world is not None and world.Get_size() > 1:
         raise ValueError(
@@ -932,7 +1068,7 @@ def run_tasks(function, tasks, parallel_config=None):
 
         return ordered_process_map(
             function, tasks, max_workers=count,
-            initializer=_process_dynamic_init, initargs=(plan,),
+            initializer=_process_dynamic_init, initargs=(plan,), pool=pool,
         )
     batches = [
         [(i, tasks[i]) for i in range(slot, len(tasks), count)] for slot in range(count)
@@ -947,13 +1083,56 @@ def run_tasks(function, tasks, parallel_config=None):
             slots = [(slot % len(plan.devices)) * plan.trajectories_per_gpu
                      + slot // len(plan.devices) for slot in slots]
         payloads = [(function, batch, plan, slots[slot]) for slot, batch in enumerate(batches)]
-        with ProcessPoolExecutor(
+        manager = nullcontext(pool) if pool is not None else ProcessPoolExecutor(
             max_workers=count, mp_context=mp.get_context("spawn")
-        ) as pool:
-            values = [
-                item for sub in pool.map(_execute_batch, payloads) for item in sub
-            ]
-    return [value for _, value in sorted(values, key=lambda pair: pair[0])]
+        )
+        with manager as workers:
+            ordered = [None] * len(tasks)
+            for batch in workers.map(_execute_batch, payloads):
+                for index, value in batch:
+                    ordered[index] = value
+        return ordered
+    return [value for _, value in values]
+
+
+@dataclass(frozen=True)
+class _PhaseExecutor:
+    dispatch: Callable
+
+    def map(self, function, tasks):
+        # Stage results feed both subsequent tasks and statistical summaries.
+        # Consume an external iterator once and preserve MPI non-root None.
+        results = self.dispatch(function, tasks)
+        return results if results is None or isinstance(results, list) else list(results)
+
+
+@contextmanager
+def stage_executor(parallel, executor=None):
+    """Reuse spawn processes across consecutive CPU stages of one workflow."""
+    if executor is not None:
+        yield executor if isinstance(executor, _PhaseExecutor) else _PhaseExecutor(executor.map)
+        return
+    if parallel.get("backend") == "mpi":
+        yield None
+        return
+    plan = execution_plan(parallel)
+    if plan.mode != "serial" or plan.trajectory_workers == 1:
+        yield None
+        return
+    dynamic = plan.scheduling == "dynamic"
+    try:
+        pool = ProcessPoolExecutor(
+            max_workers=plan.trajectory_workers, mp_context=mp.get_context("spawn"),
+            initializer=_process_dynamic_init if dynamic else None,
+            initargs=(plan,) if dynamic else (),
+        )
+    except (ValueError, OverflowError):
+        # A configured ceiling can exceed the platform pool limit even
+        # when each actual stage fits. Size pools per stage in that case.
+        yield None
+        return
+    with pool:
+        yield _PhaseExecutor(partial(_local_map, plan=plan, pool=pool))
 
 
 class TaskExecutor:

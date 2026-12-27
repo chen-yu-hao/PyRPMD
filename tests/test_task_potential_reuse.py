@@ -86,6 +86,17 @@ def test_opt_out_preserves_task_local_initialization(tmp_path, stateful, reuse):
     assert events == ["open", "close"] * 3
 
 
+@pytest.mark.parametrize("workers,scheduling", [(1, "static"), (2, "static"), (2, "dynamic")])
+def test_plan_disables_provider_reuse_across_tasks(tmp_path, workers, scheduling):
+    log = tmp_path / "per-task.jsonl"
+    jobs = [(_logged_spec(log, per_pid=True), i / 10, True) for i in range(4)]
+    results = run_tasks(_evaluate_job, jobs, {"trajectory_workers": workers,
+                                             "scheduling": scheduling, "reuse_potentials": False})
+    np.testing.assert_allclose([row[1] for row in results], [0, .012, .048, .108])
+    events = _read_events(log, per_pid=True)
+    assert [op for op, pid in events] == ["open", "close"] * len(jobs)
+
+
 def test_bead_workers_honor_actual_plugin_statefulness(tmp_path):
     log = tmp_path / "stateful.jsonl"
     jobs = [(_logged_spec(log, stateful=True, per_pid=True), 0.2, True)] * 2
@@ -240,3 +251,18 @@ def test_dynamic_queue_end_reports_cached_close_failure(tmp_path):
     assert len(control.results) == 2
     assert all(error is None for _, _, error in control.results)
     assert [json.loads(line)[0] for line in log.read_text().splitlines()] == ["open", "close"]
+
+
+@pytest.mark.parametrize("metadata", [
+    {"stateful": np.bool_(True)},
+    {"capabilities": {"stateful": np.bool_(True)}},
+    {"reuse_across_tasks": np.bool_(False)},
+    {"capabilities": {"reuse_across_tasks": False}},
+    {"history_dependent": np.bool_(True)},
+    {"capabilities": {"time_dependent": True}},
+])
+def test_numpy_metadata_can_veto_reuse(metadata):
+    from pyrpmd.parallel.execution import can_reuse_potential
+    provider = HarmonicPotential()
+    provider.metadata = metadata
+    assert not can_reuse_potential(provider)

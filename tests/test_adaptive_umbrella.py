@@ -645,3 +645,27 @@ def test_summary_only_diagnostics_are_computed_before_root_broadcast(tmp_path, m
     assert full["summary"]["adaptive_umbrella"] == sampled["adaptive_umbrella"]
     saved = json.loads((tmp_path / "summary.json").read_text())
     assert saved["adaptive_umbrella"] == sampled["adaptive_umbrella"]
+
+
+def test_pilots_and_production_share_workers_and_keep_independent_seeds(tmp_path, monkeypatch):
+    from pyrpmd.parallel import execution
+    cfg = _config()
+    expected = run_fes(cfg, _system(), tmp_path/"serial", return_data=True)
+    cfg["parallel"] = {"backend": "process", "trajectory_workers": 2}
+    original, pools = execution.ProcessPoolExecutor, []
+
+    def counted(*args, **kwargs):
+        pool = original(*args, **kwargs)
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(execution, "ProcessPoolExecutor", counted)
+    actual = run_fes(cfg, _system(), tmp_path/"process", return_data=True)
+    assert len(pools) == 1
+    plans = [json.loads((tmp_path / mode / "adaptive-plan.json").read_text())
+             for mode in ("serial", "process")]
+    assert plans[0] == plans[1]
+    assert len(plans[0]["rounds"]) > 1
+    for a, b in zip(actual["streams"], expected["streams"], strict=True):
+        for key in ("samples", "last_q", "last_p", "energies"):
+            np.testing.assert_array_equal(a[key], b[key])

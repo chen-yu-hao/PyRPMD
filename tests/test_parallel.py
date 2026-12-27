@@ -180,5 +180,77 @@ class ParallelTests(unittest.TestCase):
                 execution_plan(config)
 
 
+@pytest.mark.parametrize("key", ["workers", "trajectory_groups", "trajectory_workers"])
+def test_worker_aliases_agree_between_direct_and_input_plans(key):
+    from pyrpmd.config.input_runtime import resolve_parallel
+    options = {key: 3}
+    direct = execution_plan(options)
+    resolved = resolve_parallel({"parallel": options}, {})
+    assert direct == execution_plan(resolved)
+    assert direct.backend == "process" and direct.trajectory_groups == direct.trajectory_workers == 3
+
+
+@pytest.mark.parametrize("options", [
+    {"workers": 3, "trajectory_groups": 2},
+    {"trajectory_workers": 2, "workers": 3},
+    {"trajectory_workers": 3, "trajectory_groups": 2},
+    {"workers": True, "trajectory_workers": 1},
+    {"bead_workers": "4"},
+    {"trajectory_groups": None},
+    {"threads_per_rank": 2**31},
+    {"mode": "gpu", "devices": [0, "cuda:00"]},
+    {"mode": "gpu", "devices": 1.5},
+    {"mode": "gpu", "devices": [0, 1], "trajectory_groups": 1},
+])
+def test_bad_parallel_layouts_fail_before_dispatch(options):
+    from pyrpmd.config.input_runtime import resolve_parallel
+    from pyrpmd.input import InputError
+    with pytest.raises(ValueError):
+        execution_plan(options)
+    with pytest.raises(InputError):
+        resolve_parallel({"parallel": options}, {})
+
+
+def test_gpu_plan_counts_all_slots_and_preserves_explicit_placement():
+    from pyrpmd.config.input_runtime import resolve_parallel
+    options = {"mode": "gpu", "devices": [1, 3], "trajectories_per_gpu": 2}
+    plan = execution_plan(options)
+    assert plan.trajectory_workers == plan.trajectory_groups == 4
+    assert plan == execution_plan(resolve_parallel({"parallel": options}, {"device": "cuda:5"}))
+    assert execution_plan(resolve_parallel({}, {"device": "cuda:5"})).devices == ("cuda:5",)
+    provider = {"provider": "native", "params": {"device": "cuda:2"}}
+    gpu = resolve_parallel({"parallel": {"mode": "gpu"}}, provider)
+    assert execution_plan(gpu).devices == ("cuda:2",)
+
+
+def test_workers_override_drops_old_count_aliases():
+    from pyrpmd.input import JobSpec
+    from test_input_cli import small_collision
+    cfg = dict(small_collision(), parallel={"workers": 2, "trajectory_groups": 2})
+    spec = JobSpec.from_mapping(cfg).with_overrides(workers=3)
+    parallel = spec.resolve()[0]["parallel"]
+    assert execution_plan(parallel).trajectory_workers == 3
+    assert "workers" not in parallel
+
+
+@pytest.mark.parametrize("backend", ["gpu", "bead"])
+def test_workers_override_preserves_legacy_pes_backend(backend):
+    from pyrpmd.input import InputError, JobSpec
+    from test_input_cli import small_collision
+
+    cfg = small_collision()
+    cfg["parallel"] = {"backend": backend, "workers": 2, "trajectory_groups": 2}
+    if backend == "gpu":
+        cfg["potential"] = {"provider": "cabi", "library": "libdummy.so"}
+        cfg["parallel"].update(devices=[1, 2], trajectories_per_gpu=2)
+    spec = JobSpec.from_mapping(cfg)
+    plan = execution_plan(spec.with_overrides(workers=4).resolve()[0]["parallel"])
+    assert (plan.backend, plan.mode, plan.trajectory_workers) == ("process", backend, 4)
+    if backend == "gpu":
+        assert plan.devices == ("cuda:1", "cuda:2")
+        with pytest.raises(InputError, match="trajectories_per_gpu"):
+            spec.with_overrides(workers=3).resolve()
+
+
 if __name__ == "__main__":
     unittest.main()

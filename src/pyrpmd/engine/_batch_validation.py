@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from ..potentials.base import batch_veto, metadata_flag
 from ..potentials.contraction import DifferencePotential, SplitPotential
 
 
@@ -21,12 +22,7 @@ def validate_batch_potential(potential):
     capabilities = metadata.get("capabilities", {}) or {}
     if not isinstance(capabilities, dict):
         raise ValueError("batched PES capabilities must be a mapping")
-    if (metadata.get("trajectory_batch_safe") is False
-            or metadata.get("batch_independent") is False
-            or metadata.get("ring_polymer_coupled") is True
-            or metadata.get("coupled_frames") is True
-            or metadata.get("stateful") is True
-            or capabilities.get("stateful") is True):
+    if batch_veto(metadata):
         raise ValueError("cross-trajectory batching requires independent, stateless PES frames")
 
     # Recurse through adapters before accepting an outer declaration: a Python
@@ -41,23 +37,15 @@ def validate_batch_potential(potential):
         seen.add(id(transparent))
         transparent = transparent.obj
         inner = getattr(transparent, "metadata", {}) or {}
-        if isinstance(inner, dict) and any(
-            inner.get(key) is value for key, value in (
-                ("trajectory_batch_safe", False), ("batch_independent", False),
-                ("ring_polymer_coupled", True), ("coupled_frames", True), ("stateful", True),
-            )
-        ):
-            raise ValueError("Python PES wraps a coupled/stateful provider")
-        inner_capabilities = inner.get("capabilities", {}) if isinstance(inner, dict) else {}
-        if isinstance(inner_capabilities, dict) and inner_capabilities.get("stateful") is True:
+        if not isinstance(inner, dict) or batch_veto(inner):
             raise ValueError("Python PES wraps a coupled/stateful provider")
     # An outer ASE adapter declaration must not hide a calculator's veto,
     # including a capability changed after construction.
     from ..potentials.optional import ASEPotential
     if isinstance(transparent, ASEPotential):
         transparent._check_trajectory_batch_contract()
-    if (metadata.get("trajectory_batch_safe") is True
-            or metadata.get("batch_independent") is True):
+    if (metadata_flag(metadata, "trajectory_batch_safe") is True
+            or metadata_flag(metadata, "batch_independent") is True):
         return
 
     from ..potentials.builtin import HarmonicPotential
@@ -69,7 +57,7 @@ def validate_batch_potential(potential):
     if (type(potential) is CABIPotential
             and "evaluate" not in potential.__dict__
             and CABIPotential.evaluate is CABI_EVALUATE
-            and capabilities.get("stateful") is False):
+            and metadata_flag(capabilities, "stateful") is False):
         return
     if (type(potential) is PythonPotential
             and "evaluate" not in potential.__dict__

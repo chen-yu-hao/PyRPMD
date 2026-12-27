@@ -74,6 +74,22 @@ def test_worker_pool_session_serial_and_spawn():
     assert events == [("init", "ok"), ("cleanup", "ok")]
 
 
+def test_serial_cleanup_runs_once_after_partial_initialization():
+    events = []
+
+    def initialize():
+        events.append("init")
+        raise ValueError("partial initialization")
+
+    session = WorkerPoolSession(1, allow_serial=True, initializer=initialize,
+                                serial_cleanup=lambda: events.append("cleanup"))
+    with pytest.raises(ValueError, match="partial initialization"):
+        with session:
+            pytest.fail("failed initialization must not enter the session")
+    session.close()
+    assert events == ["init", "cleanup"]
+
+
 def test_root_call_preserves_structured_exception_and_message():
     def fail_input():
         raise InputError("bad temperature")

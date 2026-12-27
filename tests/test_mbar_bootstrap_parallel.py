@@ -212,6 +212,20 @@ class MBARBootstrapParallelTests(unittest.TestCase):
         )
         self.assertEqual(mpi["bootstrap_workers"], 1)
         self.assertEqual(mpi["bootstrap_workers_source"], "default")
+        self.assertEqual(mpi["bootstrap_total_cores"], 1)
+
+    def test_mpi_bootstrap_shares_only_the_root_rank_thread_budget(self):
+        settings = rate_pmf_options({
+            "rate": {"pmf_method": "mbar"},
+            "analysis": {"bootstrap": 4, "bootstrap_workers": 4},
+            "parallel": {"backend": "mpi", "trajectory_groups": 16, "threads_per_rank": 2},
+        })
+        self.assertEqual(settings["bootstrap_total_cores"], 2)
+        requested = {k: settings[k] for k in ("bootstrap_workers", "bootstrap_total_cores")}
+        result = mbar_rate_pmf(self.samples, **requested, **self.options)
+        self.assertEqual(result["bootstrap"]["workers_requested"], 4)
+        self.assertLessEqual(result["bootstrap"]["workers"], 2)
+        self.assertEqual(result["bootstrap"]["attempted"], 4)
 
     def test_worker_count_is_truncated_by_bootstrap_draws(self):
         with patch.object(

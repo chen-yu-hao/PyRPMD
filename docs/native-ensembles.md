@@ -298,6 +298,11 @@ rejected; changing the seed for a restart is allowed because saved RNG state is
 restored. The C++ RNG and Gaussian cache have a different sequence from the old
 NumPy path. Bitwise restart is tested within the same standard-library/backend;
 RNG ABI fingerprints reject incompatible C++ standard-library implementations.
+For `P >= 32` with `P = r * 2^k` and `r` in {3, 5, 7}, the mixed-radix FFT
+changes the reduction order. `NativeEnsemble` includes the transform version in
+its checkpoint fingerprint for these rings. Finish an existing trajectory on
+its original build or start a fresh run on the new build. Other bead counts
+retain their previous fingerprints.
 Python signals are handled after a native block returns, so choose checkpoint
 block lengths with interruption latency in mind. There are no Python checkpoints
 inside one continuous C++ block.
@@ -430,12 +435,16 @@ Set `Dynamics(..., threads=n)` or `NativeEnsemble(..., threads=n)` explicitly;
 both default to one thread, even when `OMP_NUM_THREADS` is unset or larger.
 The native input schema also accepts `threads`. Composed thermal operators
 inherit `Dynamics`' thread count, including the Python propagation loop.
-Workflow paths using `Dynamics` inherit `parallel.threads_per_rank`; the native
-PIMD workflow retains its existing one-thread-per-trajectory restriction.
+Workflow paths using `Dynamics` and the [native PIMD and diffusion
+workflows](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/native-pimd-workflow.md#potentials-and-parallel-execution) inherit
+`parallel.threads_per_rank` for each trajectory.
 Requesting more than one thread requires an OpenMP build. Thread counts are
 execution settings and do not change physics fingerprints or checkpoints.
-Large arrays use static
-OpenMP loops with per-thread FFT/GLE scratch; small systems stay serial.
+Large arrays use per-thread FFT/GLE scratch. In the fused radix-2 PILE-L
+and TRPMD path with the default generator, one thread draws noise in the
+original order while other threads transform independent coordinate tiles.
+A barrier precedes the statically scheduled mode updates and inverse
+transforms. Small systems stay serial.
 Legacy energy and kinetic reductions retain their serial order. Large
 `philox-v1` observations sum each bead independently, then sum beads in order;
 its SVR reductions use fixed 2048-element blocks and sum block totals in

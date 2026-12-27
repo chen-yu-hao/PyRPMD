@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..potentials.base import can_batch_independent_frames as _can_batch_independent_frames
+
 
 def _potential_values(provider, q):
     from ..potentials import as_potential
@@ -18,35 +20,6 @@ def _potential_values(provider, q):
     # providers may overwrite their force buffers when evaluating the next
     # finite-difference displacement.
     return float(r.energy[0]), np.array(r.forces[0], dtype=float, copy=True)
-
-
-def _can_batch_independent_frames(potential):
-    """Return True when stacking arbitrary independent frames into one evaluate() call is safe."""
-    from collections.abc import Mapping
-
-    meta = getattr(potential, "metadata", None)
-    if isinstance(meta, Mapping):
-        caps = meta.get("capabilities", {})
-        caps = caps if isinstance(caps, Mapping) else {}
-        if (
-            meta.get("batch_independent") is False
-            or meta.get("trajectory_batch_safe") is False
-            or any(
-                src.get(key) is True
-                for src in (meta, caps)
-                for key in (
-                    "stateful",
-                    "history_dependent",
-                    "time_dependent",
-                    "coupled_frames",
-                    "ring_polymer_coupled",
-                )
-            )
-        ):
-            return False
-    if getattr(potential, "batched", None) is False or getattr(potential, "_resolved_batched", None) is False:
-        return False
-    return True
 
 
 def _potential_batch(provider, coords):

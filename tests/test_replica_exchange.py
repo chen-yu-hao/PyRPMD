@@ -227,6 +227,20 @@ def test_serial_and_two_process_ladders_match(tmp_path):
     assert_same_checkpoints(tmp_path / "serial", tmp_path / "parallel")
 
 
+@pytest.mark.parametrize("reuse,workers", [(True, 2), (False, 1)])
+def test_single_ladder_reports_window_execution_and_replay(tmp_path, reuse, workers):
+    cfg = config()
+    cfg["sampling"]["replicas"] = 1
+    cfg["parallel"] = {"trajectory_workers": 2, "reuse_potentials": reuse}
+    exchange = run_fes(cfg, system(), tmp_path)["replica_exchange"]
+    assert exchange["window_workers"] == workers
+    assert ("process pool" in exchange["parallelism"]) == (workers > 1)
+    for replay in (run_fes, reanalyze_fes):
+        saved = replay(cfg, system(), tmp_path)["replica_exchange"]
+        assert saved["window_workers"] == 0
+        assert "checkpoint" in saved["parallelism"]
+
+
 def test_mapping_configs_keep_existing_checkpoint_identity():
     cfg, sys = config(), system()
     canonical = checkpoint_cv_config(cfg)

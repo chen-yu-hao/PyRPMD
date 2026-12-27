@@ -139,7 +139,7 @@ class _HistoryFSAL:
             self.fused_sampler = (
                 dynamics.loop_backend == "auto"
                 and hasattr(self.kernel._native, "sample_free")
-                and (P <= 8 or P & (P - 1) == 0)
+                and self.kernel._supports_native_sampling_size
             )
             if self.fused_sampler:
                 self.decay, self.amplitude, self.scale, self.fixed_mask = dynamics._pile_coefficients(

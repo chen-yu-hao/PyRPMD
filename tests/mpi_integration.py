@@ -10,7 +10,8 @@ from unittest.mock import patch
 
 import numpy as np
 
-from pyrpmd.parallel import make_task_potential, task_potential, root_call, run_tasks
+from pyrpmd.parallel import TaskExecutor, make_task_potential, task_potential, root_call, run_tasks
+from pyrpmd.potentials import PESResult
 from pyrpmd.workflows.drpmd import KB, run_drpmd
 
 PARALLEL = {
@@ -100,7 +101,114 @@ def config():
     }
 
 
+def _fail_on_load(rank):
+    from mpi4py import MPI
+
+    if MPI.COMM_WORLD.Get_rank() == rank:
+        raise ValueError("injected decode failure")
+    return 0
+
+
+class _BadResult:
+    def __init__(self, rank=0):
+        self.rank = rank
+
+    def __reduce__(self):
+        return _fail_on_load, (self.rank,)
+
+
+def check_collective_failures():
+    from mpi4py import MPI
+
+    rank = MPI.COMM_WORLD.Get_rank()
+    executor = TaskExecutor(PARALLEL)
+
+    def check(action, message):
+        try:
+            action()
+        except (RuntimeError, ValueError) as exc:
+            error = str(exc)
+        else:
+            error = ""
+        errors = MPI.COMM_WORLD.allgather(error)
+        assert len(set(errors)) == 1 and message in error, errors
+
+    # Rank 2 leads group 1. Rank 1 services bead requests for group 0.
+    class BrokenMessage(RuntimeError):
+        def __str__(self):
+            raise ValueError("formatting failed")
+
+    def bad_error(i):
+        if i:
+            raise BrokenMessage()
+
+    check(lambda: executor.map(bad_error, [0, 1]), "BrokenMessage")
+    check(lambda: root_call(bad_error, 1), "BrokenMessage")
+
+    class Provider:
+        def evaluate(self, q):
+            result = PESResult(np.zeros(len(q)), -2.0 * q)
+            if rank == 1:
+                result.local = self.extra
+            return result
+
+    for bad, message in ((lambda: None, "serialization failed"), (_BadResult(), "injected decode failure")):
+        check(lambda bad=bad: executor.map(lambda i: bad if i else i, [0, 1]), message)
+        check(lambda bad=bad: root_call(lambda: bad), message)
+        provider = Provider()
+        provider.extra = bad
+        with patch("pyrpmd.potentials.make_potential", return_value=provider):
+            check(lambda: executor.map(evaluate_task, [0]), message)
+
+    check(lambda: executor.map(lambda _: make_task_potential({"provider": "free"}, _BadResult(1)), [0]),
+          "injected decode failure")
+
+    for other in ({"trajectory_groups": 1}, {"trajectory_groups": 0}, {"reuse_potentials": False},
+                  {"trajectory_groups": 3, "bead_workers": 1, "scheduling": "dynamic"}):
+        plan = dict(PARALLEL, **other) if rank == 1 else PARALLEL
+        plan = dict(plan, trajectory_workers=plan["trajectory_groups"])
+        check(lambda plan=plan: run_tasks(abs, [], plan), "MPI")
+
+    gpu = {"backend": "mpi", "mode": "gpu", "trajectory_groups": 4,
+           "devices": [1, 0] if rank == 1 else [0, 1], "trajectories_per_gpu": 2}
+    check(lambda: run_tasks(abs, [], gpu), "MPI GPU")
+
+    def broken_tasks():
+        if rank == 2:
+            raise ValueError("injected generator failure")
+        yield 1
+
+    check(lambda: executor.map(abs, broken_tasks()), "injected generator failure")
+    check(lambda: executor.map(abs, [1] if rank else []), "same task")
+    assert executor.map(abs, []) == ([] if rank == 0 else None)
+    assert executor.map(abs, [-2, -3, -1]) == ([2, 3, 1] if rank == 0 else None)
+
+
+def check_private_engine_beads():
+    """Two bead workers with two communicating ranks apiece, no LAMMPS dependency."""
+    class Engine:
+        def __init__(self, spec, system):
+            self.comm = spec["params"]["communicator"]
+
+        def evaluate(self, q):
+            assert len(q) > 0
+            np.testing.assert_array_equal(q, self.comm.bcast(q, root=0))
+            return PESResult(q[:, 0, 0].copy(), -q)
+
+    def run(count):
+        x = np.arange(count * 6, dtype=float).reshape(count, 2, 3)
+        with task_potential({"provider": "lammps"}, SYSTEM) as potential:
+            result = potential.evaluate(x)
+            np.testing.assert_array_equal(result.energy, x[:, 0, 0])
+            np.testing.assert_array_equal(result.forces, -x)
+
+    with patch("pyrpmd.potentials.make_potential", side_effect=Engine):
+        run_tasks(run, [1, 5, 2], {"backend": "mpi", "bead_workers": 2, "pes_ranks": 2})
+
+
 def main():
+    check_collective_failures()
+    check_private_engine_beads()
     try:
         run_tasks(evaluate_task, [0.0], {"backend": "serial"})
     except ValueError as exc:

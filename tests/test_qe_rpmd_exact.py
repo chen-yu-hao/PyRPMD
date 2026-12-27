@@ -9,11 +9,13 @@ to make the comparison agree.
 
 import numpy as np
 import pytest
+from scipy.integrate import trapezoid
 
 from pyrpmd.analysis.dvr_heom import DVRSystemHEOM
 from pyrpmd.analysis.heom import SpinBosonHEOM
 from pyrpmd.analysis.spectral_density import (
     analyze_kubo_tcf,
+    correlation_from_spectral_density,
     fit_exponential_correlation,
     harmonic_bath_kubo_tcf,
     spectral_density_from_kubo,
@@ -100,6 +102,52 @@ def test_drude_harmonic_kubo_pipeline_recovers_input_spectral_density():
     target = 2.0 * lam * gamma * omega / (omega**2 + gamma**2)
     relative = np.abs(recovered - target) / target
     assert float(np.max(relative)) < 1.0e-2
+
+
+@pytest.mark.parametrize("window", [None, "hann", "blackman"])
+def test_kubo_grid_transforms_match_direct_trapezoids(window):
+    beta = 1.7
+    time = np.linspace(0.0, 12.0, 257)
+    kubo = np.exp(-0.4 * time) * np.cos(1.3 * time)
+    if window is None:
+        frequencies = np.linspace(0.02, 8.0, 303)
+        weight = 1.0
+    else:
+        frequencies = None
+        weight = (np.hanning if window == "hann" else np.blackman)(time.size)
+    omega, density = spectral_density_from_kubo(time, kubo, beta, frequencies, window=window)
+    if frequencies is None:
+        frequencies = np.linspace(0.0, np.pi / np.min(np.diff(time)), 4 * (time.size - 1) + 1)
+        assert density[0] == 0.0
+    np.testing.assert_array_equal(omega, frequencies)
+    phase = np.outer(time, omega)
+    expected = beta * omega * trapezoid((kubo * weight)[:, None] * np.cos(phase), time, axis=0)
+    np.testing.assert_allclose(density, expected, rtol=2e-12, atol=2e-12)
+
+    coth = np.zeros_like(omega)
+    coth[omega > 0] = 1.0 / np.tanh(0.5 * beta * omega[omega > 0])
+    expected_c = trapezoid(density * (coth * np.cos(phase) - 1j * np.sin(phase)), omega, axis=1) / np.pi
+    actual_c = correlation_from_spectral_density(omega, density, beta, time)
+    assert actual_c[0].imag == 0.0
+    np.testing.assert_allclose(actual_c, expected_c, rtol=2e-12, atol=2e-12)
+
+
+@pytest.mark.parametrize("grid", ["time", "frequency", "large_phase", "single"])
+def test_kubo_preserves_arbitrary_quadrature_nodes(grid):
+    time = np.linspace(0.0, 12.0, 257)
+    omega = np.linspace(0.02, 8.0, 303)
+    if grid == "time":
+        time[123] += 1e-6
+    elif grid == "frequency":
+        omega[123] += 1e-6
+    elif grid == "large_phase":
+        omega = np.linspace(1e12, 1e12 + 8.0, omega.size)
+    else:
+        omega = omega[:1]
+    kubo = np.cos(1.3 * time)
+    _, density = spectral_density_from_kubo(time, kubo, 2.0, omega, window=None, positive=True)
+    expected = 2.0 * omega * trapezoid(kubo * np.cos(np.outer(omega, time)), time, axis=1)
+    np.testing.assert_array_equal(density, np.maximum(expected, 0.0))
 
 
 def test_harmonic_mode_kubo_fixture_matches_analytic_mode_sum():

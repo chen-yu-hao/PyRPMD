@@ -87,7 +87,7 @@ one-process/one-active-trajectory model described here.
 The local dynamic mode currently supports `mode="serial"`, `bead_workers=1`
 and `coordinator_ranks=0`. Local GPU placement and nested bead-worker pools retain
 the static path; incompatible dynamic requests fail explicitly. MPI dynamic
-scheduling still requires one coordinator and `world_size=1+G*B`, as described in
+scheduling still requires one coordinator and `world_size=1+G*B*R`, as described in
 [parallel execution](parallel.md).
 
 A task, serialization or worker initialization error stops new dispatch once
@@ -99,9 +99,10 @@ from a hung PES, process/node crash or broken filesystem.
 Dynamic scheduling reduces static assignment imbalance but cannot split the
 last single long trajectory. Sampling can still have a slow parent chain.
 Per-collision task setup, PES construction and checkpoint I/O may dominate a
-very cheap trajectory; this patch does not promise a speedup for every PES and
-does not add provider reuse to collision workers that did not already lease
-providers. Benchmark representative collision durations on the target machine.
+very cheap trajectory. For an eligible CPU provider, the parent confirms
+independent frames before the worker can reuse its PES across queued
+collisions. State-dependent providers and opt-outs retain per-task lifetimes.
+Benchmark representative collision durations on the target machine.
 
 ## Tests
 

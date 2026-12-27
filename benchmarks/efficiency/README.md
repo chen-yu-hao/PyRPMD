@@ -155,3 +155,30 @@ manifest 包含：
 二进制替换。工作区可以包含尚未提交的候选修改；因此只记录 git commit 不够，
 实际源码和扩展指纹才是本次测量对象的身份。请把整个输出目录与对应源码
 一起保留，不能只截取一个加速比。
+
+## 多阶段工作流的进程池对照
+
+`parallel_workflows.py` 在新临时目录运行 2 进程的自适应伞形采样示例，以及
+4 进程动态调度的 BKMP2 dRPMD（16 珠、2 条母链、96 条碰撞、200 fs 上限）。
+计时包含创建和关闭进程池、传播、检查点与分析。解释器启动、输入解析、
+结果比对和清理临时目录不计时。两个 checkout 都需要已构建的原生扩展，
+`BASE`、`NEW` 和 `LIB` 分别是基线目录、候选目录和同一 BKMP2 库的绝对路径。
+
+以下 Linux 示例在两个版本间交替顺序。根据当前分配调整 `taskset`，
+两边应使用同一组物理核和同一临时文件系统。
+
+```bash
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 MKL_NUM_THREADS=1
+for i in 1 2 3 4 5; do
+  roots=("$BASE" "$NEW")
+  if (( i % 2 == 0 )); then roots=("$NEW" "$BASE"); fi
+  for root in "${roots[@]}"; do
+    (cd "$root" && PYTHONPATH=src:. taskset -c 0-3 python \
+      "$NEW/benchmarks/efficiency/parallel_workflows.py" --library "$LIB")
+  done
+done
+```
+
+先检查 `pes_sha256`、各算例的 `digest` 与工作量一致，再比较各自耗时中位数。
+摘要覆盖试采样与生产记录、随机流、自由能、发射态、轨迹、分类判断和母链状态。
+此处的比值表示同资源下的实现收益。测量并行效率还需相同工作量的单进程对照。

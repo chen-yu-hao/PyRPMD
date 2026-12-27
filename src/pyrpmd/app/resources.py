@@ -128,29 +128,95 @@ def _native_gpu(devices):
     }
 
 
+def _parallel_capacity(config, plan):
+    """First-round bounds for a fresh run, before convergence or resume filters."""
+    slots, batch = plan.trajectory_workers, plan.trajectory_batch_size
+    stages, warnings = {}, []
+
+    def stage(name, count, size=1):
+        tasks = (count + size - 1) // size
+        stages[name] = {"tasks": tasks, "max_concurrent": min(tasks, slots)}
+
+    task, sampling = config.get("task"), config.get("sampling", {})
+    if sampling.get("engine") != "torch":
+        if (task in ("pimd", "diffusion") and "replicas" in sampling
+                and "path_integral" not in config and not config.get("tempering")):
+            stage("replicas", sampling["replicas"], batch)
+        elif task in ("rate", "surface_rate", "site_rate"):
+            from ..workflows.rate_options import recrossing_counts, recrossing_spec
+            options = recrossing_counts(config)
+            parents = options["parent_replicas"]
+            pairs = parents * options["parent_samples"] * options["child_pairs"]
+            from ..core.validation import checked_integer
+            pair_batch = checked_integer(recrossing_spec(config).get("child_batch_pairs", 1),
+                                         "recrossing.child_batch_pairs")
+            stage("recrossing_parents", parents, batch if task == "site_rate" else 1)
+            stage("recrossing_children", pairs, max(batch, pair_batch) if task == "site_rate" else pair_batch)
+        elif task == "drpmd" and "trajectories" in config.get("collision", {}):
+            from ..workflows.drpmd import can_defer_static_collisions, resolve_parent_count
+            parents = resolve_parent_count(config)
+            trajectories = config["collision"]["trajectories"]
+            split = plan.scheduling == "dynamic" or batch > 1
+            if config.get("initial_ensemble"):
+                stage("selected_states", trajectories if split else parents, batch)
+            else:
+                stage("thermal_parents", parents, batch)
+                if split or can_defer_static_collisions(config, plan, parents):
+                    stage("independent_collisions", trajectories, batch)
+                    if not split:
+                        stages["independent_collisions"]["requires_independent_pes"] = True
+    for name, info in stages.items():
+        if info["tasks"] < slots:
+            warnings.append(f"{name} can occupy at most {info['tasks']} of {slots} trajectory slots.")
+    if plan.bead_workers > config.get("beads", plan.bead_workers):
+        warnings.append("bead_workers exceeds the number of beads in a single ring.")
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cpus = os.cpu_count()
+    if plan.backend != "mpi" and cpus and slots * max(plan.threads, plan.bead_workers) > cpus:
+        warnings.append("At full occupancy, the local layout exceeds the CPU affinity budget.")
+    return {"trajectory_slots": slots, "visible_logical_cpus": cpus,
+            "stages": stages, "warnings": warnings}
+
+
+def openmp_report(config, threads):
+    engine = config.get("sampling", {}).get("engine")
+    module = "pyrpmd._thermal" if engine == "native" else "pyrpmd._native"
+    native = config.get("native", config.get("dynamics", {}).get("native", True))
+    try:
+        available = native is not False and importlib.import_module(module).has_openmp()
+    except (ImportError, OSError, AttributeError):
+        available = False
+    return {"available": available, "module": module, "threads": threads,
+            "hint": "Enable native dynamics with OpenMP or use parallel.threads_per_rank=1."}
+
+
 def resource_report(config):
     """Check selected resources without constructing a potential or launching MPI."""
     from ..parallel import execution_plan
 
     checks = {}
     parallel = config.get("parallel", {})
-    if parallel.get("backend") == "mpi":
-        checks["mpi"] = _mpi(execution_plan(parallel))
+    plan = execution_plan(parallel)
+    if plan.backend == "mpi":
+        checks["mpi"] = _mpi(plan)
     if config.get("task") == "plumed":
         checks["plumed"] = _plumed(config)
     sampling, potential = config.get("sampling", {}), config.get("potential", {})
+    if plan.threads > 1 and sampling.get("engine") != "torch":
+        checks["openmp"] = openmp_report(config, plan.threads)
     provider = potential.get("provider", potential.get("type", ""))
     params = potential.get("params", {}) if isinstance(potential, dict) else {}
     native_gpu = provider in ("cabi", "native") and sampling.get("engine") != "torch" and (
-        parallel.get("mode") == "gpu"
+        plan.mode == "gpu"
         or str(potential.get("device", "")).startswith("cuda")
         or isinstance(params, dict) and str(params.get("device", "")).startswith("cuda")
     )
     default_device = "cuda" if provider == "jaxpip" else "cpu"
     devices = [sampling.get("device", potential.get("device", params.get("device", default_device) if isinstance(params, dict) else default_device))]
-    if parallel.get("mode") == "gpu":
-        devices = [str(value) if str(value).startswith("cuda") else f"cuda:{value}"
-                   for value in parallel.get("devices", [0])]
+    if plan.mode == "gpu":
+        devices = list(plan.devices)
     if provider in ("jaxpip", "jax-dlpack"):
         checks["jax"] = _jax(devices)
     if native_gpu:
@@ -173,12 +239,15 @@ def resource_report(config):
                 provider not in ("jaxpip", "jax-dlpack")
                 and (
                     str(potential.get("device", "")).startswith("cuda")
-                    or parallel.get("mode") == "gpu"
+                    or plan.mode == "gpu"
                 )
             )
         ):
             checks["torch"] = _torch(devices)
-    return {"available": all(item["available"] for item in checks.values()), "checks": checks}
+    report = {"available": all(item["available"] for item in checks.values()), "checks": checks}
+    if max(plan.trajectory_workers, plan.bead_workers, plan.threads, plan.pes_ranks) > 1:
+        report["parallel"] = _parallel_capacity(config, plan)
+    return report
 
 
 def with_resources(result, config):

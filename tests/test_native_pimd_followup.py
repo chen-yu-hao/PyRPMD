@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-pytest.importorskip("pyrpmd._thermal")
+thermal = pytest.importorskip("pyrpmd._thermal")
 from pyrpmd.native_ensemble import NativeEnsemble
 from pyrpmd.input import JobSpec, InputError
 from pyrpmd.runner import run, resume_run
@@ -176,6 +176,49 @@ def test_native_workflow_committed_prefix_recovery(tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(workflow, "make_task_potential", lambda *args: pytest.fail("completed resume evaluated PES"))
         assert resume_run(tmp_path/"resumed")["estimators"] == resumed["estimators"]
+
+
+@pytest.mark.skipif(not thermal.has_openmp(), reason="requires OpenMP")
+@pytest.mark.parametrize("task", ["pimd", "diffusion"])
+def test_native_workflow_resumes_across_thread_counts(tmp_path, monkeypatch, task):
+    c = config()
+    c.update(task=task, beads=32)
+    # Exceed the thermal OpenMP cutoff while keeping the checkpoint small.
+    c["system"] = {"symbols": ["H"] * 24, "geometry": [[.1, .2, .3]] * 24, "geometry_unit": "bohr"}
+    reference = run(c, output=tmp_path/"reference")
+    c["parallel"] = {"threads_per_rank": 2}
+    create, write = thermal.create, workflow.write_json
+    threads = []
+
+    def record_threads(spec, *args):
+        threads.append(spec["threads"])
+        return create(spec, *args)
+
+    def interrupted(path, data):
+        if Path(path).name == "journal.json" and data["blocks"][-1]["end"] == 29:
+            raise OSError("injected journal failure")
+        return write(path, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(thermal, "create", record_threads)
+        patch.setattr(workflow, "write_json", interrupted)
+        with pytest.raises(OSError, match="journal failure"):
+            run(c, output=tmp_path/"resumed")
+    assert threads == ([2, 2] if task == "diffusion" else [2])
+    resumed = resume_run(tmp_path/"resumed", parallel={"threads_per_rank": 1})
+    np.testing.assert_array_equal(read_records(reference["files"]["journals"][0]),
+                                  read_records(resumed["files"]["journals"][0]))
+    with np.load(reference["files"]["checkpoints"][0]) as a, np.load(resumed["files"]["checkpoints"][0]) as b:
+        assert json.loads(str(a["metadata"]))["digest"] == json.loads(str(b["metadata"]))["digest"]
+
+
+def test_native_workflow_cannot_silently_drop_threads(monkeypatch, tmp_path):
+    c = config()
+    c["parallel"] = {"threads_per_rank": 2}
+    monkeypatch.setattr(thermal, "has_openmp", lambda: False)
+    with pytest.raises(RuntimeError, match="OpenMP"):
+        run(c, output=tmp_path/"no-openmp")
+    assert not (tmp_path/"no-openmp").exists()
 
 
 def test_native_workflow_corrupt_record_rejected(tmp_path):

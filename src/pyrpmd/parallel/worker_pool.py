@@ -156,10 +156,10 @@ class WorkerPoolSession:
         stack = ExitStack()
         try:
             if self.allow_serial and self.workers == 1:
-                if self.initializer is not None:
-                    self.initializer(*self.initargs)
                 if self.serial_cleanup is not None:
                     stack.callback(self.serial_cleanup)
+                if self.initializer is not None:
+                    self.initializer(*self.initargs)
             else:
                 ctx = self.mp_context if self.mp_context is not None else mp.get_context("spawn")
                 self._pool = ProcessPoolExecutor(

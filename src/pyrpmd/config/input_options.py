@@ -187,8 +187,6 @@ def rate_pmf_options(config):
     if bootstrap_workers is not None:
         bootstrap_workers_source = "analysis"
     elif parallel_plan.backend == "mpi":
-        # Bootstrap runs on the MPI root. Until trajectory_workers has an
-        # unambiguous per-rank/global meaning, leave the implicit path serial.
         bootstrap_workers = 1
         bootstrap_workers_source = "default"
     else:
@@ -196,9 +194,10 @@ def rate_pmf_options(config):
         bootstrap_workers_source = (
             "parallel" if bootstrap_workers > 1 else "default"
         )
-    bootstrap_total_cores = max(
-        1, parallel_plan.trajectory_workers * parallel_plan.threads
-    )
+    # MPI rate analysis runs on the root rank, without a collective executor.
+    bootstrap_total_cores = parallel_plan.threads
+    if parallel_plan.backend != "mpi":
+        bootstrap_total_cores *= parallel_plan.trajectory_workers
     bins = analysis.get("bins", 100)
     if isinstance(bins, (list, tuple, np.ndarray)):
         if len(bins) != 1:

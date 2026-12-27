@@ -630,6 +630,7 @@ PyMODINIT_FUNC PyInit__thermal() {
 #endif
     if (PyModule_AddStringConstant(m, "rng_abi", abi) < 0
             || PyModule_AddStringConstant(m, "philox_abi", "philox-v1-salmon-sc11") < 0
+            || PyModule_AddIntConstant(m, "MIXED_RADIX_FFT_API", 1) < 0
             || PyModule_AddIntConstant(m, "THERMAL_KERNEL_API", 3) < 0
             || PyModule_AddIntConstant(m, "COMMON_POSITION_OBSERVATIONS_API", 1) < 0
             || PyModule_AddIntConstant(m, "COMPOSABLE_OPERATORS_API", 1) < 0

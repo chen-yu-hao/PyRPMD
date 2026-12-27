@@ -14,6 +14,7 @@ import copy
 from pathlib import Path
 
 from ..config.input import rate_pmf_options, rate_pmf_stage
+from ..parallel.execution import stage_executor
 from ..parallel import root_call, run_tasks
 from .fes import sample_umbrellas
 from .rate_analysis import _aggregate
@@ -87,6 +88,11 @@ def run_rate(config, system, output, executor=None):
         from .auto_rate import run_auto_rate
 
         return run_auto_rate(config, system, output, executor=executor)
+    with stage_executor(config.get("parallel", {}), executor) as stages:
+        return _run_rate(config, system, output, stages, executor)
+
+
+def _run_rate(config, system, output, executor, analysis_executor):
     from ..config.input_subspace import normalize_rate_subspace
     from .rate_subspace import finish_rate
     from . import validate_bond_constraint_workflow
@@ -125,7 +131,7 @@ def run_rate(config, system, output, executor=None):
 
                 worker = {"metadynamics": run_metadynamics, "opes": run_opes}[sampler]
                 sampled = worker(sampling_config, system, directory,
-                                 executor=executor, return_data=True)
+                                 executor=analysis_executor, return_data=True)
                 sampled["rate_surface"] = root_call(FESResult.read, directory)
         except Exception as error:
             failures = root_call(_record_sampling_failure, str(output), str(directory),
@@ -139,7 +145,7 @@ def run_rate(config, system, output, executor=None):
                 ) from error
             raise
     pmf, parent_tasks = root_call(
-        _pmf_and_parent_tasks, sampled, config, system, str(output), options, executor
+        _pmf_and_parent_tasks, sampled, config, system, str(output), options, analysis_executor
     )
 
     def dispatch(function, tasks):

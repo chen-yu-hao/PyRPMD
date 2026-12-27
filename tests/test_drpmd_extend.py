@@ -146,6 +146,21 @@ def test_repeating_budget_is_idempotent_and_ordinary_resume_keeps_extended_resul
     assert resumed["extensions"]["requests"][-1]["status"] == "completed"
 
 
+def test_extension_uses_effective_saved_workers_after_legacy_override(tmp_path):
+    config, system = configuration(tmp_path)
+    directory = tmp_path / "run"
+    run(config, system, directory)
+    path = directory / "input/resolved.json"
+    saved = json.loads(path.read_text())
+    saved["parallel"].update(workers=7, trajectory_workers=1)
+    path.write_text(json.dumps(saved))
+    immutable = frozen_files(directory)
+    with patch.object(extension, "_extend_parent", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        extend_run(directory, max_time=8 * config["dt_au"])
+    assert resume_run(directory)["effective_max_steps"] == 8
+    assert frozen_files(directory) == immutable
+
+
 def test_interrupted_extension_recovers_new_checkpoint_via_ordinary_resume(tmp_path):
     config, system = configuration(tmp_path)
     run(config, system, tmp_path / "run")

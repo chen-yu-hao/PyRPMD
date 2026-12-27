@@ -24,7 +24,7 @@ pytestmark = pytest.mark.skipif(
     getattr(native, "SAMPLING_FREE_API", 0) < 1,
     reason="native free/OU/free API build required",
 )
-BEADS = [1, 2, 3, 5, 8, 16, 31, 32, 64]
+BEADS = [1, 2, 3, 5, 8, 16, 31, 32, 48, 56, 64, 80]
 SCHEMES = ["cayley-bcb", "normal-mode-bab"]
 MASSES = np.array([1.1, 3.7, 12.0])
 BETA, DT = 3.4, 0.017
@@ -171,7 +171,7 @@ def test_auto_sampling_matches_independent_dense_modes_and_noise_order(monkeypat
         if fixed:
             np.testing.assert_array_equal(actual.q[:, 0], np.broadcast_to(FIXED_POSITIONS[0], actual.q[:, 0].shape))
             np.testing.assert_array_equal(actual.p[:, 0], 0.)
-    eligible = beads <= 8 or beads & (beads - 1) == 0
+    eligible = beads <= 8 or beads & (beads - 1) == 0 or beads in (48, 56, 80)
     assert len(calls) == (4 if eligible else 0)
 
 
@@ -340,16 +340,22 @@ def free_energy(state, masses, beta):
     return np.sum(state.p**2 / (2 * masses[None, :, None])) + 0.5 * (len(state.q) / beta)**2 * np.sum(masses[None, :, None] * delta**2)
 
 
-@pytest.mark.parametrize("beads", [32, 64, 128, 256])
+@pytest.mark.parametrize("beads", [32, 37, 64, 128, 160, 192, 256, 320, 384, 640, 768])
 @pytest.mark.parametrize("dt", [0.003, 0.173])
 def test_large_normal_mode_free_map_matches_fft_preserves_energy_and_reverses(beads, dt):
-    compiled = CayleyIntegrator(MASSES, BETA, beads, dt, native="required", scheme="normal-mode-bab")
+    dyn = Dynamics(FreePotential(), MASSES, BETA, beads, dt, native="required", integrator="normal-mode-bab")
+    compiled = dyn.integrator
     fft = CayleyIntegrator(MASSES, BETA, beads, dt, native=False, scheme="normal-mode-bab")
     original, actual, expected = initial(beads), initial(beads), initial(beads)
     energy = free_energy(original, MASSES, BETA)
     for _ in range(40):
         compiled.free_step(actual.q, actual.p)
         fft.free_step(expected.q, expected.p)
+    block = original.copy()
+    result = dyn.propagate_block(block, 40, backend="native")
+    assert result.backend == "native" and result.completed == 40
+    np.testing.assert_array_equal(block.q, actual.q)
+    np.testing.assert_array_equal(block.p, actual.p)
     np.testing.assert_allclose(actual.q, expected.q, rtol=2e-11, atol=2e-11)
     np.testing.assert_allclose(actual.p, expected.p, rtol=3e-11, atol=2e-9)
     assert abs(free_energy(actual, MASSES, BETA) / energy - 1) < 2e-12
@@ -374,6 +380,23 @@ def test_native_sampling_thread_count_does_not_change_draws_or_arithmetic(scheme
     assert single.rng.bit_generator.state == threaded.rng.bit_generator.state
 
 
+@pytest.mark.skipif(not native.has_openmp(), reason="OpenMP build required")
+@pytest.mark.parametrize("scheme", SCHEMES)
+def test_mixed_ring_parallel_sampling_is_bitwise_reproducible(scheme):
+    # 24 coordinates across two native blocks, exceeding the 4096-element cutoff.
+    q, p = np.random.default_rng(42).normal(size=(2, 192, 8, 3))
+    a, b = State(q, p), State(q, p)
+    engines = [Dynamics(HarmonicPotential(.4), np.ones(8), BETA, 192, DT,
+                        native="required", threads=n, seed=123, integrator=scheme)
+               for n in (1, 2)]
+    for engine, state in zip(engines, (a, b)):
+        for _ in range(4):
+            engine.sample_step(state)
+    np.testing.assert_array_equal(a.q, b.q)
+    np.testing.assert_array_equal(a.p, b.p)
+    assert engines[0].rng.bit_generator.state == engines[1].rng.bit_generator.state
+
+
 @pytest.fixture(scope="module")
 def harmonic_cabi(tmp_path_factory):
     compiler = shutil.which("cc") or shutil.which("gcc")
@@ -390,7 +413,7 @@ def harmonic_cabi(tmp_path_factory):
     provider.close()
 
 
-@pytest.mark.parametrize("beads", [32, 64, 256])
+@pytest.mark.parametrize("beads", [32, 64, 96, 256])
 @pytest.mark.parametrize("api", ["propagate", "propagate_block"])
 def test_large_normal_mode_native_blocks_match_fft_and_are_split_invariant(harmonic_cabi, beads, api):
     dyn = Dynamics(harmonic_cabi, [1.7], 8., beads, 0.01, integrator="normal-mode-bab", native="required")

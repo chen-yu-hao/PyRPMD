@@ -13,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 
+from ..parallel.execution import stage_executor
 from ..parallel import root_call, run_tasks
 from ..core.units import parse_quantity
 from .fes import run_fes
@@ -99,6 +100,11 @@ def _pmf_and_parents(sampled, config, system, output, options):
 
 def run_surface_rate(config, system, output, executor=None):
     """Umbrella density -> basin QTST -> constrained parents -> paired flux."""
+    with stage_executor(config.get("parallel", {}), executor) as stages:
+        return _run_surface_rate(config, system, output, stages)
+
+
+def _run_surface_rate(config, system, output, executor):
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "surface_rate")
     from .sampling import validate_andersen_schedule

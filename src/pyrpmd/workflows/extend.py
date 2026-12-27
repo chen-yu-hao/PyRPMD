@@ -19,6 +19,7 @@ import numpy as np
 from .. import __version__
 from ..engine.dynamics import Dynamics, State
 from ..config.input import InputError
+from ..core.execution_plan import saved_parallel_options
 from ..core.io import fingerprint, referenced_files, scoped_sys_path, write_json
 from ..parallel import execution_plan, make_task_potential, root_call, run_tasks
 from ..engine.propagation import loop_options, scientific_config
@@ -128,6 +129,7 @@ def _prepare_extension(directory, max_time):
         # Hash BEFORE changing max_steps. This also rechecks local model/classifier
         # dependencies which enter dRPMD's more specific trajectory identity.
         physics_hash = drpmd._physics_hash(config, system, parent_count)
+    config["parallel"] = saved_parallel_options(config.get("parallel", {}))
     summary_file = path / "results" / "summary.json"
     previous_summary = json.loads(summary_file.read_text()) if summary_file.is_file() else {}
     cached = {record["trajectory_id"]: record for record in previous_summary.get("records", [])}

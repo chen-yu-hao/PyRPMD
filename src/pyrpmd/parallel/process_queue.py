@@ -7,10 +7,11 @@ refilling other workers and large ensembles do not create an unbounded queue.
 """
 
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from contextlib import nullcontext
 import multiprocessing as mp
 
 
-def ordered_process_map(function, tasks, *, max_workers, initializer=None, initargs=()):
+def ordered_process_map(function, tasks, *, max_workers, initializer=None, initargs=(), pool=None):
     """Run importable tasks in a spawn pool, preserving input result order.
 
     Stop submitting when a task, serialization or worker-initialization error is
@@ -27,10 +28,11 @@ def ordered_process_map(function, tasks, *, max_workers, initializer=None, inita
     results = [None] * len(tasks)
     pending = {}
     next_index = 0
-    with ProcessPoolExecutor(
+    manager = nullcontext(pool) if pool is not None else ProcessPoolExecutor(
         max_workers=count, mp_context=mp.get_context("spawn"),
         initializer=initializer, initargs=initargs,
-    ) as pool:
+    )
+    with manager as pool:
         try:
             while next_index < count:
                 pending[pool.submit(function, tasks[next_index])] = next_index

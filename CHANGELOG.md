@@ -5,6 +5,25 @@ not been published as a new wheel release; no release date or DOI is assigned.
 
 ## Unreleased
 
+- Native ring transforms now accelerate bead counts `P >= 32` of the form
+  `3 * 2^k`, `5 * 2^k` and `7 * 2^k`. Finish existing NativeEnsemble runs
+  at those counts with the original build. The new checkpoint fingerprint
+  rejects a change of transform order. Other bead counts retain their
+  fingerprints. The cyclic Cayley solver still operates on complete rings.
+- Native PIMD and diffusion now accept `parallel.threads_per_rank`. Large
+  PILE-L and TRPMD steps overlap ordered Gaussian draws with forward FFTs.
+  Uniform QE–RPMD spectral quadrature uses a zoom FFT with the original
+  trapezoidal weights.
+- Local CPU workflows reuse worker processes across eligible stages.
+  Static thermal dRPMD can distribute saved collisions independently when
+  the PES and classifier permit it. The parent count and RNG streams stay
+  fixed. CPU NRPMD distributes partial batches more evenly.
+- Parallel validation now reports stage capacity, rejects conflicting worker
+  counts, and preserves GPU and bead placement with `--workers`. Resuming
+  older saved inputs honors the effective worker count. MPI propagates
+  serialization and topology errors collectively. Rank-zero rate analysis
+  respects the rank's thread budget.
+
 - Fixed-window gas-phase rate inputs now use `beta*kappa=50` for schema 1
   (including omitted schema versions) and `500` for schema 2 when no spring
   is supplied. For schema 1 runs created with the previous implicit `500`,

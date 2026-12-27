@@ -278,6 +278,18 @@ def test_mbar_extension_matches_continuous_supported_pmf_and_recrossing(tmp_path
                                          "reference": reference}, result)
 
 
+def test_extension_authenticates_original_input_with_stale_saved_workers(saved_run):
+    path = saved_run / "input/resolved.json"
+    saved = read_json(path)
+    saved["parallel"].update(workers=7, trajectory_workers=1)
+    path.write_text(json.dumps(saved))
+    immutable = immutable_original(saved_run)
+    result = extend_run(saved_run, production_steps=LONG)
+    assert result["extensions"]["input_sha256"] == immutable["input/resolved.json"]
+    assert resume_run(saved_run) == result
+    assert immutable_original(saved_run) == immutable
+
+
 def test_same_budget_and_ordinary_resume_leave_scientific_artifacts_unchanged(saved_run):
     result = extend_run(saved_run, production_steps=LONG)
     before = file_hashes(saved_run, include_progress=False)
@@ -649,3 +661,38 @@ def test_corrupt_active_receipt_never_falls_back_to_old_rate(saved_run, tmp_path
         pass
     else:
         assert not any(item["id"].endswith(("-pmf", "-recrossing")) for item in report["_plots"])
+
+
+def test_local_rate_stages_use_one_pool_and_preserve_flux(tmp_path, monkeypatch):
+    from pyrpmd.parallel import execution
+    cfg, system = configuration()
+    cfg["recrossing"]["parent_replicas"] = 2
+    expected = run_resolved(cfg, system, output=tmp_path/"serial")
+    original, pools = execution.ProcessPoolExecutor, []
+
+    def counted(*args, **kwargs):
+        pool = original(*args, **kwargs)
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(execution, "ProcessPoolExecutor", counted)
+    cfg["parallel"] = {"backend": "process", "trajectory_workers": 2}
+    actual = run_resolved(cfg, system, output=tmp_path/"process")
+    assert len(pools) == 1
+    assert actual["parent_configurations"] == expected["parent_configurations"] == 4
+    assert actual["child_trajectories"] == expected["child_trajectories"] == 8
+    with np.load(tmp_path/"serial/recrossing.npz") as a, np.load(tmp_path/"process/recrossing.npz") as b:
+        assert a.files == b.files
+        for key in a.files:
+            np.testing.assert_array_equal(a[key], b[key])
+
+
+def test_one_shot_external_rate_executor_retains_parents_and_children(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    cfg, system = configuration()
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        result = rate.run_rate(cfg, system, tmp_path, executor=executor)
+        assert executor.submit(abs, -1).result() == 1
+    assert result["parent_configurations"] == 2
+    assert result["child_trajectories"] == 4

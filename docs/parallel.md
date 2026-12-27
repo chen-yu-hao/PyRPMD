@@ -11,9 +11,9 @@ parent and child tasks use the same executor.
 | Configuration | Execution | Typical use |
 | --- | --- | --- |
 | `backend="serial"`, `trajectory_workers=1` | Independent tasks run in the calling process | Debugging, lightweight tasks |
-| `trajectory_workers=n > 1`, without MPI | `spawn` starts n trajectory processes with static task assignment | Parallel trajectories, windows or replicas on one host |
+| `trajectory_workers=n > 1`, without MPI | `spawn` starts up to n processes, bounded by the submitted task count | Parallel trajectories, windows or replicas on one host |
 | `mode="bead"`, `bead_workers=B > 1`, without MPI | Each concurrent trajectory owns B persistent PES subprocesses | Expensive or non-reentrant PES implementations |
-| `backend="mpi"` | G trajectory groups, each with B ranks | Multiple ranks on one host or MPI across nodes |
+| `backend="mpi"` | G trajectory groups, each with B bead workers of R ranks | Multiple ranks on one host or MPI across nodes |
 | `mode="gpu"` | Each trajectory process loads its own GPU model and batches all beads in one call | One or several GPUs, with one or more trajectories per GPU |
 
 `parallel.trajectory_batch_size` controls a separate dimension: how many
@@ -48,10 +48,52 @@ bead workers × engine threads. Before launching MPI, settings such as
 potentials, process communication can cost more than evaluation; increasing the
 number of independent trajectories is usually preferable.
 
+## Worker lifetime across stages
+
+Local CPU process runs can keep the same pool across adaptive umbrella rounds
+and production, parent sampling and deferred dRPMD collisions, or sampling
+and recrossing in a rate workflow. The pool closes on return or failure.
+Pilot samples remain separate from production. Task IDs and seeds continue
+to identify the same trajectories. Caller-supplied executors remain owned
+by the caller. MPI, GPU placement and bead subprocesses keep their own
+schedulers. Setting `reuse_potentials=false` disables provider reuse even
+when processes persist.
+
+## Check the available parallel work
+
+Run `pyrpmd validate INPUT` before allocating a large job. For parallel inputs,
+`resources.parallel` reports the number of trajectory slots, visible logical
+CPUs and warnings about affinity or idle slots. Its `stages` entries describe
+upper bounds for a fresh run. They cover replica batches, dRPMD and the first
+recrossing round when applicable. Fixed umbrella stages report
+`planned_tasks` and `max_concurrent` in `propagation_plan` after resolving
+per-window replica counts. Adaptive rounds, resumed tasks and early stopping
+can change the actual workload.
+
+For example, four parent chains with 16 samples each and two child pairs per
+sample provide four independent parent tasks and 128 child pairs. The 16
+samples on each chain advance in order. With 32 workers and one pair per
+task, the parent stage can occupy at most four slots and the child stage
+can occupy all 32. Keep chain counts and sampling budgets fixed when tuning.
+
+`workers`, `trajectory_workers` and `trajectory_groups` denote the same count
+in the general scheduler. Conflicting values are rejected. Local GPU workers
+default to the number of selected devices times `trajectories_per_gpu`.
+An explicit `parallel.devices` takes precedence over a provider's CUDA index.
+Use `threads_per_rank=1` for NumPy-only dynamics. OpenMP kernels can use
+fewer threads than requested for small inputs. Large Cayley batches with
+fewer trajectories than threads can distribute complete Cartesian rings
+within each trajectory among the remaining threads.
+
+For a fixed workload, report speedup as `T1 / Tp` and efficiency as
+`T1 / (p * Tp)`. Count the CPU resources actually allocated, including a
+dedicated coordinator when present. Include process startup and I/O in
+workflow timings. A full queue alone does not establish linear speedup.
+
 ## MPI topology
 
-Static scheduling requires `MPI world size = G × B`, where
-`G = trajectory_groups` and `B = bead_workers`. Each group leader advances the
+Static scheduling requires `MPI world size = G × B × R`, where
+`G = trajectory_groups`, `B = bead_workers` and `R = pes_ranks`. Each group leader advances the
 integrator and trajectory state; the other ranks persistently service bead-PES
 requests. Each force call uses the coordinates submitted for that call, preserves
 bead order and never reuses stale asynchronous forces. Steps synchronize within
@@ -69,9 +111,13 @@ coordinator_ranks = 0
 scheduling = "static"
 ```
 
-This static setup requires eight MPI ranks. `pes_ranks=1` is still the only supported
-value; a nested Q level of MPI inside one PES evaluation is not implemented. Static
-scheduling remains the default.
+This static setup requires eight MPI ranks. Each bead partition normally uses
+one rank. A LAMMPS provider can use `pes_ranks > 1` with a private communicator
+per partition. GPU mode requires `B = R = 1`. Every rank must enter the MPI
+backend with the same scheduling topology and task list in the same order.
+The dispatcher checks topology and task counts before splitting communicators.
+It reports serialization failures collectively. Bead coordinates are scattered
+in frame order as contiguous float64 buffers.
 
 Across nodes, use compatible MPI/mpi4py, Python, PyRPMD and potential libraries on
 every node. Python factories must be importable in every execution process, and data
@@ -85,8 +131,8 @@ actual cluster.
 
 Set `scheduling="dynamic"` to give the next independent task to whichever
 trajectory group finishes first. World rank 0 becomes a dedicated coordinator;
-the remaining ranks form `G` fixed groups of `B` bead ranks. Consequently,
-**world size must be `1 + G × B`**. For example:
+the remaining ranks form `G` fixed groups of `B × R` ranks. Consequently,
+**world size must be `1 + G × B × R`**. For example:
 
 ```toml
 [parallel]
@@ -194,6 +240,14 @@ per GPU, world size is 8, G=8 and B=1 under static scheduling. `[0,1]` names eac
 node's own two devices.
 
 ## Persistent parent chains and restart
+
+When a static CPU run has more trajectory slots than thermal chains, PyRPMD
+can schedule saved collisions separately after sampling. This requires an
+independent, reusable PES, the standard classifier, `mode="serial"` and
+`pes_ranks=1`. The preflight flag `requires_independent_pes` means that
+eligibility still depends on the initialized provider. Stateful providers
+and custom classifiers retain their original per-chain execution. A separate
+collision queue has startup costs that can exceed the gain for short jobs.
 
 dRPMD uses n independent thermal parents. Each parent equilibrates once, then draws
 full q/p every `sampling.interval_steps` from that same persistent chain to assemble

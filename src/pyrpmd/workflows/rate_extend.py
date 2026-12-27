@@ -20,6 +20,7 @@ import tempfile
 import numpy as np
 
 from .. import __version__
+from ..core.execution_plan import saved_parallel_options
 from ..core.io import archive_path_mapping
 from ..config.input import InputError, rate_pmf_options, rate_pmf_stage
 from ..core.io import atomic_replace, file_sha256, scoped_sys_path, write_json
@@ -88,6 +89,7 @@ def _require_uniform_sampling(config):
 def _lock(directory):
     """Reject unsupported plans before creating the extension lock file."""
     config = _json(Path(directory) / "input" / "resolved.json")
+    config["parallel"] = saved_parallel_options(config.get("parallel", {}))
     _require_uniform_sampling(config)
     _extension_options(config)
     return _extension_lock(directory)
@@ -163,7 +165,8 @@ def _prepare_extension(directory, target):
     from ..workflows.run_state import read_identity as _read_identity
 
     path = Path(directory)
-    config = _json(path / "input" / "resolved.json")
+    saved_config = _json(path / "input" / "resolved.json")
+    config = dict(saved_config, parallel=saved_parallel_options(saved_config.get("parallel", {})))
     if config.get("task") != "rate":
         raise InputError("Production-step extension supports only fixed-window gas-phase rate runs")
     _require_uniform_sampling(config)  # Repeat under the acquired run lock.
@@ -172,7 +175,7 @@ def _prepare_extension(directory, target):
         system = _read_identity(config, path)
         if any(system.pbc) or system.fixed_atoms:
             raise InputError("Production-step extension supports only nonperiodic gas-phase rate runs")
-        _authenticate(config, system, path)
+        _authenticate(saved_config, system, path)
         preparation = _json(path / "preparation.json")
         if preparation.get("ready") is not True:
             raise InputError("The saved rate preparation is not ready")

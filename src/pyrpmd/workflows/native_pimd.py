@@ -26,7 +26,7 @@ from ..engine.native_ensemble import (
     NativePeriodicPES,
     ensemble_from_config,
 )
-from ..parallel import make_task_potential, root_call, run_tasks
+from ..parallel import execution_plan, make_task_potential, root_call, run_tasks
 from ..engine.propagation import loop_options
 from .common import _fingerprint, checked_integer
 from .pimd import OBSERVABLE_NAMES as _NAMES
@@ -126,10 +126,9 @@ def resolve_native_pimd(config, system):
         raise ValueError("native PIMD is unbiased; reaction/bias settings are unsupported")
     if task == "diffusion" and mode != "pile-l":
         raise ValueError("native diffusion currently supports only PILE-L equilibration")
-    parallel = config.get("parallel", {})
-    if (parallel.get("mode", "serial") != "serial" or parallel.get("bead_workers", 1) != 1
-            or parallel.get("pes_ranks", 1) != 1 or parallel.get("threads_per_rank", 1) != 1):
-        raise ValueError("native PIMD supports trajectory parallelism only; use one rank/thread per trajectory")
+    plan = execution_plan(config.get("parallel"))
+    if plan.mode != "serial" or plan.bead_workers != 1 or plan.pes_ranks != 1:
+        raise ValueError("native PIMD trajectory parallelism requires serial PES mode and one rank per trajectory")
     dt = float(config["dt_au"])
     if not np.isfinite(dt) or dt <= 0 or float(s.get("dt_au", dt)) != dt:
         raise ValueError("native PIMD sampling and dynamics need the same positive timestep")
@@ -315,7 +314,7 @@ def _engine(config, system, replica, provider, *, thermostat=None):
     spec = dict(positions=system.geometry.tolist(), masses=system.masses.tolist(),
                 beta=config["beta"], beads=config["beads"], timestep=config["dt_au"],
                 integrator=ring_integrator, thermostat=t,
-                barostat=barostat,
+                barostat=barostat, threads=execution_plan(config.get("parallel")).threads,
                 seed=seed, fixed_atoms=list(system.fixed_atoms), pbc=list(map(bool, system.pbc)),
                 potential=potential if isinstance(potential, dict) else {"kind": "free"})
     if thermostat is None and mixed_sampling_method(config) is not None:

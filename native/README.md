@@ -5,8 +5,13 @@ Python buffer API, C++17, and OpenMP on Linux; it does not depend on the NumPy C
 ABI or require pybind11. Build from a checkout with:
 
 ```bash
-python setup.py build_ext --inplace
+python -m pip install -e . --no-deps
 ```
+
+The checkout declares `setuptools>=77` because its PEP 621 license metadata uses
+the PEP 639 form. The command above uses an isolated build environment and works
+even when the active environment has an older setuptools release. With a matching
+setuptools installation, `python setup.py build_ext --inplace` is also supported.
 
 `CC` and `CXX` select compilers. `PYRPMD_NO_NATIVE=1` installs the NumPy reference
 implementation only. `PYRPMD_NO_OPENMP=1` builds the native single-thread kernel.
@@ -33,15 +38,17 @@ in real orthonormal modes. BAOAB uses exact normal-mode half rotations.
 `sample_free` fuses the two half maps and OU, consuming the original NumPy noise
 sequence supplied by Python. Fixed Cartesian rings are skipped exactly, and
 private workspace permits concurrent independent contexts. Auto selects this
-kernel for power-of-two or small (`P<=8`) rings; other sizes retain the NumPy
-sampler. The Python force callbacks and stochastic transaction remain outside
+kernel for small rings (`P<=8`), powers of two and mixed-radix rings described
+below. Other sizes retain the NumPy sampler. The Python force callbacks and stochastic transaction remain outside
 this kernel. See [integrators](../docs/integrators.md) for dispatch and RNG rules.
 
-`ring_fft.h` supplies an immutable radix-2 plan, with a direct-DFT fallback for
-the small odd-ring sampler. Exact normal-mode **deterministic** propagation also
-uses it for power-of-two `P>=32`; small/non-power-of-two deterministic rings
-retain the existing circulant implementation. The default cyclic Cayley solve
-is unchanged. No third-party FFT dependency or NumPy build ABI is introduced.
+`ring_fft.h` uses radix-2 butterflies for powers of two. For `P >= 32` with
+`P = r * 2^k` and `r` in {3, 5, 7}, it first transforms strided groups of
+`r` samples, then combines them with the same butterflies. Other rings use a
+direct DFT. Deterministic exact normal-mode steps use the fast plans at
+`P >= 32` and the circulant sum otherwise. The cyclic Cayley solve is unchanged.
+Both `_native` and `_thermal` advertise `MIXED_RADIX_FFT_API = 1` for builds
+with this implementation.
 
 ## Potential plugin ABI
 

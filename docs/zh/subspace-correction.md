@@ -456,7 +456,7 @@ cpus = 16                 # 默认 "auto"：按上表从 [parallel] 推导；设
 (hybrid-cpu-and-mpi-execution)=
 ### 混合 CPU / OpenMP 与多节点 MPI 执行
 
-有界网格上的子空间 RPMD 求解器默认优先调用 C++17 原生扩展（`backend = "auto"`）。它复制 SciPy 三次 B-样条的节点与系数，在 C++ 中直接计算完全一致的势能与解析梯度；HMC 提议轨迹与成对回穿轨迹全程释放 GIL，无 Python 回调开销。OpenMP 将独立的环聚合物分发到各线程，SIMD 加速正常模更新，自由环演化使用 FFT（非 2 的幂次珠子数使用直接 Fourier 变换）。
+有界网格上的子空间 RPMD 求解器默认优先调用 C++17 原生扩展（`backend = "auto"`）。它复制 SciPy 三次 B-样条的节点与系数，在 C++ 中直接计算完全一致的势能与解析梯度；HMC 提议轨迹与成对回穿轨迹全程释放 GIL，无 Python 回调开销。OpenMP 将独立的环聚合物分发到各线程，SIMD 加速正常模更新，自由环演化对 2 的幂次和满足 `P>=32` 且 `P=r*2^k`（`r` 为 3、5 或 7）的珠子数使用 FFT，其他珠子数使用直接傅里叶变换。
 
 Python 端仍掌管 NumPy 随机数流、随机化蛙跳步数、Metropolis 接受判据、burn-in 步长自适应、walker 统计、热力学积分及成对轨迹 bootstrap。改变线程数不会改变随机数序列或归约顺序。在 Python 中单独调用 `ring_polymer_rate` 时，可传入 `threads=32`，并用 `backend="python"`（参考实现）或 `backend="native"`（强制要求编译内核）切换后端；若模型带有未网格化的 Python 势能回调，`backend="auto"` 会自动回退并记录原因。
 

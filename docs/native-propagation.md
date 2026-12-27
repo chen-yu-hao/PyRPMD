@@ -264,8 +264,9 @@ uses the same BCOCB/BAOAB coefficient cache and per-step NumPy noise order as
 `Dynamics.sample_step`. For an eligible built-in `Dynamics`/`CayleyIntegrator`
 with a native PES, PILE-L or TRPMD noise is drawn in Python and passed to
 `advance_sampling`; the C++ loop executes `kick -> sample_free -> kick` without
-Python callbacks. `P<=8` and power-of-two rings use the native real-mode
-kernel; unsupported rings, custom providers, fragment or bond constraints, and
+Python callbacks. Small rings (`P<=8`), powers of two and the
+[mixed-radix FFT sizes](integrators.md#native-and-python-execution) use the
+native real-mode kernel. Unsupported rings, custom providers, fragment or bond constraints, and
 composed operators use the original one-step Python path. `observe` is a
 binary per-step mask and `cv` uses the existing native centroid descriptors.
 

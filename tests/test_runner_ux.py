@@ -221,6 +221,7 @@ class ResumeParallelTests(unittest.TestCase):
             with self.subTest(overrides=overrides), mock.patch("pyrpmd.runner.run_resolved") as dispatch:
                 resume_run(self.output, parallel=overrides)
                 config = dispatch.call_args.args[0]
+                self.assertEqual(config["parallel"]["backend"], "process")
                 self.assertEqual(config["parallel"]["trajectory_workers"], 2)
                 self.assertEqual(config["parallel"]["trajectory_groups"], 2)
                 self.assertNotIn("workers", config["parallel"])
@@ -231,6 +232,26 @@ class ResumeParallelTests(unittest.TestCase):
                     {key: value for key, value in original.items() if key != "parallel"},
                 )
                 self.assert_saved_files_unchanged()
+
+    def test_stale_saved_workers_alias_is_ignored_only_on_read(self):
+        from pyrpmd.runner import analyze_run
+        from pyrpmd.workflows.fes_dispatch import reanalyze_fes
+
+        path = self.output / "input/resolved.json"
+        config = json.loads(path.read_text())
+        # Older --workers overrides changed trajectory_workers but left workers behind.
+        config["parallel"]["workers"] = 7
+        path.write_text(json.dumps(config))
+        saved = path.read_bytes()
+        for overrides in (None, {"scheduling": "static"}):
+            self.assertEqual(resume_run(self.output, parallel=overrides)["samples"], 10)
+        with mock.patch("pyrpmd.workflows.fes_dispatch.reanalyze_fes", wraps=reanalyze_fes) as analyze:
+            analyze_run(self.output, recompute=True)
+        self.assertNotIn("workers", analyze.call_args.args[0]["parallel"])
+        with self.assertRaisesRegex(InputError, "disagree"):
+            resume_run(self.output, parallel={"workers": 7, "trajectory_workers": 1})
+        self.assertEqual(path.read_bytes(), saved)
+        self.assertEqual((self.output / "manifest.json").read_bytes(), self.saved[Path("manifest.json")])
 
     def test_invalid_overrides_reject_before_dispatch_and_preserve_all_files(self):
         for overrides, message in (

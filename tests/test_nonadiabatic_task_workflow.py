@@ -84,13 +84,41 @@ def test_interruption_resume_retains_full_rng_and_observation_schedule(tmp_path,
             np.testing.assert_array_equal(left[key], right[key], err_msg=key)
 
 
-@pytest.mark.parametrize("method", ["nrpmd", "rpsh"])
-def test_serial_and_process_reproduce_identical_trajectory_streams(tmp_path, method):
+@pytest.mark.parametrize("count,workers,limit", [(17, 16, None), (11, 4, 2), (3, 5, None)])
+def test_nrpmd_cpu_batches_fill_slots_and_balance_static_loads(tmp_path, monkeypatch, count, workers, limit):
+    from pyrpmd.input import JobSpec
+    from pyrpmd.workflows import nonadiabatic
+
+    data = job(parallel={"trajectory_workers": workers})
+    data["ensemble"]["trajectories"] = count
+    config, system = JobSpec.from_mapping(data).resolve()
+    if limit is not None:
+        config["parallel"]["trajectory_batch_size"] = limit
+    groups = []
+
+    def capture(worker, tasks, parallel):
+        assert worker is nonadiabatic._trajectory_batch
+        groups.extend(task[-1] for task in tasks)
+
+    monkeypatch.setattr(nonadiabatic, "run_tasks", capture)
+    monkeypatch.setattr(nonadiabatic, "analyze_nonadiabatic", lambda *args: None)
+    nonadiabatic.run_nonadiabatic(config, system, tmp_path)
+    if limit is None:
+        assert len(groups) == min(count, workers)
+    assert [i for group in groups for i in group] == list(range(count))
+    assert all(0 < len(group) <= (limit or count) for group in groups)
+    loads = [sum(map(len, groups[i::workers])) for i in range(workers)]
+    assert max(loads) - min(loads) <= 1
+
+
+@pytest.mark.parametrize("method,count,workers", [("nrpmd", 3, 2), ("nrpmd", 4, 3), ("rpsh", 3, 2)])
+def test_serial_and_process_reproduce_identical_trajectory_streams(tmp_path, method, count, workers):
     data = job(method)
+    data["ensemble"]["trajectories"] = count
     run(data, output=tmp_path/"serial")
-    data["parallel"] = {"trajectory_workers": 2}
+    data["parallel"] = {"trajectory_workers": workers}
     run(data, output=tmp_path/"process")
-    for index in range(3):
+    for index in range(count):
         relative = f"checkpoints/nonadiabatic_{index:06d}.npz"
         serial, process = arrays(tmp_path/"serial"/relative), arrays(tmp_path/"process"/relative)
         for key in serial:

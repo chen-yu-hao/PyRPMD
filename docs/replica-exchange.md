@@ -29,10 +29,13 @@ An explicit graph is required above 2048 windows. Self-pairs, duplicates,
 out-of-range indices and disconnected graphs are rejected. Graph connectivity
 does not establish distributional overlap.
 
-`sampling.replicas` counts independent complete exchange ensembles. Existing
-process/MPI scheduling distributes these ensembles; windows within each
-ensemble currently propagate sequentially. Bead-parallel potential evaluation
-is reused. No window-level distributed exchange or fixed speedup is claimed.
+`sampling.replicas` counts independent complete exchange ensembles. Process
+and MPI scheduling distribute whole ladders. For a single ladder, a local
+process pool can advance windows between synchronized exchanges when the
+PES is reusable, `parallel.mode="serial"` and the sampler needs no auxiliary
+operator checkpoints. In this case `exchange.json` reports `window_workers`
+for the current call. A value above one gives the pool capacity, one means
+sequential propagation and zero means replay of a completed checkpoint.
 
 ```bash
 pyrpmd validate examples/fes/replica_exchange_2d.inp

@@ -35,6 +35,7 @@ from ..analysis.fes import (
 from ..analysis.mbar_problem import umbrella_problem
 from ..cv.bias import displacement
 from ..parallel import root_call, run_tasks
+from ..parallel.execution import stage_executor
 from ._umbrella_core import _reanalyze_fixed_windows, _sample_fixed_umbrellas, _sample_window, resolve_umbrellas
 from .common import (_fingerprint, checked_integer, write_json, jsonable, _dimension,
                      fingerprint_matches)
@@ -1315,6 +1316,11 @@ def _production_continuation(config, system, frozen, plan, output):
 def sample_adaptive_umbrellas(config, system, output, executor=None, *,
                               floor_production_to_pilot=False):
     """Adapt pilot windows, freeze, then start independent production samples."""
+    with stage_executor(config.get("parallel", {}), executor) as stages:
+        return _sample_stages(config, system, output, stages, floor_production_to_pilot)
+
+
+def _sample_stages(config, system, output, executor, floor_production_to_pilot):
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "adaptive_fes")
     from .sampling import validate_andersen_schedule

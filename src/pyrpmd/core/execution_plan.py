@@ -5,17 +5,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 import numpy as np
 
+from .validation import checked_integer as _int
+
 MAX_TRAJECTORY_BATCH_SIZE = 256
 
 
-def _int(value, name, minimum=1):
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, np.integer))
-        or value < minimum
-    ):
-        raise ValueError(f"{name} must be an integer >= {minimum}")
-    return int(value)
+def _count(config, *names):
+    counts = [_int(config[name], f"parallel.{name}") for name in names if name in config]
+    if len(set(counts)) > 1:
+        raise ValueError(f"{' and '.join(names)} disagree")
+    return counts[0] if counts else None
 
 
 @dataclass(frozen=True)
@@ -35,6 +34,14 @@ class ExecutionPlan:
     trajectory_batch_size: int = 1
 
 
+def saved_parallel_options(parallel):
+    """Older --workers overrides left an unused workers alias in resolved.json."""
+    saved = dict(parallel)
+    if "trajectory_workers" in saved:
+        saved.pop("workers", None)
+    return saved
+
+
 def execution_plan(config=None):
     c = dict(config or {})
     if "reuse_potentials" in c and not isinstance(c["reuse_potentials"], (bool, np.bool_)):
@@ -52,17 +59,16 @@ def execution_plan(config=None):
         raise ValueError(
             "parallel backend must be serial/process/mpi and mode serial/bead/gpu"
         )
-    workers = _int(
-        c.get("trajectory_workers", c.get("trajectory_groups", 1)), "trajectory_workers"
-    )
+    workers = _count(c, "workers", "trajectory_workers", "trajectory_groups")
     beads = _int(c.get("bead_workers", 1), "bead_workers")
     batch_size = _int(c.get("trajectory_batch_size", 1), "trajectory_batch_size")
     if batch_size > MAX_TRAJECTORY_BATCH_SIZE:
         raise ValueError(f"trajectory_batch_size must be <= {MAX_TRAJECTORY_BATCH_SIZE}")
     if batch_size > 1 and beads != 1:
         raise ValueError("trajectory batching requires parallel.bead_workers=1")
-    threads = _int(c.get("threads_per_rank", c.get("threads", 1)), "threads_per_rank")
-    groups = _int(c.get("trajectory_groups", workers), "trajectory_groups")
+    threads = _count(c, "threads_per_rank", "threads") or 1
+    if threads > 2**31 - 1:
+        raise ValueError("threads_per_rank exceeds the OpenMP integer range")
     pes_ranks = _int(c.get("pes_ranks", 1), "pes_ranks")
     if pes_ranks > 1 and (backend != "mpi" or mode == "gpu"):
         raise ValueError(
@@ -86,13 +92,16 @@ def execution_plan(config=None):
     elif coordinators != 0:
         raise ValueError("Static scheduling requires coordinator_ranks=0")
     raw_devices = c.get("devices", c.get("gpus", [0] if mode == "gpu" else []))
-    if isinstance(raw_devices, (str, int)):
+    if isinstance(raw_devices, (str, int, np.integer)):
         raw_devices = [raw_devices]
-    devices = tuple(
-        str(x) if str(x).startswith("cuda:") else f"cuda:{x}" for x in raw_devices
-    )
-    if any(not device[5:].isdigit() for device in devices):
+    if not isinstance(raw_devices, (list, tuple, range, np.ndarray)) or (
+        isinstance(raw_devices, np.ndarray) and raw_devices.ndim != 1
+    ):
+        raise ValueError("GPU devices must be a device ID or an ordered list of IDs")
+    ids = [str(x).removeprefix("cuda:") for x in raw_devices]
+    if any(not (value.isascii() and value.isdigit()) for value in ids):
         raise ValueError("GPU devices must be nonnegative integer IDs or cuda:<ID>")
+    devices = tuple(f"cuda:{int(value)}" for value in ids)
     if len(set(devices)) != len(devices):
         raise ValueError("GPU device list contains duplicates")
     per_gpu = _int(c.get("trajectories_per_gpu", 1), "trajectories_per_gpu")
@@ -104,18 +113,20 @@ def execution_plan(config=None):
                 "GPU batching uses bead_workers=1; frames are batched within each GPU provider"
             )
         expected = len(devices) * per_gpu
-        if "trajectory_workers" in c and workers != expected and backend != "mpi":
+        if workers is not None and workers != expected and backend != "mpi":
             raise ValueError(
                 "trajectory_workers must equal len(devices)*trajectories_per_gpu in GPU mode"
             )
-        if backend != "mpi":
+        if workers is None:
             workers = expected
+    if workers is None:
+        workers = 1
     if backend != "mpi" and workers > 1:
         backend = "process"
     if beads > 1:
         mode = "bead" if mode != "gpu" else mode
     return ExecutionPlan(
-        backend, mode, workers, beads, threads, devices, per_gpu, groups,
+        backend, mode, workers, beads, threads, devices, per_gpu, workers,
         scheduling, coordinators, pes_ranks,
         reuse_potentials=reuse_potentials,
         trajectory_batch_size=batch_size,

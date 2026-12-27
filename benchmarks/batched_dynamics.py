@@ -77,6 +77,9 @@ def run(trajectories=16, beads=32, atoms=3, steps=128, repeats=3, native=True,
                 batch_times.append(time.perf_counter()-start)
                 final[name] = (state.q, state.p)
                 batch_counts = {"pes_calls": potential.calls, "pes_frames": potential.frames}
+        expected_frames = trajectories * beads * (steps + 1)
+        if scalar_counts["pes_frames"] != expected_frames or batch_counts["pes_frames"] != expected_frames:
+            raise AssertionError("scalar and batched propagation must evaluate every initial and endpoint frame")
         maximum_q_error = max(maximum_q_error, float(np.max(np.abs(final["scalar"][0]-final["batch"][0]))))
         maximum_p_error = max(maximum_p_error, float(np.max(np.abs(final["scalar"][1]-final["batch"][1]))))
         np.testing.assert_allclose(final["batch"][0], final["scalar"][0], atol=2e-11, rtol=2e-12)
@@ -100,7 +103,7 @@ def run(trajectories=16, beads=32, atoms=3, steps=128, repeats=3, native=True,
         "maximum_p_error_au": maximum_p_error,
         "notes": [
             "Both paths use the same ring integrator; scalar uses current Python PES orchestration.",
-            "Batch uses block-local force reuse, so frame count falls by almost two in this comparison.",
+            "Both paths reuse endpoint forces. Batching groups the same PES frames into fewer calls.",
             "No real ML model, GPU, ab initio PES or transfer-residency speedup is established.",
             "Batch orchestration/observation remains Python; the free-ring map may use native C++.",
         ],

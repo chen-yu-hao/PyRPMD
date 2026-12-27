@@ -13,8 +13,12 @@ the spectral density is
    J(\omega) = \beta\omega \int_0^\infty C_K(t)\cos(\omega t)\,dt.
 
 The finite-time transform below uses the trapezoidal rule and an explicitly
-reported window.  No positivity projection is performed unless requested;
-this is important when reporting the error introduced by a finite trajectory.
+reported window. On sufficiently large uniform grids the forward and inverse
+quadratures use a zoom FFT with the same endpoint weights. This avoids
+materializing the full frequency-by-time matrix. The order of summation
+changes, so near-zero values can differ at roundoff scale. Other grids use
+direct quadrature. Positivity projection is opt-in so the error introduced by
+a finite trajectory remains visible.
 """
 
 from __future__ import annotations
@@ -61,6 +65,28 @@ def _window_values(n: int, kind: str | None) -> np.ndarray:
         w[right] = 0.5 * (1 + np.cos(2 * np.pi * ((x[right] - 1) / a + 0.5)))
         return w
     raise ValueError(f"unknown window {kind!r}; use None, 'hann', 'blackman', or 'tukey'")
+
+
+def _uniform_transform(x, values, omega):
+    """Trapezoidal integral against exp(-i omega x) on two uniform grids."""
+    # Keep direct quadrature for small grids, poorly resolved phases on
+    # either axis, and arbitrary nodes. Never round a user's grid to uniform.
+    size = min(x.size, omega.size)
+    if (size < 128 or x[0] < 0 or omega[0] < 0 or omega[-1] <= omega[0]
+            or x[-1] * omega[-1] > np.pi * size
+            or not np.array_equal(x, np.linspace(x[0], x[-1], x.size))
+            or not np.array_equal(omega, np.linspace(omega[0], omega[-1], omega.size))):
+        return None
+
+    from scipy.signal import zoom_fft
+
+    weights = 0.5 * (np.diff(x, prepend=x[0]) + np.diff(x, append=x[-1]))
+    dx = (x[-1] - x[0]) / (x.size - 1)
+    result = zoom_fft(np.asarray(values) * weights, omega[[0, -1]] * dx,
+                      m=omega.size, fs=2 * np.pi, endpoint=True)
+    if x[0] != 0:
+        result *= np.exp(-1j * omega * x[0])
+    return result
 
 
 def spectral_density_from_kubo(
@@ -123,8 +149,12 @@ def spectral_density_from_kubo(
     # scipy.integrate.trapezoid works on every supported NumPy; np.trapz was
     # removed in NumPy 2.4 and np.trapezoid is missing before NumPy 2.0.
     integrand = c * w
-    phase = np.cos(np.outer(freq, t))
-    integral = _trapezoid(phase * integrand[None, :], t, axis=1)
+    transformed = _uniform_transform(t, integrand, freq)
+    if transformed is None:
+        phase = np.cos(np.outer(freq, t))
+        integral = _trapezoid(phase * integrand[None, :], t, axis=1)
+    else:
+        integral = transformed.real
     J = beta * freq * integral
     # Only an explicitly requested zero-frequency sample is fixed to zero.
     # A user-supplied grid may legitimately start at a small positive omega;
@@ -201,6 +231,10 @@ def correlation_from_spectral_density(
     # slope estimate, setting the isolated endpoint to zero is the trapezoid
     # convention and avoids injecting an arbitrary delta contribution.
     coth[~nz] = 0.0
+    transformed = _uniform_transform(omega, (J * coth, J), t)
+    if transformed is not None:
+        transformed[1].imag[t == 0] = 0.0  # sin(0) is exact in the direct quadrature.
+        return (transformed[0].real + 1j * transformed[1].imag) / np.pi
     cos_part = np.cos(np.outer(t, omega))
     sin_part = np.sin(np.outer(t, omega))
     real = _trapezoid(cos_part * (J * coth)[None, :], omega, axis=1) / np.pi

@@ -117,8 +117,9 @@ pyrpmd resume runs/manual-pimd
 | `velocity-verlet` | （无 PILE-L） | `velocity-verlet-andersen` |
 
 `sampling.thermostat="pile-l"` 时，`gamma_centroid="0.01 fs^-1"` 设置质心摩擦，内部模按正常模热化。
-采样与生产使用相同的时间步。`loop_backend="auto"` 时，PILE-L 对 `P<=8` 和 2 的幂次珠子数使用 C++ 自由环
-半步–OU–半步内核，势能调用和 NumPy 随机数保留在 Python 中；其他珠子数使用 NumPy 实现。PILE-L 要求
+采样与生产使用相同的时间步。`loop_backend="auto"` 时，PILE-L 对 `P<=8`、2 的幂次以及满足
+`P>=32` 且 `P=r*2^k`（`r` 为 3、5 或 7）的环使用 C++ 自由环半步–OU–半步内核。
+单步采样的势能调用和 NumPy 随机数生成保留在 Python 中。其他珠子数使用 NumPy 实现。PILE-L 要求
 `loop_backend="auto"` 或 `"python"`。
 
 摘要中的 `estimators` 包括 `potential_energy`、`kinetic_primitive`、`kinetic_centroid_virial`、

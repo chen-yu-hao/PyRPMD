@@ -39,8 +39,7 @@ def config(*, backend="serial", total=18, beads=4):
     parallel = {
         "backend": backend,
         "mode": "serial",
-        "trajectory_groups": 2 if backend == "mpi" else 1,
-        "trajectory_workers": 2 if backend == "process" else 1,
+        "trajectory_groups" if backend == "mpi" else "trajectory_workers": 1 if backend == "serial" else 2,
         "bead_workers": 1,
         "threads_per_rank": 1,
         "trajectory_batch_size": 1,
