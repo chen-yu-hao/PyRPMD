@@ -9,9 +9,10 @@ inserted into an integration step.
 from __future__ import annotations
 
 from concurrent.futures import ProcessPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from functools import partial
 import copy
 import multiprocessing as mp
 from multiprocessing.util import Finalize
@@ -19,7 +20,7 @@ import os
 import pickle
 import sys
 import threading
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from threadpoolctl import threadpool_limits
@@ -667,11 +668,16 @@ def _can_reuse_potential(provider):
     check = getattr(provider, "_task_reuse_allowed", None)
     if callable(check):
         return bool(check())
+    from ..potentials.base import metadata_flag
+
     metadata = getattr(provider, "metadata", {}) or {}
-    capabilities = metadata.get("capabilities", {}) or {}
-    return (metadata.get("reuse_across_tasks", True) is not False
-            and metadata.get("stateful", False) is not True
-            and capabilities.get("stateful", False) is not True)
+    for source in (metadata, metadata.get("capabilities") or {}):
+        if metadata_flag(source, "reuse_across_tasks", True) is not True:
+            return False
+        if any(metadata_flag(source, key, False) is not False
+               for key in ("stateful", "history_dependent", "time_dependent")):
+            return False
+    return True
 
 
 @contextmanager
@@ -1044,8 +1050,11 @@ def run_tasks(function, tasks, parallel_config=None):
         parallel_config = dict(parallel_config)
     if parallel_config and parallel_config.get("backend") == "mpi":
         return _mpi_run(function, tasks, parallel_config)
+    return _local_map(function, tasks, execution_plan(parallel_config))
+
+
+def _local_map(function, tasks, plan, pool=None):
     tasks = list(tasks)
-    plan = execution_plan(parallel_config)
     world = _optional_world()
     if world is not None and world.Get_size() > 1:
         raise ValueError(
@@ -1059,7 +1068,7 @@ def run_tasks(function, tasks, parallel_config=None):
 
         return ordered_process_map(
             function, tasks, max_workers=count,
-            initializer=_process_dynamic_init, initargs=(plan,),
+            initializer=_process_dynamic_init, initargs=(plan,), pool=pool,
         )
     batches = [
         [(i, tasks[i]) for i in range(slot, len(tasks), count)] for slot in range(count)
@@ -1074,13 +1083,56 @@ def run_tasks(function, tasks, parallel_config=None):
             slots = [(slot % len(plan.devices)) * plan.trajectories_per_gpu
                      + slot // len(plan.devices) for slot in slots]
         payloads = [(function, batch, plan, slots[slot]) for slot, batch in enumerate(batches)]
-        with ProcessPoolExecutor(
+        manager = nullcontext(pool) if pool is not None else ProcessPoolExecutor(
             max_workers=count, mp_context=mp.get_context("spawn")
-        ) as pool:
-            values = [
-                item for sub in pool.map(_execute_batch, payloads) for item in sub
-            ]
-    return [value for _, value in sorted(values, key=lambda pair: pair[0])]
+        )
+        with manager as workers:
+            ordered = [None] * len(tasks)
+            for batch in workers.map(_execute_batch, payloads):
+                for index, value in batch:
+                    ordered[index] = value
+        return ordered
+    return [value for _, value in values]
+
+
+@dataclass(frozen=True)
+class _PhaseExecutor:
+    dispatch: Callable
+
+    def map(self, function, tasks):
+        # Stage results feed both subsequent tasks and statistical summaries.
+        # Consume an external iterator once and preserve MPI non-root None.
+        results = self.dispatch(function, tasks)
+        return results if results is None or isinstance(results, list) else list(results)
+
+
+@contextmanager
+def stage_executor(parallel, executor=None):
+    """Reuse spawn processes across consecutive CPU stages of one workflow."""
+    if executor is not None:
+        yield executor if isinstance(executor, _PhaseExecutor) else _PhaseExecutor(executor.map)
+        return
+    if parallel.get("backend") == "mpi":
+        yield None
+        return
+    plan = execution_plan(parallel)
+    if plan.mode != "serial" or plan.trajectory_workers == 1:
+        yield None
+        return
+    dynamic = plan.scheduling == "dynamic"
+    try:
+        pool = ProcessPoolExecutor(
+            max_workers=plan.trajectory_workers, mp_context=mp.get_context("spawn"),
+            initializer=_process_dynamic_init if dynamic else None,
+            initargs=(plan,) if dynamic else (),
+        )
+    except (ValueError, OverflowError):
+        # A configured ceiling can exceed the platform pool limit even
+        # when each actual stage fits. Size pools per stage in that case.
+        yield None
+        return
+    with pool:
+        yield _PhaseExecutor(partial(_local_map, plan=plan, pool=pool))
 
 
 class TaskExecutor:

@@ -190,6 +190,10 @@ def test_idle_slots_take_independent_collisions_with_one_shot_executor(tmp_path,
     {}, {"trajectory_batch_safe": True, "stateful": True},
     {"trajectory_batch_safe": True, "reuse_across_tasks": False},
     {"trajectory_batch_safe": True, "history_dependent": True},
+    {"trajectory_batch_safe": True, "stateful": np.bool_(True)},
+    {"trajectory_batch_safe": True, "reuse_across_tasks": np.bool_(False)},
+    {"trajectory_batch_safe": True, "history_dependent": np.bool_(True)},
+    {"trajectory_batch_safe": True, "batch_independent": np.bool_(False)},
 ])
 def test_static_keeps_undeclared_or_stateful_provider_with_parent(tmp_path, monkeypatch, metadata):
     from pyrpmd.potentials import FreePotential
@@ -210,12 +214,19 @@ def test_static_keeps_undeclared_or_stateful_provider_with_parent(tmp_path, monk
     assert [row["trajectory_id"] for row in result["records"]] == list(range(5))
 
 
-@pytest.mark.parametrize("scheduling,custom_factory,expected", [
-    ("static", False, 2),  # One sampling PES, one lease for all collisions on this worker.
-    ("static", True, 6),
-    ("dynamic", False, 6),
+@pytest.mark.parametrize("scheduling,custom_factory,reuse,metadata,expected", [
+    ("static", False, True, None, 2),  # One sampling PES, one lease for all collisions on this worker.
+    ("static", True, True, None, 6),
+    ("dynamic", False, True, None, 2),
+    ("dynamic", True, True, None, 6),
+    ("dynamic", False, False, None, 6),
+    ("dynamic", False, True, {}, 6),
+    ("dynamic", False, True, {"trajectory_batch_safe": True, "stateful": True}, 6),
+    ("dynamic", False, True, {"trajectory_batch_safe": True, "reuse_across_tasks": False}, 6),
+    ("dynamic", False, True, {"trajectory_batch_safe": True, "history_dependent": True}, 6),
+    ("dynamic", False, True, {"trajectory_batch_safe": True, "capabilities": {"stateful": np.bool_(True)}}, 6),
 ])
-def test_collision_provider_lifetime(tmp_path, monkeypatch, scheduling, custom_factory, expected):
+def test_collision_provider_lifetime(tmp_path, monkeypatch, scheduling, custom_factory, reuse, metadata, expected):
     from pyrpmd.parallel import execution_context
     from pyrpmd.potentials import FreePotential
 
@@ -223,6 +234,8 @@ def test_collision_provider_lifetime(tmp_path, monkeypatch, scheduling, custom_f
 
     def create(spec, system):
         provider = FreePotential()
+        if metadata is not None:
+            provider.metadata = metadata
         opened.append(provider)
         provider.close = lambda: closed.append(provider)
         return provider
@@ -233,7 +246,8 @@ def test_collision_provider_lifetime(tmp_path, monkeypatch, scheduling, custom_f
         monkeypatch.setattr("pyrpmd.potentials.make_potential", create)
 
     value = config()
-    value["parallel"] = {"backend": "process", "trajectory_workers": 2, "scheduling": scheduling}
+    value["parallel"] = {"backend": "process", "trajectory_workers": 2, "scheduling": scheduling,
+                         "reuse_potentials": reuse}
 
     class OneWorker:
         def map(self, function, tasks):
@@ -244,3 +258,14 @@ def test_collision_provider_lifetime(tmp_path, monkeypatch, scheduling, custom_f
     assert len(result["records"]) == 5
     assert len(opened) == expected
     assert closed == opened
+
+
+def test_inline_parent_clocks_survive_single_pass_executor(tmp_path):
+    class Lazy:
+        def map(self, function, tasks):
+            return map(function, tasks)
+
+    value = config()
+    value["sampling"]["parents"] = 2
+    result = drpmd.run_drpmd(value, system(), tmp_path, executor=Lazy())
+    assert result["parent_thermal_steps"] == {"0": 10, "1": 8}

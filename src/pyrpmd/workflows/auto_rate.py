@@ -17,6 +17,7 @@ import numpy as np
 
 from ..config.input import rate_pmf_stage
 from ..core.io import file_sha256, write_report_json
+from ..parallel.execution import stage_executor
 from ..parallel import root_call
 from .common import _fingerprint
 from ._umbrella_core import resolve_umbrellas
@@ -607,6 +608,11 @@ def extend_auto_rate_budget(output, max_rounds):
 
 
 def run_auto_rate(config, system, output, executor=None):
+    with stage_executor(config.get("parallel", {}), executor) as stages:
+        return _run_auto_rate(config, system, output, stages, executor)
+
+
+def _run_auto_rate(config, system, output, executor, analysis_executor):
     from . import validate_bond_constraint_workflow
     from .auto_recrossing import run_auto_recrossing
     from .rate_subspace import finish_rate
@@ -691,7 +697,7 @@ def run_auto_rate(config, system, output, executor=None):
                 _postprocess=hook,
             )
         pmf, parent_tasks = root_call(_pmf_and_parent_tasks, sampled, config, system,
-                                     str(output), options, executor)
+                                     str(output), options, analysis_executor)
         decision = root_call(_pmf_decision, pmf, state, config)
         record = {"round": state["round"], "generation": state["generation"],
                   "production_steps": state["production_steps"], "replicas": state["replicas"],

@@ -32,6 +32,7 @@ from ..core.constants import ATOMIC_TIME_S
 from ..cv.cv import Cartesian
 from ..cv.cv_periodic import FractionalCoordinate, LinearProjection
 from ..engine.dynamics import Dynamics, State
+from ..parallel.execution import stage_executor
 from ..parallel import root_call, task_potential
 from ..engine.propagation import PropagationError, combine_propagation_stats, loop_options
 from ..engine.momentum_refresh import plan_refresh
@@ -1026,6 +1027,11 @@ def _aggregate(children, pmf, config, output, parents=()):
 
 def run_site_rate(config, system, output, executor=None):
     """Sample local umbrellas, constrained parent chains, and paired children."""
+    with stage_executor(config.get("parallel", {}), executor) as stages:
+        return _run_site_rate(config, system, output, stages)
+
+
+def _run_site_rate(config, system, output, executor):
     from . import validate_bond_constraint_workflow
     validate_bond_constraint_workflow(system, "site_rate")
     from .sampling import validate_andersen_schedule

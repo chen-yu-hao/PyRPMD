@@ -229,9 +229,9 @@ def _saved_collision(task, production, classifier, services):
 
 
 def _collision_task(task, services):
-    """Propagate a saved launch with a worker lease for eligible static collisions."""
+    """Only reuse a worker PES when the sampled parent confirmed independence."""
     with ExitStack() as stack:
-        if task.get("defer_if_independent") and services.potential is make_task_potential:
+        if task.get("reuse_collision_pes") and services.potential is make_task_potential:
             potential = stack.enter_context(task_provider(task))
         else:
             potential = make_trajectory_potential(task, factory=services.potential)
@@ -317,8 +317,11 @@ def _parent_task(task, services):
         threads=plan.threads,
         **options,
     )
+    may_reuse = (sample_only and plan.reuse_potentials and plan.mode == "serial" and plan.pes_ranks == 1
+                 and plan.trajectory_batch_size == 1 and not na and services.potential is make_task_potential)
+    reuse_collision_pes = (task.get("defer_if_independent", False) or may_reuse) and _can_defer_collisions(potential)
     if task.get("defer_if_independent"):
-        sample_only = _can_defer_collisions(potential)
+        sample_only = reuse_collision_pes
     production = None if sample_only else _production_dynamics(config, system, potential, parent_id, services)
     classifier = services.classifier(config, system)
     parent_path = out / "checkpoints" / f"parent-{parent_id:06d}.npz"
@@ -509,6 +512,7 @@ def _parent_task(task, services):
             "records": records,
             "thermal_steps": parent.step,
             "thermal_seconds": thermal_seconds,
+            "reuse_collision_pes": reuse_collision_pes,
         }
     finally:
         if hasattr(potential, "close"):

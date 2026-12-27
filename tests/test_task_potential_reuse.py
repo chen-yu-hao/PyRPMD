@@ -251,3 +251,18 @@ def test_dynamic_queue_end_reports_cached_close_failure(tmp_path):
     assert len(control.results) == 2
     assert all(error is None for _, _, error in control.results)
     assert [json.loads(line)[0] for line in log.read_text().splitlines()] == ["open", "close"]
+
+
+@pytest.mark.parametrize("metadata", [
+    {"stateful": np.bool_(True)},
+    {"capabilities": {"stateful": np.bool_(True)}},
+    {"reuse_across_tasks": np.bool_(False)},
+    {"capabilities": {"reuse_across_tasks": False}},
+    {"history_dependent": np.bool_(True)},
+    {"capabilities": {"time_dependent": True}},
+])
+def test_numpy_metadata_can_veto_reuse(metadata):
+    from pyrpmd.parallel.execution import can_reuse_potential
+    provider = HarmonicPotential()
+    provider.metadata = metadata
+    assert not can_reuse_potential(provider)

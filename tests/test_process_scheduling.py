@@ -157,3 +157,40 @@ def test_thermal_process_phase_interruption_does_not_resample(tmp_path, resume_d
     actual = drpmd.run_drpmd(value, system(), tmp_path / "interrupted")
     assert _physical_records(actual) == _physical_records(reference)
     _compare_states(tmp_path / "reference", tmp_path / "interrupted")
+
+
+@pytest.mark.parametrize("scheduling", ["static", "dynamic"])
+def test_drpmd_parent_and_collision_queues_share_one_spawn_pool(tmp_path, monkeypatch, scheduling):
+    from pyrpmd.parallel import process_queue
+    from pyrpmd.workflows import drpmd
+    from test_drpmd import config, system
+    from test_dynamic_scheduling import _compare_states, _physical_records
+
+    original = execution.ProcessPoolExecutor
+    pools = []
+
+    def counted(*args, **kwargs):
+        pool = original(*args, **kwargs)
+        pools.append(pool)
+        return pool
+
+    monkeypatch.setattr(execution, "ProcessPoolExecutor", counted)
+    monkeypatch.setattr(process_queue, "ProcessPoolExecutor", counted)
+    data = config()
+    data["sampling"]["parents"] = 2
+    expected = drpmd.run_drpmd(data, system(), tmp_path/"reference")
+    data["parallel"] = {**_dynamic(3), "scheduling": scheduling}
+    result = drpmd.run_drpmd(data, system(), tmp_path/"parallel")
+    assert len(pools) == 1
+    with pytest.raises(RuntimeError, match="shutdown"):
+        pools[0].submit(abs, -1)
+    assert _physical_records(result) == _physical_records(expected)
+    assert result["parent_thermal_steps"] == expected["parent_thermal_steps"]
+    _compare_states(tmp_path/"reference", tmp_path/"parallel")
+
+
+def test_oversized_worker_budget_still_allows_singleton_stages():
+    parallel = {"trajectory_workers": 2**31}
+    with execution.stage_executor(parallel) as stages:
+        assert stages is None
+        assert run_tasks(abs, [-1], parallel) == [1]
