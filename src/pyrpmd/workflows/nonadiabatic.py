@@ -673,12 +673,18 @@ def run_nonadiabatic(config, system, directory):
                 _trajectory_batch((config, system_data, dir_str, list(range(start, min(start + bs, ntraj)))))
         else:
             workers = min(plan.trajectory_workers, ntraj)
-            base_chunk = (ntraj + workers - 1) // workers
-            bs = min(base_chunk, int(explicit_bs)) if explicit_bs else base_chunk
-            chunk_tasks = [
-                (config, system_data, dir_str, list(range(start, min(start + bs, ntraj))))
-                for start in range(0, ntraj, bs)
-            ]
+            # Static dispatch assigns batches round-robin. Balance the last
+            # round across workers even when it cannot fill every batch.
+            capacity = workers * plan.trajectory_batch_size if explicit_bs else ntraj
+            chunk_tasks = []
+            for offset in range(0, ntraj, capacity):
+                count = min(capacity, ntraj - offset)
+                width, extra = divmod(count, workers)
+                start = offset
+                for slot in range(min(workers, count)):
+                    end = start + width + (slot < extra)
+                    chunk_tasks.append((config, system_data, dir_str, list(range(start, end))))
+                    start = end
             run_tasks(_trajectory_batch, chunk_tasks, config["parallel"])
         return analyze_nonadiabatic(config, system, directory)
     tasks = [(config, system.to_dict(), str(directory), i) for i in range(ntraj)]

@@ -566,7 +566,8 @@ def _sample_ladder(task):
                 if elapsed % options["checkpoint_steps"] == 0 or elapsed == total:
                     # Atomic write failure leaves either old or new complete ensemble.
                     save()
-        return {"replica": replica, "data": payload(), "checkpoint": str(path)}
+        return {"replica": replica, "data": payload(), "checkpoint": str(path),
+                "window_workers": max(1, window_workers)}
     finally:
         if hasattr(provider, "close"):
             provider.close()
@@ -609,6 +610,12 @@ def _analyze(ladders, config, system, output, return_data):
                 "sample_convention": "window-labelled, before coincident exchanges",
                 "uncertainty": "synchronous circular blocks across windows within each ladder",
                 "parallelism": "independent ladders; windows inside a ladder are propagated sequentially"}
+    if len(ladders) == 1:
+        workers = exchange["window_workers"] = ladders[0].get("window_workers", 0)
+        if workers > 1:
+            exchange["parallelism"] = "single ladder with a process pool for window propagation"
+        elif not workers:
+            exchange["parallelism"] = "completed checkpoint, no window propagation"
     write_json(Path(output) / "exchange.json", exchange)
     summary["replica_exchange"] = exchange
     summary["warnings"].append("Exchange acceptance and walker visits do not prove equilibration or hidden-coordinate mixing; exchanged trajectory time is not physical RPMD time.")

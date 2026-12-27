@@ -42,7 +42,10 @@ bootstrap_workers = 8
 ```
 
 省略时，普通 rate workflow 从 `parallel.trajectory_workers` 解析并行度；
-MPI 默认保持 root 上的串行分析。全数据拟合使用声明的总核心预算；
+MPI 只在 root 上分析，默认同时处理一个 draw。全数据拟合和重采样共享
+root 的 `parallel.threads_per_rank` 预算。显式指定的 `bootstrap_workers`
+仍受该预算、CPU affinity 和内存限制。非 MPI 路径使用本机轨迹进程数乘
+每进程线程数作为总核心预算。
 bootstrap 在并发 draw 之间分配该预算，每个 draw 的原生线程数最多为
 总核心数除以并发数。Python API 可通过 `solver_options={"threads": 4}`
 进一步限制单次求解；未声明总核心预算的直接分析调用默认保持单线程拟合。
@@ -54,7 +57,7 @@ cgroup v1/v2 内存限制时，再取各级限制减去当前用量的最小值�
 信息的平台使用系统空闲页估计。每个 draw 的预算针对索引、权重向量和
 有界求解工作区，谐波伞形势不分配完整的窗口数 × 样本数矩阵。
 
-普通和自动 rate 工作流均将传入的 executor 传递给 MBAR bootstrap。
+普通和自动 rate 工作流在非 MPI 模式下将传入的 executor 传递给 MBAR bootstrap。
 分析调用方也可以直接传 `bootstrap_executor`。这样已绑定单核的协调进程
 可以使用原有轨迹 worker，而不在该单核上再开一组本地线程。传输的任务只
 含原始数据引用和小型 RNG 状态；每次最多派发解析后的 worker 数量，子进程
