@@ -47,6 +47,14 @@ context；每张卡还可用 `trajectories_per_gpu` 运行多个 worker，显存
 `OPENBLAS_NUM_THREADS=1` 和 `MKL_NUM_THREADS=1`。对于很快的解析势，
 进程通信通常比 PES 本身更贵，优先增加独立轨迹。
 
+## 多阶段工作流的进程池
+
+本地 CPU 工作流可以在自适应伞窗的多轮试采样与生产、dRPMD 母链采样与独立碰撞、
+速率采样与回穿之间复用进程池。任务完成或失败后关闭进程池。试采样数据与生产数据
+仍然分离，各条轨迹保留原始编号和种子。调用方提供的执行器由调用方管理。
+MPI、GPU 和珠子子进程沿用各自的调度方式。设置 `reuse_potentials=false`
+可以在复用进程的同时关闭势能对象复用。
+
 ## 运行前核对并行度
 
 对并行输入执行 `pyrpmd validate INPUT`，查看 `resources.parallel` 中的轨迹槽数、

@@ -99,9 +99,10 @@ from a hung PES, process/node crash or broken filesystem.
 Dynamic scheduling reduces static assignment imbalance but cannot split the
 last single long trajectory. Sampling can still have a slow parent chain.
 Per-collision task setup, PES construction and checkpoint I/O may dominate a
-very cheap trajectory; this patch does not promise a speedup for every PES and
-does not add provider reuse to collision workers that did not already lease
-providers. Benchmark representative collision durations on the target machine.
+very cheap trajectory. For an eligible CPU provider, the parent confirms
+independent frames before the worker can reuse its PES across queued
+collisions. State-dependent providers and opt-outs retain per-task lifetimes.
+Benchmark representative collision durations on the target machine.
 
 ## Tests
 

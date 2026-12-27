@@ -146,7 +146,7 @@ the sampling time, `interval` the save interval and `replicas` the number of ind
 With `sampling.thermostat="pile-l"`, `gamma_centroid="0.01 fs^-1"` sets the centroid friction and the
 internal modes are thermalized per normal mode. Sampling and production use the same time step.
 With `loop_backend="auto"`, PILE-L uses a C++ free-ring half-step–OU–half-step kernel for `P<=8`,
-powers of two and the [mixed-radix FFT sizes](../integrators.md#native-and-python-execution).
+powers of two and the [mixed-radix FFT sizes](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/integrators.md#native-and-python-execution).
 The single-step sampler keeps PES calls and NumPy draws in Python. Other bead counts use NumPy. PILE-L requires `loop_backend="auto"` or `"python"`.
 
 The summary's `estimators` are `potential_energy`, `kinetic_primitive`, `kinetic_centroid_virial`,

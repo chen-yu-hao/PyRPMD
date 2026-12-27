@@ -48,6 +48,17 @@ bead workers × engine threads. Before launching MPI, settings such as
 potentials, process communication can cost more than evaluation; increasing the
 number of independent trajectories is usually preferable.
 
+## Worker lifetime across stages
+
+Local CPU process runs can keep the same pool across adaptive umbrella rounds
+and production, parent sampling and deferred dRPMD collisions, or sampling
+and recrossing in a rate workflow. The pool closes on return or failure.
+Pilot samples remain separate from production. Task IDs and seeds continue
+to identify the same trajectories. Caller-supplied executors remain owned
+by the caller. MPI, GPU placement and bead subprocesses keep their own
+schedulers. Setting `reuse_potentials=false` disables provider reuse even
+when processes persist.
+
 ## Check the available parallel work
 
 Run `pyrpmd validate INPUT` before allocating a large job. For parallel inputs,
