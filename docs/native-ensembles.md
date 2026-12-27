@@ -436,12 +436,15 @@ both default to one thread, even when `OMP_NUM_THREADS` is unset or larger.
 The native input schema also accepts `threads`. Composed thermal operators
 inherit `Dynamics`' thread count, including the Python propagation loop.
 Workflow paths using `Dynamics` and the [native PIMD and diffusion
-workflows](native-pimd-workflow.md#potentials-and-parallel-execution) inherit
+workflows](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/native-pimd-workflow.md#potentials-and-parallel-execution) inherit
 `parallel.threads_per_rank` for each trajectory.
 Requesting more than one thread requires an OpenMP build. Thread counts are
 execution settings and do not change physics fingerprints or checkpoints.
-Large arrays use static
-OpenMP loops with per-thread FFT/GLE scratch; small systems stay serial.
+Large arrays use per-thread FFT/GLE scratch. In the fused radix-2 PILE-L
+and TRPMD path with the default generator, one thread draws noise in the
+original order while other threads transform independent coordinate tiles.
+A barrier precedes the statically scheduled mode updates and inverse
+transforms. Small systems stay serial.
 Legacy energy and kinetic reductions retain their serial order. Large
 `philox-v1` observations sum each bead independently, then sum beads in order;
 its SVR reductions use fixed 2048-element blocks and sum block totals in

@@ -228,14 +228,16 @@ private:
             centroid_q[j]+=s.q[k*d+j]/c.beads;
     }
     template<size_t Lanes> void tile_fft_lanes(double* PYRPMD_THERMAL_RESTRICT real,
-            double* PYRPMD_THERMAL_RESTRICT imag,size_t width,bool inverse){
+            double* PYRPMD_THERMAL_RESTRICT imag,size_t width,bool inverse,bool reversed){
         // A complete tile has a compile-time SIMD width. Keep the original
         // butterfly expressions (including FMA association) in every lane.
         if constexpr(Lanes!=0)width=Lanes;
         const size_t n=c.beads;
-        for(size_t k=0;k<n;++k)if(k<size_t(fft.reverse[k]))for(size_t j=0;j<width;++j){
-            std::swap(real[k*8+j],real[fft.reverse[k]*8+j]);
-            std::swap(imag[k*8+j],imag[fft.reverse[k]*8+j]);
+        if(!reversed){
+            for(size_t k=0;k<n;++k)if(k<size_t(fft.reverse[k]))for(size_t j=0;j<width;++j){
+                std::swap(real[k*8+j],real[fft.reverse[k]*8+j]);
+                std::swap(imag[k*8+j],imag[fft.reverse[k]*8+j]);
+            }
         }
         for(size_t length=2;length<=n;length*=2){
             const size_t half=length/2,stride=n/length;
@@ -252,9 +254,9 @@ private:
             if(length==n)break;
         }
     }
-    void tile_fft(double* real,double* imag,size_t width,bool inverse){
-        if(width==8)tile_fft_lanes<8>(real,imag,width,inverse);
-        else tile_fft_lanes<0>(real,imag,width,inverse);
+    void tile_fft(double* real,double* imag,size_t width,bool inverse,bool reversed=false){
+        if(width==8)tile_fft_lanes<8>(real,imag,width,inverse,reversed);
+        else tile_fft_lanes<0>(real,imag,width,inverse,reversed);
     }
     // Eight adjacent freedoms share FFT butterflies. Each scalar follows
     // RingFFT's original operation order; SIMD operates across freedoms only.
@@ -270,18 +272,24 @@ private:
         double* imag=parallel_xi.data()+tid*n*8;
         const double sc=inverse?std::sqrt(double(n)):std::sqrt(1./n);
         const double pair=inverse?std::sqrt(n/2.):std::sqrt(2./n);
+        // Pack the real transform directly in butterfly input order. For
+        // these radix-2 tiles the Nyquist index reverses to one.
         if(!inverse){
-            for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){real[k*8+j]=v[k*input_stride+j];imag[k*8+j]=0.;}
-        }else{
-            std::fill(real,real+n*8,0.);std::fill(imag,imag+n*8,0.);
-            for(size_t j=0;j<width;++j)real[j]=sc*v[j];
-            for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
-                real[k*8+j]=real[(n-k)*8+j]=pair*v[(2*k-1)*input_stride+j];
-                imag[k*8+j]=-pair*v[2*k*input_stride+j];imag[(n-k)*8+j]=-imag[k*8+j];
+            for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j){
+                real[fft.reverse[k]*8+j]=v[k*input_stride+j];imag[k*8+j]=0.;
             }
-            if(n%2==0)for(size_t j=0;j<width;++j)real[(n/2)*8+j]=sc*v[(n-1)*input_stride+j];
+        }else{
+            for(size_t j=0;j<width;++j){
+                real[j]=sc*v[j];imag[j]=0.;
+                real[8+j]=sc*v[(n-1)*input_stride+j];imag[8+j]=0.;
+            }
+            for(size_t k=1;k<=(n-1)/2;++k)for(size_t j=0;j<width;++j){
+                const size_t lo=fft.reverse[k]*8+j,hi=fft.reverse[n-k]*8+j;
+                real[lo]=real[hi]=pair*v[(2*k-1)*input_stride+j];
+                imag[lo]=-pair*v[2*k*input_stride+j];imag[hi]=-imag[lo];
+            }
         }
-        tile_fft(real,imag,width,inverse);
+        tile_fft(real,imag,width,inverse,true);
         if(inverse){
             for(size_t k=0;k<n;++k)for(size_t j=0;j<width;++j)out[k*output_stride+j]=real[k*8+j]/n;
         }else{
@@ -462,7 +470,7 @@ private:
     }
     template<bool HasFixed> void legacy_middle_map(
             double* PYRPMD_THERMAL_RESTRICT qm,double* PYRPMD_THERMAL_RESTRICT pm,
-            size_t first,size_t width){
+            size_t first,size_t width,size_t stride=8){
         // Hoist atom lookup out of the mode loop. The all-mobile path has no
         // lane-wise branch. Keep sqrt(theta*m) inside the update expression:
         // caching it allows FMA builds to reassociate the thermal kick and
@@ -475,7 +483,7 @@ private:
             const double rate=k==0?(c.thermostat==Thermostat::TRPMD?0.:c.gamma0):2*c.pile_scale*omega[k];
             for(size_t j=0;j<width;++j){
                 if constexpr(HasFixed){if(!active(first+j))continue;}
-                const size_t i=k*8+j;const double m=masses[j];
+                const size_t i=k*stride+j;const double m=masses[j];
                 double x=qm[i],p=pm[i];
                 qm[i]=ah[k]*x+bh[k]*p/m;pm[i]=ah[k]*p-ch[k]*m*x;
                 if(rate!=0.){
@@ -487,16 +495,47 @@ private:
             }
         }
     }
-    void pile_middle_tiles(){
+    void draw_pile_noise(){
         // The legacy generator remains serial, in precisely the same mode/
         // freedom order. No stream is split, skipped or replaced.
         for(size_t k=0;k<c.beads;++k){
             const double rate=k==0?(c.thermostat==Thermostat::TRPMD?0.:c.gamma0):2*c.pile_scale*omega[k];
             if(rate==0)continue;
             if(c.philox)pile_streams[k]=begin_random();
+            else if(mobile==c.atoms)for(size_t j=0;j<d;++j)pile_noise[k*d+j]=g();
             else for(size_t j=0;j<d;++j)if(active(j))pile_noise[k*d+j]=g();
         }
+    }
+    void pile_middle_tiles(){
         ensure_parallel_scratch();
+#ifdef _OPENMP
+        if(!c.philox && c.threads>1 && l>=omp_cutoff){
+            const int nt=static_cast<int>(std::min(max_threads(),(d+7)/8));
+#pragma omp parallel num_threads(nt)
+            {
+                // One worker owns the RNG. The first loop's implicit barrier
+                // completes both the draws and all independent forward FFTs.
+#pragma omp single nowait
+                { draw_pile_noise(); }
+#pragma omp for schedule(dynamic,4)
+                for(long long first=0; first<static_cast<long long>(d); first+=8){
+                    modes_tile(s.q,qn,first,false);
+                    modes_tile(s.p,pn,first,false);
+                }
+#pragma omp for schedule(static)
+                for(long long first=0; first<static_cast<long long>(d); first+=8){
+                    const size_t width=std::min<size_t>(8,d-first);
+                    if(mobile==c.atoms)legacy_middle_map<false>(qn.data()+first,pn.data()+first,first,width,d);
+                    else legacy_middle_map<true>(qn.data()+first,pn.data()+first,first,width,d);
+                    modes_tile(qn,s.q,first,true);
+                    modes_tile(pn,s.p,first,true);
+                }
+            }
+            pin();
+            return;
+        }
+#endif
+        draw_pile_noise();
         parallel_for((d+7)/8,[&](size_t block){
             const size_t first=block*8,width=std::min(size_t(8),d-first);
             if(c.philox){philox_middle_tile(first);return;}
@@ -529,12 +568,7 @@ private:
     void pile_bath_tiles(bool half){
         const Vec& dec=half?pile_decay_half:pile_decay;
         const Vec& amp=half?pile_amplitude_half:pile_amplitude;
-        for(size_t k=0;k<c.beads;++k){
-            const double rate=k==0?(c.thermostat==Thermostat::TRPMD?0.:c.gamma0):2*c.pile_scale*omega[k];
-            if(rate==0.)continue;
-            if(c.philox)pile_streams[k]=begin_random();
-            else for(size_t j=0;j<d;++j)if(active(j))pile_noise[k*d+j]=g();
-        }
+        draw_pile_noise();
         ensure_parallel_scratch();
         parallel_for((d+7)/8,[&](size_t block){
             const size_t first=block*8,width=std::min(size_t(8),d-first);

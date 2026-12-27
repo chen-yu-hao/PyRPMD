@@ -166,6 +166,27 @@ for(auto x:pyrpmd::philox::generate({0xffffffff,0xffffffff,0xffffffff,0xffffffff
                       "408f276d", "41c83b0e", "a20bc7c6", "6d5451fd"]
 
 
+@pytest.mark.parametrize("mode", ["pile-l", "trpmd"])
+@pytest.mark.parametrize("integrator", ["cayley-bcb", "normal-mode-bab"])
+def test_parallel_pile_with_partial_tile_and_fixed_atoms(mode, integrator):
+    from pyrpmd import _thermal
+
+    if not _thermal.has_openmp():
+        pytest.skip("OpenMP required")
+    # 51 coordinates leave a partial tile, and 32*51 crosses the OpenMP cutoff.
+    options = dict(q=np.full((32, 17, 3), .1), masses=np.linspace(1., 3., 17),
+                   beta=4., dt=.01, seed=10, fixed_atoms=(0, 5, 16),
+                   potential={"kind": "harmonic", "k": .1},
+                   integrator=integrator, thermostat=mode)
+    serial = NativeEnsemble(**options)
+    parallel = NativeEnsemble(**options, threads=4)
+    expected = serial.run(13, record_centroids=True, record_moments=True)
+    actual = parallel.run(13, record_centroids=True, record_moments=True)
+    for field in ("samples", "centroids", "velocities", "radii_gyration_squared"):
+        np.testing.assert_array_equal(actual[field], expected[field])
+    assert parallel.state()["digest"] == serial.state()["digest"]
+
+
 @pytest.mark.parametrize("rng", ["mt19937_64", "philox-v1"])
 def test_threads_are_bitwise_identical(tmp_path, rng):
     from pyrpmd import _thermal
