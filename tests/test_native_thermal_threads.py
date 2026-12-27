@@ -56,9 +56,14 @@ def test_one_thread_overrides_openmp_environment(api, omp):
 
 
 @pytest.mark.skipif(not _native.has_openmp(), reason="requires OpenMP")
-@pytest.mark.parametrize("api", ["native", "native-loop", "python-loop", "legacy-pimd"])
+@pytest.mark.parametrize("api", ["native", "native-loop", "python-loop", "native-pimd", "legacy-pimd"])
 def test_requested_threads_reach_real_parallel_regions(api):
     assert run_workers(api, 2, omp=1) == [{"before": 1, "after": 2}]
+
+
+@pytest.mark.skipif(not _native.has_openmp(), reason="requires OpenMP")
+def test_cayley_batch_can_use_more_threads_than_trajectories():
+    assert run_workers("cayley-batch", 4, omp=1) == [{"before": 1, "after": 4}]
 
 
 def test_four_trajectory_processes_do_not_oversubscribe():
@@ -97,7 +102,12 @@ def worker(api, threads):
     q = np.full((32, 512, 3), .1)
     print("ready", flush=True)
     assert sys.stdin.readline().strip() == "go"
-    if api == "native":
+    if api == "cayley-batch":
+        from pyrpmd.dynamics import CayleyIntegrator
+        ctx = CayleyIntegrator(np.ones(512), 2., 32, .01, native="required", threads=threads)
+        batch = np.stack([q, q])
+        _native.free_step_batch(ctx._context, batch, np.zeros_like(batch))
+    elif api == "native":
         engine = NativeEnsemble(q, np.ones(512), 2., .01, threads=threads,
                                 potential={"kind": "harmonic", "k": .5})
         engine.run(3)

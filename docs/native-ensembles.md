@@ -435,8 +435,9 @@ Set `Dynamics(..., threads=n)` or `NativeEnsemble(..., threads=n)` explicitly;
 both default to one thread, even when `OMP_NUM_THREADS` is unset or larger.
 The native input schema also accepts `threads`. Composed thermal operators
 inherit `Dynamics`' thread count, including the Python propagation loop.
-Workflow paths using `Dynamics` inherit `parallel.threads_per_rank`; the native
-PIMD workflow retains its existing one-thread-per-trajectory restriction.
+Workflow paths using `Dynamics` and the [native PIMD and diffusion
+workflows](native-pimd-workflow.md#potentials-and-parallel-execution) inherit
+`parallel.threads_per_rank` for each trajectory.
 Requesting more than one thread requires an OpenMP build. Thread counts are
 execution settings and do not change physics fingerprints or checkpoints.
 Large arrays use static
