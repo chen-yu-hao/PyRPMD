@@ -87,7 +87,7 @@ one-process/one-active-trajectory model described here.
 The local dynamic mode currently supports `mode="serial"`, `bead_workers=1`
 and `coordinator_ranks=0`. Local GPU placement and nested bead-worker pools retain
 the static path; incompatible dynamic requests fail explicitly. MPI dynamic
-scheduling still requires one coordinator and `world_size=1+G*B`, as described in
+scheduling still requires one coordinator and `world_size=1+G*B*R`, as described in
 [parallel execution](parallel.md).
 
 A task, serialization or worker initialization error stops new dispatch once

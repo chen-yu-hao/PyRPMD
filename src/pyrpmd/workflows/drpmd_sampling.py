@@ -13,6 +13,7 @@ William H. Green and Yury V. Suleimanov; see THIRD_PARTY_NOTICES.md and LICENSE.
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import partial
 import json
@@ -21,11 +22,11 @@ from pathlib import Path
 import time
 
 import numpy as np
-from pyrpmd.engine.trajectory_batch import make_trajectory_potential
+from pyrpmd.engine.trajectory_batch import make_trajectory_potential, task_provider, validate_batch_potential
 from pyrpmd.core.constants import KB_AU as KB  # noqa: F401
 
 from pyrpmd.engine.dynamics import State
-from pyrpmd.parallel import execution_plan
+from pyrpmd.parallel import execution_plan, make_task_potential
 from pyrpmd.engine.propagation import loop_options
 from pyrpmd.core.validation import checked_integer as _integer, finite_positive
 from .drpmd_persistence import _load_npz, _mapping_arrays, _restore_rng, _rng_state
@@ -228,16 +229,29 @@ def _saved_collision(task, production, classifier, services):
 
 
 def _collision_task(task, services):
-    """Independent collision unit for the dynamic MPI work queue."""
-    potential = make_trajectory_potential(task, factory=services.potential)
-    try:
+    """Propagate a saved launch with a worker lease for eligible static collisions."""
+    with ExitStack() as stack:
+        if task.get("defer_if_independent") and services.potential is make_task_potential:
+            potential = stack.enter_context(task_provider(task))
+        else:
+            potential = make_trajectory_potential(task, factory=services.potential)
+            if hasattr(potential, "close"):
+                stack.callback(potential.close)
         production = _production_dynamics(task["config"], task["system"],
                                          potential, task["parent_id"], services)
         return _saved_collision(task, production,
                                 services.classifier(task["config"], task["system"]), services)
-    finally:
-        if hasattr(potential, "close"):
-            potential.close()
+
+
+def _can_defer_collisions(potential):
+    from pyrpmd.parallel.execution import can_reuse_potential
+    from ._pes_helpers import _can_batch_independent_frames
+
+    try:
+        validate_batch_potential(potential)
+    except ValueError:
+        return False
+    return can_reuse_potential(potential) and _can_batch_independent_frames(potential)
 
 
 def _parent_task(task, services):
@@ -303,6 +317,8 @@ def _parent_task(task, services):
         threads=plan.threads,
         **options,
     )
+    if task.get("defer_if_independent"):
+        sample_only = _can_defer_collisions(potential)
     production = None if sample_only else _production_dynamics(config, system, potential, parent_id, services)
     classifier = services.classifier(config, system)
     parent_path = out / "checkpoints" / f"parent-{parent_id:06d}.npz"

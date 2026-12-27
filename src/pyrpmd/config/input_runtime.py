@@ -352,65 +352,32 @@ def resolve_sampling(d, runtime, *, selected, materials, native_pimd):
 
 
 def resolve_parallel(d, potential):
-    parallel = deepcopy(d.get("parallel", {}))
-    if (
-        "trajectory_workers" in parallel
-        and "trajectory_groups" in parallel
-        and parallel["trajectory_workers"] != parallel["trajectory_groups"]
-    ):
-        raise InputError("trajectory_workers and trajectory_groups disagree")
     from .input_schema import get_config_hook
-    LivePotentialSpec = get_config_hook('LivePotentialSpec')
-
-    # 'mode' names per-trajectory work; backend names task transport.
-    parallel.setdefault("bead_workers", 1)
-    parallel.setdefault(
-        "mode",
-        (
-            "gpu"
-            if (str(potential.get("device", "")).startswith("cuda")
-                and d.get("sampling", {}).get("engine") != "torch"
-                and not isinstance(potential, LivePotentialSpec))
-            else ("bead" if parallel["bead_workers"] > 1 else "serial")
-        ),
-    )
-    default_workers = 1
-    if parallel["mode"] == "gpu":
-        devices = parallel.get("devices", [0])
-        if isinstance(devices, (str, int)):
-            devices = [devices]
-        default_workers = len(devices) * _integer(
-            parallel.get("trajectories_per_gpu", 1), "parallel.trajectories_per_gpu"
-        )
-    parallel.setdefault(
-        "trajectory_workers",
-        parallel.get("trajectory_groups", parallel.get("workers", default_workers)),
-    )
-    parallel.setdefault(
-        "backend", "process" if parallel["trajectory_workers"] > 1 else "serial"
-    )
-    parallel.setdefault("threads_per_rank", 1)
-    if "trajectory_batch_size" in parallel:
-        parallel["trajectory_batch_size"] = _integer(
-            parallel["trajectory_batch_size"], "parallel.trajectory_batch_size")
-    parallel.setdefault("pes_ranks", 1)
-    parallel.setdefault("scheduling", "static")
-    parallel.setdefault(
-        "coordinator_ranks",
-        int(parallel["scheduling"] == "dynamic" and parallel["backend"] == "mpi"),
-    )
-    for k in (
-        "trajectory_workers",
-        "bead_workers",
-        "threads_per_rank",
-        "pes_ranks",
-    ):
-        parallel[k] = _integer(parallel[k], f"parallel.{k}")
     from ..core.execution_plan import execution_plan
+    from ..core.dynamics_options import trajectory_batch_size
 
+    parallel = deepcopy(d.get("parallel", {}))
+    device = str(potential.get("device", ""))
+    if (device.startswith("cuda") and d.get("sampling", {}).get("engine") != "torch"
+            and not isinstance(potential, get_config_hook("LivePotentialSpec"))):
+        parallel.setdefault("mode", "gpu")
+    if parallel.get("mode") == "gpu" or parallel.get("backend") == "gpu":
+        params = potential.get("params", {})
+        if not device and isinstance(params, Mapping) and potential.get("provider", potential.get("type")) in ("native", "cabi"):
+            device = str(params.get("device", ""))
+        if device.startswith("cuda:"):
+            parallel.setdefault("devices", [device])
     try:
-        execution_plan(parallel)
-        from ..core.dynamics_options import trajectory_batch_size
+        plan = execution_plan(parallel)
+        parallel.pop("workers", None)
+        parallel.update(
+            backend=plan.backend, mode=plan.mode, trajectory_workers=plan.trajectory_workers,
+            bead_workers=plan.bead_workers, threads_per_rank=plan.threads,
+            pes_ranks=plan.pes_ranks, scheduling=plan.scheduling,
+            coordinator_ranks=plan.coordinator_ranks,
+        )
+        if "trajectory_batch_size" in parallel:
+            parallel["trajectory_batch_size"] = plan.trajectory_batch_size
         trajectory_batch_size({**d, "parallel": parallel})
     except ValueError as e:
         raise InputError(str(e)) from e

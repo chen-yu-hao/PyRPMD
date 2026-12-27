@@ -15,6 +15,7 @@ from ..config.input import (
     normalize_fes_task,
     unknown_fields,
 )
+from ..core.execution_plan import saved_parallel_options
 from ..core.io import (
     scoped_sys_path,
     write_json,
@@ -111,11 +112,12 @@ def _plan_umbrella_stage(config, system, options, dynamics, provider, inferred_r
             stages.extend(propagation_backend_plan(stage_config, system, potential=provider))
         elif not external:
             cv, _, windows = resolve_window_plan(stage_config, system)
-            steps = sum(
-                (int(sampling.get("equilibration_steps", 0)) + int(sampling.get("production_steps", 0)))
-                * int(sampling.get("replicas", 1))
-                for sampling in (window_sampling(stage_config, w) for w in windows)
-            )
+            steps = replicas = 0
+            for window in windows:
+                sampling = window_sampling(stage_config, window)
+                count = int(sampling.get("replicas", 1))
+                replicas += count
+                steps += count * (int(sampling.get("equilibration_steps", 0)) + int(sampling.get("production_steps", 0)))
             reason = backend = None
             sampler = fes_sampler(stage_config)
             if (
@@ -134,6 +136,12 @@ def _plan_umbrella_stage(config, system, options, dynamics, provider, inferred_r
                     observe=cv,
                 )
             add("umbrella", reason, steps=steps, backend=backend)
+            if not stage_config.get("adaptive_umbrella") and not stage_config.get("replica_exchange"):
+                from ..parallel import execution_plan
+                plan = execution_plan(stage_config.get("parallel"))
+                size = plan.trajectory_batch_size
+                tasks = (replicas + size - 1) // size
+                stages[-1].update(planned_tasks=tasks, max_concurrent=min(plan.trajectory_workers, tasks))
     except Exception as exc:
         add("umbrella", f"CV/bias plan unavailable: {exc}", backend="unknown")
 
@@ -432,6 +440,15 @@ def run_resolved(config, system, *, output=None, resume=False, init_from=None, i
         isinstance(config.get("sampling"), Mapping)
         and config["sampling"].get("engine") == "torch"
     )
+    parallel = config.get("parallel", {})
+    threads = parallel.get("threads_per_rank", 1)
+    if (threads > 1 and not is_torch_engine and parallel.get("backend") != "mpi"
+            and config["task"] in ("pimd", "diffusion", "fes", "rate", "surface_rate", "site_rate", "drpmd")):
+        from .resources import openmp_report
+
+        check = openmp_report(config, threads)
+        if not check["available"]:
+            raise RuntimeError(check["hint"])
     if ((is_materials_task and ("path_integral" not in config or is_torch_engine))
             or (is_torch_engine and config.get("task") != "rate")
             or getattr(system, "bond_constraints", ())):
@@ -559,7 +576,7 @@ def _resume_parallel(current, overrides):
             counts.append(int(value))
     if counts and any(value != counts[0] for value in counts):
         raise InputError("Resume workers, trajectory_workers and trajectory_groups overrides disagree")
-    merged = copy.deepcopy(current)
+    merged = copy.deepcopy(saved_parallel_options(current))
     merged.update(overrides)
     if counts:
         merged.pop("workers", None)
@@ -570,7 +587,8 @@ def _resume_parallel(current, overrides):
             and merged.get("backend", "serial") == "mpi"
         )
     try:
-        execution_plan(merged)
+        plan = execution_plan(merged)
+        merged.update(backend=plan.backend, mode=plan.mode)
     except (ValueError, TypeError) as error:
         raise InputError(str(error)) from error
     return merged
@@ -631,6 +649,8 @@ def _resume_with_path_scoped(path, config, system, *, parallel, execution, adapt
             return extend_run(path, max_time=target * config["dt_au"])
     if parallel is not None:
         config["parallel"] = _resume_parallel(config.get("parallel", {}), parallel)
+    elif "parallel" in config:
+        config["parallel"] = saved_parallel_options(config["parallel"])
     if execution is not None:
         allowed = {"loop_backend", "block_steps"}
         mapping = config["task"] == "nonadiabatic" and config["method"] in {"nrpmd", "sm-nrpmd"}
@@ -894,6 +914,8 @@ def analyze_run(directory, *, recompute=False, bins=None, bootstrap=None, diffus
             "'pyrpmd run' (it contains manifest.json and input/resolved.json)"
         )
     config = json.loads((path / "input" / "resolved.json").read_text())
+    if "parallel" in config:
+        config["parallel"] = saved_parallel_options(config["parallel"])
     from ..parallel import root_call
     from ..workflows.registry import get_workflow_handler, select_workflow_key
 

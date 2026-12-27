@@ -10,9 +10,9 @@ PyRPMD 分开配置任务传输方式 `parallel.backend` 和单条轨迹的势�
 | 配置 | 实际执行方式 | 适用情况 |
 | --- | --- | --- |
 | `backend="serial"`, `trajectory_workers=1` | 当前进程运行独立任务 | 调试、轻量任务 |
-| `trajectory_workers=n > 1`，非 MPI | `spawn` 启动 n 个轨迹进程，静态分配任务 | 单机并行轨迹、窗口或 replica |
+| `trajectory_workers=n > 1`，非 MPI | `spawn` 启动至多 n 个进程，进程数受本轮任务数限制 | 单机并行轨迹、窗口或 replica |
 | `mode="bead"`, `bead_workers=B > 1`，非 MPI | 每条并发轨迹持有 B 个持续 PES 子进程 | 较昂贵或不可重入的 PES |
-| `backend="mpi"` | G 个轨迹组，每组 B 个 rank | 单机多 rank 或跨节点 MPI |
+| `backend="mpi"` | G 个轨迹组，每组 B 个珠子分区、每个分区 R 个 rank | 单机多 rank 或跨节点 MPI |
 | `mode="gpu"` | 每个轨迹进程独立加载 GPU 模型，一次批处理全部珠子 | 单卡、多卡，每卡一条或多条并发轨迹 |
 
 `parallel.trajectory_batch_size` 另行控制每个 worker 内多少条独立轨迹合并一次
@@ -47,10 +47,36 @@ context；每张卡还可用 `trajectories_per_gpu` 运行多个 worker，显存
 `OPENBLAS_NUM_THREADS=1` 和 `MKL_NUM_THREADS=1`。对于很快的解析势，
 进程通信通常比 PES 本身更贵，优先增加独立轨迹。
 
+## 运行前核对并行度
+
+对并行输入执行 `pyrpmd validate INPUT`，查看 `resources.parallel` 中的轨迹槽数、
+可见逻辑 CPU 和超出 CPU 亲和性范围或任务不足的提示。`stages` 给出新计算首轮的
+并发上限，覆盖适用的副本批次、dRPMD 和回穿阶段。独立固定伞窗在
+`propagation_plan` 中按各窗的实际副本数报告 `planned_tasks` 和 `max_concurrent`。
+自适应轮次、已完成的检查点与提前终止会改变实际工作量。
+
+例如 4 条母链各连续采样 16 次，每次启动 2 对子轨迹，共有 4 个独立母链任务
+和 128 对子轨迹。若使用 32 个 worker 且每个任务处理 1 对子轨迹，母链阶段
+最多占用 4 个槽，子轨迹阶段最多占用 32 个槽。调优时保持母链数和采样量不变。
+
+通用调度器的 `workers`、`trajectory_workers` 与 `trajectory_groups` 必须一致。
+GPU 模式优先使用显式 `parallel.devices`。仅使用 NumPy 时设
+`threads_per_rank=1`。OpenMP 可对小体系使用较少线程。大批量 Cayley 传播在
+轨迹数少于线程数时还可按原子坐标分工，每个坐标的完整珠环由同一线程求解。
+
+静态 CPU dRPMD 的可用轨迹槽超过热母链数时，可在采样后将已保存的碰撞独立分派。
+这要求标准分类器、`mode="serial"`、`pes_ranks=1` 及可复用的独立帧势能面。
+`requires_independent_pes` 表示还需检查初始化后的势能对象。依赖历史的势能
+和自定义分类器保留逐链执行。短作业可能受额外的进程池启动开销影响。
+
+固定工作量下，加速比为 `T1 / Tp`，并行效率为 `T1 / (p * Tp)`。
+p 应计入分配的全部 CPU，包括独占调度核。完整工作流计时应包含进程启动和
+读写时间。任务铺满全部槽位并不能证明达到线性加速。
+
 ## MPI 拓扑
 
-静态调度要求 `MPI world size = G × B`，其中
-`G = trajectory_groups`，`B = bead_workers`。组首 rank 推进积分与轨迹状态；
+静态调度要求 `MPI world size = G × B × R`，其中
+`G = trajectory_groups`，`B = bead_workers`，`R = pes_ranks`。组首 rank 推进积分与轨迹状态；
 其余 rank 持续服务珠子 PES 请求。一次力调用使用本次提交坐标的结果，保持珠子
 顺序，不复用过期的异步力。时间步只在所属组内同步，不插入 world barrier。
 
@@ -66,8 +92,10 @@ coordinator_ranks = 0
 scheduling = "static"
 ```
 
-以上静态配置需要 8 个 MPI rank。`pes_ranks=1` 仍是唯一支持的值；单次 PES
-内部再嵌套 MPI 的 Q 层没有实现。静态调度仍是默认行为。
+以上静态配置需要 8 个 MPI rank。每个珠子分区默认只用 1 个 rank。
+LAMMPS 可以给每个分区分配独立的通信器和多个 rank。GPU 模式要求 `B = R = 1`。
+所有 rank 都要进入 MPI 后端，使用相同的调度拓扑和同序任务列表。执行器在
+分组前核对拓扑和任务数量，集体报告序列化错误，按帧顺序分发 float64 坐标。
 
 跨节点运行需要所有节点使用兼容的 MPI/mpi4py、Python、PyRPMD 和势能库。
 Python factory 必须能在每个执行进程中导入，数据文件须位于相同路径；输出目录
@@ -79,8 +107,8 @@ Python factory 必须能在每个执行进程中导入，数据文件须位于�
 
 Set `scheduling="dynamic"` to give the next independent task to whichever
 trajectory group finishes first. World rank 0 becomes a dedicated coordinator;
-the remaining ranks form `G` fixed groups of `B` bead ranks. Consequently,
-**world size must be `1 + G × B`**. For example:
+the remaining ranks form `G` fixed groups of `B × R` ranks. Consequently,
+**world size must be `1 + G × B × R`**. For example:
 
 ```toml
 [parallel]

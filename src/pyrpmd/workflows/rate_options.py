@@ -85,12 +85,30 @@ def _recrossing_dynamics(config):
     return method, scale
 
 
+def recrossing_counts(config):
+    """Initial independent chains and the serial draws and child pairs per chain."""
+    raw = _recrossing_spec(config)
+    sampling = config.get("sampling", {})
+    return {
+        "parent_replicas": checked_integer(
+            raw.get("parent_replicas", 2), "recrossing.parent_replicas"
+        ),
+        "parent_samples": checked_integer(
+            raw.get("parent_samples", sampling.get("parents", 4)),
+            "recrossing.parent_samples",
+        ),
+        "child_pairs": checked_integer(
+            raw.get("child_pairs", raw.get("child_pairs_per_parent", 2)),
+            "recrossing.child_pairs",
+        ),
+    }
+
+
 def _recrossing_options(config):
     raw = _recrossing_spec(config)
     _recrossing_dynamics(config)
     _parent_thermostat(config)
     dt = config["dt_au"]
-    sampling = config["sampling"]
 
     def steps(name, duration, default):
         minimum = 0 if name == "equilibration_steps" else 1
@@ -101,20 +119,10 @@ def _recrossing_options(config):
         )
 
     values = {
-        "parent_replicas": checked_integer(
-            raw.get("parent_replicas", 2), "recrossing.parent_replicas"
-        ),
-        "parent_samples": checked_integer(
-            raw.get("parent_samples", sampling.get("parents", 4)),
-            "recrossing.parent_samples",
-        ),
+        **recrossing_counts(config),
         "equilibration_steps": steps("equilibration_steps", "equilibration", "20 fs"),
         "parent_interval_steps": steps(
             "parent_interval_steps", "parent_interval", "5 fs"
-        ),
-        "child_pairs": checked_integer(
-            raw.get("child_pairs", raw.get("child_pairs_per_parent", 2)),
-            "recrossing.child_pairs",
         ),
         "child_steps": steps("child_steps", "child_time", "50 fs"),
         "plateau_fraction": float(raw.get("plateau_fraction", 0.25)),

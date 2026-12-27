@@ -278,6 +278,18 @@ def test_mbar_extension_matches_continuous_supported_pmf_and_recrossing(tmp_path
                                          "reference": reference}, result)
 
 
+def test_extension_authenticates_original_input_with_stale_saved_workers(saved_run):
+    path = saved_run / "input/resolved.json"
+    saved = read_json(path)
+    saved["parallel"].update(workers=7, trajectory_workers=1)
+    path.write_text(json.dumps(saved))
+    immutable = immutable_original(saved_run)
+    result = extend_run(saved_run, production_steps=LONG)
+    assert result["extensions"]["input_sha256"] == immutable["input/resolved.json"]
+    assert resume_run(saved_run) == result
+    assert immutable_original(saved_run) == immutable
+
+
 def test_same_budget_and_ordinary_resume_leave_scientific_artifacts_unchanged(saved_run):
     result = extend_run(saved_run, production_steps=LONG)
     before = file_hashes(saved_run, include_progress=False)

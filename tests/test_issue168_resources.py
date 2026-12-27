@@ -111,3 +111,75 @@ def test_validate_valid_but_not_ready_and_prepare_skips_numerical_work(tmp_path,
     assert prepare(starter["input"], numerical=True)["ready"] is False
     assert seen == [False]
     assert not (tmp_path / "project/run").exists()
+
+
+@pytest.mark.parametrize("device", [2, "cuda:2", ["02"]])
+def test_gpu_probe_uses_the_same_device_ids_as_dispatch(device):
+    report = resources.resource_report({
+        "potential": {"provider": "cabi"}, "parallel": {"mode": "gpu", "devices": device},
+    })
+    assert report["checks"]["native_gpu"]["devices"] == ["cuda:2"]
+
+
+def test_rate_parallel_bounds_keep_chain_samples_sequential(monkeypatch):
+    monkeypatch.setattr(resources.os, "sched_getaffinity", lambda pid: {0, 1, 2, 3}, raising=False)
+    report = resources.resource_report({
+        "task": "rate", "parallel": {"workers": 32}, "sampling": {}, "dt_au": 0.1,
+        "recrossing": {"parent_replicas": 4, "parent_samples": 16, "child_pairs": 2, "child_batch_pairs": 3},
+    })
+    assert report["available"]
+    capacity = report["parallel"]
+    assert capacity["stages"]["recrossing_parents"] == {"tasks": 4, "max_concurrent": 4}
+    assert capacity["stages"]["recrossing_children"] == {"tasks": 43, "max_concurrent": 32}
+    assert any("affinity" in message for message in capacity["warnings"])
+
+
+def test_pimd_capacity_counts_batches_and_warns_about_idle_bead_workers():
+    report = resources.resource_report({"task": "pimd", "beads": 4, "sampling": {"replicas": 5},
+        "parallel": {"workers": 4, "trajectory_batch_size": 3}})
+    assert report["parallel"]["stages"]["replicas"] == {"tasks": 2, "max_concurrent": 2}
+    report = resources.resource_report({"beads": 4, "parallel": {"bead_workers": 8}})
+    assert any("bead_workers" in m for m in report["parallel"]["warnings"])
+
+
+def test_native_threads_probe_detects_missing_openmp(monkeypatch):
+    thermal = pytest.importorskip("pyrpmd._thermal")
+    monkeypatch.setattr(thermal, "has_openmp", lambda: False)
+    report = resources.resource_report({"task": "pimd", "sampling": {"engine": "native"},
+                                        "parallel": {"threads_per_rank": 2}})
+    assert not report["available"] and not report["checks"]["openmp"]["available"]
+
+
+def test_numpy_dynamics_does_not_claim_openmp_readiness(tmp_path):
+    from pyrpmd.runner import run
+    from test_runner_ux import small_fes
+
+    config = small_fes()
+    config.update(native=False, parallel={"threads_per_rank": 2})
+    report = resources.resource_report(config)
+    assert not report["available"] and not report["checks"]["openmp"]["available"]
+    with pytest.raises(RuntimeError, match="OpenMP"):
+        run(config, output=tmp_path / "unsupported")
+    assert not (tmp_path / "unsupported").exists()
+
+
+def test_fixed_windows_report_replica_batches_not_just_window_count():
+    from test_runner_ux import small_fes
+
+    config = small_fes()
+    config["sampling"]["replicas"] = 5
+    config["parallel"] = {"workers": 8, "trajectory_batch_size": 2}
+    stage, = prepare(config)["propagation_plan"]
+    assert stage["stage"] == "umbrella"
+    assert (stage["planned_tasks"], stage["max_concurrent"]) == (3, 3)
+
+
+def test_drpmd_capacity_does_not_assume_undeclared_pes_independence():
+    config = {"task": "drpmd", "parallel": {"workers": 8}, "sampling": {"parents": 2},
+              "collision": {"trajectories": 50}}
+    stages = resources.resource_report(config)["parallel"]["stages"]
+    assert stages["thermal_parents"]["max_concurrent"] == 2
+    assert stages["independent_collisions"]["requires_independent_pes"]
+    config["parallel"]["reuse_potentials"] = False
+    stages = resources.resource_report(config)["parallel"]["stages"]
+    assert "independent_collisions" not in stages

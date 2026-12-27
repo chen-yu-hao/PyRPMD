@@ -124,8 +124,10 @@ def test_dynamic_children_retain_parent_chains_and_exact_results(tmp_path):
 
 
 @pytest.mark.parametrize("resume_dynamic", [False, True])
-def test_queue_interruption_resumes_without_resampling(tmp_path, resume_dynamic):
+@pytest.mark.parametrize("scheduling", ["static", "dynamic"])
+def test_queue_interruption_resumes_without_resampling(tmp_path, resume_dynamic, scheduling):
     dynamic = _dynamic_config()
+    dynamic["parallel"].update(scheduling=scheduling, trajectory_groups=4)
     reference = drpmd.run_drpmd(dynamic, system(), tmp_path / "reference", executor=_OrderedExecutor())
 
     class Interrupted(_OrderedExecutor):
@@ -153,3 +155,92 @@ def test_static_checkpoint_can_resume_with_dynamic_dispatch(tmp_path):
     dynamic["resume"] = True
     result = drpmd.run_drpmd(dynamic, system(), tmp_path, executor=_OrderedExecutor())
     assert result["records"] == reference["records"]
+
+
+@pytest.mark.parametrize("scheduling", ["static", "dynamic"])
+def test_idle_slots_take_independent_collisions_with_one_shot_executor(tmp_path, scheduling):
+    value = config()
+    value["sampling"].pop("parents")
+    expected = drpmd.run_drpmd(value, system(), tmp_path / "reference")
+    value["parallel"] = {"backend": "process", "trajectory_workers": 4, "scheduling": scheduling}
+    phases = []
+
+    class LazyExecutor:
+        def map(self, function, tasks):
+            phases.append((function, len(tasks)))
+            if function is drpmd._collision_task:
+                assert [task["trajectory_id"] for task in tasks] == list(range(5))
+                assert all("trajectory_ids" not in task for task in tasks)
+            return map(function, reversed(tasks))
+
+    actual = drpmd.run_drpmd(value, system(), tmp_path / "split", executor=LazyExecutor())
+    assert phases == [(drpmd._parent_task, 2), (drpmd._collision_task, 5)]
+    assert _physical_records(actual) == _physical_records(expected)
+    assert actual["parent_thermal_steps"] == expected["parent_thermal_steps"]
+    _compare_states(tmp_path / "reference", tmp_path / "split")
+    for path in (tmp_path / "reference/checkpoints").glob("parent-*.npz"):
+        old, before = drpmd.load_parent_checkpoint(path)
+        new, after = drpmd.load_parent_checkpoint(tmp_path / "split/checkpoints" / path.name)
+        assert old["rng"] == new["rng"]
+        for key in ("q", "p"):
+            np.testing.assert_array_equal(before[key], after[key])
+
+
+@pytest.mark.parametrize("metadata", [
+    {}, {"trajectory_batch_safe": True, "stateful": True},
+    {"trajectory_batch_safe": True, "reuse_across_tasks": False},
+    {"trajectory_batch_safe": True, "history_dependent": True},
+])
+def test_static_keeps_undeclared_or_stateful_provider_with_parent(tmp_path, monkeypatch, metadata):
+    from pyrpmd.potentials import FreePotential
+
+    value = config()
+    value["parallel"] = {"backend": "process", "trajectory_workers": 3}
+    provider = FreePotential()
+    provider.metadata = metadata
+    monkeypatch.setattr(drpmd, "make_task_potential", lambda *args: provider)
+
+    class Inline:
+        def map(self, function, tasks):
+            assert function is drpmd._parent_task
+            return map(function, tasks)
+
+    result = drpmd.run_drpmd(value, system(), tmp_path, executor=Inline())
+    assert result["parent_thermal_steps"] == {"0": 14}
+    assert [row["trajectory_id"] for row in result["records"]] == list(range(5))
+
+
+@pytest.mark.parametrize("scheduling,custom_factory,expected", [
+    ("static", False, 2),  # One sampling PES, one lease for all collisions on this worker.
+    ("static", True, 6),
+    ("dynamic", False, 6),
+])
+def test_collision_provider_lifetime(tmp_path, monkeypatch, scheduling, custom_factory, expected):
+    from pyrpmd.parallel import execution_context
+    from pyrpmd.potentials import FreePotential
+
+    opened, closed = [], []
+
+    def create(spec, system):
+        provider = FreePotential()
+        opened.append(provider)
+        provider.close = lambda: closed.append(provider)
+        return provider
+
+    if custom_factory:
+        monkeypatch.setattr(drpmd, "make_task_potential", create)
+    else:
+        monkeypatch.setattr("pyrpmd.potentials.make_potential", create)
+
+    value = config()
+    value["parallel"] = {"backend": "process", "trajectory_workers": 2, "scheduling": scheduling}
+
+    class OneWorker:
+        def map(self, function, tasks):
+            with execution_context(execution_plan(value["parallel"]), 0):
+                return list(map(function, tasks))
+
+    result = drpmd.run_drpmd(value, system(), tmp_path, executor=OneWorker())
+    assert len(result["records"]) == 5
+    assert len(opened) == expected
+    assert closed == opened

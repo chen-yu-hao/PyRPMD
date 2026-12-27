@@ -99,7 +99,9 @@ def resolve_parent_count(config, *, legacy=False):
     if "parents" in sampling:
         return min(n, _integer(sampling["parents"], "sampling.parents"))
     if legacy or config.get("initial_ensemble"):
-        plan = execution_plan(config.get("parallel"))
+        from pyrpmd.core.execution_plan import saved_parallel_options
+        parallel = config.get("parallel", {})
+        plan = execution_plan(saved_parallel_options(parallel) if legacy else parallel)
         slots = plan.trajectory_groups if plan.backend == "mpi" else plan.trajectory_workers
         return min(n, slots)
     return min(n, 2)
@@ -182,11 +184,22 @@ def _prepare_output(output):
     return str(out.resolve())
 
 
+def can_defer_static_collisions(config, plan, parents):
+    """The initialized provider must also confirm frame independence."""
+    return (plan.trajectory_workers > parents and config["collision"]["trajectories"] > parents
+            and plan.mode == "serial" and plan.pes_ranks == 1 and plan.reuse_potentials
+            and not config.get("nonadiabatic") and not (config.get("outcomes") or {}).get("factory"))
+
+
 def _deferred_collision_tasks(parent_tasks, sampled):
     complete = {record["trajectory_id"] for parent in sampled for record in parent["records"]}
-    return [dict(task, trajectory_id=trajectory_id)
-            for task in parent_tasks for trajectory_id in task["trajectory_ids"]
-            if trajectory_id not in complete]
+    pending = []
+    for task in parent_tasks:
+        # A queued collision needs only its own ID, not the entire parent allocation.
+        shared = task.copy()
+        ids = shared.pop("trajectory_ids")
+        pending.extend(dict(shared, trajectory_id=i) for i in ids if i not in complete)
+    return pending
 
 
 def _write_dynamic_summary(sampled, collisions, config, system, output, expected):
@@ -288,16 +301,25 @@ def run_drpmd(config, system, output, executor=None):
     # Independent selected states already sample and propagate in one task;
     # only thermal parents need a separate collision queue after sampling.
     split_collisions = plan.scheduling == "dynamic" or batch_size > 1
-    dynamic = split_collisions and not state_selected
-    if dynamic:
+    defer = None
+    if not state_selected:
+        if split_collisions:
+            defer = "sample_only"
+        elif can_defer_static_collisions(config, plan, parents):
+            defer = "defer_if_independent"
+    if defer:
         for task in tasks:
-            task["sample_only"] = True
+            task[defer] = True
     work = ([dict(task, trajectory_ids=[trajectory_id])
              for task in tasks for trajectory_id in task["trajectory_ids"]]
             if split_collisions and state_selected else tasks)
     results = map_trajectory_tasks(worker, work, config, executor)
-    if dynamic:
+    # External executors may return a one-shot iterator. MPI non-root ranks return None.
+    if executor is not None and results is not None:
+        results = list(results)
+    if defer:
         collisions = root_call(_deferred_collision_tasks, tasks, results)
-        records = map_trajectory_tasks(_collision_task, collisions, config, executor)
-        return root_call(_write_dynamic_summary, results, records, config, system, directory, n)
+        if collisions:
+            records = map_trajectory_tasks(_collision_task, collisions, config, executor)
+            return root_call(_write_dynamic_summary, results, records, config, system, directory, n)
     return root_call(_write_summary, results, config, system, directory, n)

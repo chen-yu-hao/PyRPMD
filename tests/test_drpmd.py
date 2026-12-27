@@ -62,6 +62,16 @@ class CollisionTests(unittest.TestCase):
         c["collision"]["trajectories"] = 1
         self.assertEqual(drpmd.resolve_parent_count(c), 1)
 
+    def test_legacy_thermal_parents_use_effective_saved_workers(self):
+        c = config()
+        c["sampling"].pop("parents")
+        c["parallel"] = {"workers": 1, "trajectory_workers": 4}
+        self.assertEqual(drpmd.resolve_parent_count(c, legacy=True), 4)
+        self.assertEqual(c["parallel"]["workers"], 1)
+        c["parallel"]["trajectory_groups"] = 2
+        with self.assertRaisesRegex(ValueError, "disagree"):
+            drpmd.resolve_parent_count(c, legacy=True)
+
     def test_constants_match_other_rate_workflows(self):
         self.assertEqual(drpmd.KB, KB_AU)
         self.assertEqual(drpmd.RATE_AU_TO_CM3_S, AU_RATE_TO_CM3_S)

@@ -453,7 +453,9 @@ class JobSpec:
             elif key == "output":
                 table("output")["directory"] = str(Path(value).resolve())
             elif key == "workers":
+                value = _integer(value, "parallel.workers")
                 p = table("parallel")
+                p.pop("workers", None)
                 if "trajectory_groups" in p and p["trajectory_groups"] != value:
                     p.pop("trajectory_groups")
                 p["trajectory_workers"] = value

@@ -103,8 +103,9 @@ mpiexec -n 4 pyrpmd run examples/drpmd/mpi.py --output runs/mpi-first
 mpiexec -n 4 pyrpmd resume runs/mpi-first
 ```
 
-The world size equals `trajectory_groups * bead_workers`. With static scheduling, `pes_ranks=1` and
-`coordinator_ranks=0`; each bead PES partition runs on its assigned rank. All nodes need the same code,
+Static scheduling uses `trajectory_groups * bead_workers * pes_ranks` ranks and
+`coordinator_ranks=0`. The default `pes_ranks=1` assigns one rank to each bead partition.
+LAMMPS also supports multiple ranks per partition. All nodes need the same code,
 environment and model paths and a shared output directory.
 
 ## Dynamic MPI work queue
@@ -122,9 +123,9 @@ bead_workers = 2
 threads_per_rank = 1
 ```
 
-This uses `1 + trajectory_groups * bead_workers` ranks: five in this example. World rank 0
-coordinates the queue; each free group requests another task. The static layout remains the
-default. `pes_ranks=1` still applies. In GPU mode the coordinator consumes no GPU slot.
+Dynamic scheduling uses `1 + trajectory_groups * bead_workers * pes_ranks` ranks,
+giving five here. World rank 0 coordinates the queue. Each available group requests
+another task. In GPU mode the coordinator consumes no GPU slot.
 Single-host CPU ensembles (`backend="process"`, `mode="serial"`, `bead_workers=1`,
 `coordinator_ranks=0`) also support `scheduling="dynamic"` using bounded spawn workers; see
 [dynamic CPU trajectory scheduling](https://github.com/chen-yu-hao/PyRPMD/blob/main/docs/process-scheduling.md).
