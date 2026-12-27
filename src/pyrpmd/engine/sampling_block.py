@@ -109,8 +109,8 @@ def _eligibility(dynamics, bias, cv):
     if not all(name not in kernel.__dict__ and getattr(CayleyIntegrator, name, None) is original
                for name, original in _PILE_INTEGRATOR_METHODS.items()):
         raise NativeUnavailableError("custom sampling integrator methods require the Python path")
-    if dynamics.nbeads > 8 and dynamics.nbeads & (dynamics.nbeads - 1):
-        raise NativeUnavailableError("native sampling supports P<=8 or power-of-two bead counts")
+    if not kernel._supports_native_sampling_size:
+        raise NativeUnavailableError("native sampling requires P<=8, a power-of-two ring or a supported mixed-radix FFT")
     if dynamics.native is not True:
         raise NativeUnavailableError("compiled native sampling was not requested")
     native = getattr(kernel, "_native", None)
@@ -276,7 +276,7 @@ def _python_sampling_block(dynamics, state, steps, *, thermostat, method,
         fused_sampler = (
             stochastic and dynamics.loop_backend == "auto"
             and hasattr(kernel._native, "sample_free")
-            and (P <= 8 or P & (P - 1) == 0)
+            and kernel._supports_native_sampling_size
         )
         if fused_sampler:
             decay, amplitude, scale, fixed = dynamics._pile_coefficients(

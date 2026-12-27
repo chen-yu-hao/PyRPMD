@@ -298,6 +298,11 @@ rejected; changing the seed for a restart is allowed because saved RNG state is
 restored. The C++ RNG and Gaussian cache have a different sequence from the old
 NumPy path. Bitwise restart is tested within the same standard-library/backend;
 RNG ABI fingerprints reject incompatible C++ standard-library implementations.
+For `P >= 32` with `P = r * 2^k` and `r` in {3, 5, 7}, the mixed-radix FFT
+changes the reduction order. `NativeEnsemble` includes the transform version in
+its checkpoint fingerprint for these rings. Finish an existing trajectory on
+its original build or start a fresh run on the new build. Other bead counts
+retain their previous fingerprints.
 Python signals are handled after a native block returns, so choose checkpoint
 block lengths with interruption latency in mind. There are no Python checkpoints
 inside one continuous C++ block.

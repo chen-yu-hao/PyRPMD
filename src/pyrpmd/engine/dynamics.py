@@ -922,9 +922,7 @@ class Dynamics:
             not fragment_data and self.loop_backend == "auto"
             and type(self) is Dynamics and type(kernel) is CayleyIntegrator
             and hasattr(kernel._native, "sample_free")
-            # The dependency-free native DFT is useful only for small rings.
-            # Keep the FFT/NumPy route for larger non-power-of-two sizes.
-            and (self.nbeads <= 8 or self.nbeads & (self.nbeads - 1) == 0)
+            and kernel._supports_native_sampling_size
             and all(name not in kernel.__dict__
                     and getattr(CayleyIntegrator, name, None) is original
                     for name, original in _PILE_INTEGRATOR_METHODS.items())

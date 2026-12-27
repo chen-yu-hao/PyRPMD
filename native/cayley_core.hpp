@@ -74,9 +74,8 @@ struct Cayley {
             }
         }
         if (scheme == 1) {
-            // Keep the small-ring summation path; larger power-of-two rings
-            // use O(P log P) transforms in every native propagation API.
-            spectral_exact = p >= 32 && fourier->radix2;
+            // Keep the circulant sum for small rings and direct DFT plans.
+            spectral_exact = p >= 32 && fourier->leaf_size < p;
             if (spectral_exact) {
                 exact_a.resize(static_cast<size_t>(p));
                 exact_b.resize(static_cast<size_t>(p));
@@ -144,8 +143,12 @@ struct Cayley {
         for (Py_ssize_t k = beads - 1; k-- > 0;) x[k] = (x[k] + alpha * x[k + 1]) * invdiag[static_cast<size_t>(k)];
     }
 
+    Py_ssize_t spectral_workspace() const {
+        return (fourier->radix2 ? 4 : 6) * beads;
+    }
+
     Py_ssize_t workspace_size() const {
-        return (spectral_exact ? 4 * beads : scheme == 1 ? 2 * beads : scheme == 0 ? beads + 2 : beads) * nd;
+        return (spectral_exact ? spectral_workspace() : scheme == 1 ? 2 * beads : scheme == 0 ? beads + 2 : beads) * nd;
     }
 
     void propagate(double* q, double* p, double* workspace) const { propagate(q, q, p, workspace); }
@@ -274,13 +277,14 @@ struct Cayley {
         if (n == 1) { q[j] = q0[j] + dt * p[j] / m; return; }
         if (scheme == 1) {
             if (spectral_exact) {
-                double* qr = workspace + 4 * j * n;
+                double* qr = workspace + j * spectral_workspace();
                 double* qi = qr + n;
                 double* pr = qi + n;
                 double* pi = pr + n;
+                double* temporary = pi + n;
                 for (Py_ssize_t b = 0; b < n; ++b) { qr[b] = q0[b * dims + j]; pr[b] = p[b * dims + j]; qi[b] = pi[b] = 0.; }
-                fourier->transform(qr, qi, nullptr);
-                fourier->transform(pr, pi, nullptr);
+                fourier->transform(qr, qi, temporary);
+                fourier->transform(pr, pi, temporary);
                 for (Py_ssize_t k = 0; k < n; ++k) {
                     const size_t kk = static_cast<size_t>(k);
                     const double xr = qr[k], xi = qi[k], vr = pr[k], vi = pi[k];
@@ -289,8 +293,8 @@ struct Cayley {
                     pr[k] = exact_a[kk] * vr - exact_c[kk] * m * xr;
                     pi[k] = exact_a[kk] * vi - exact_c[kk] * m * xi;
                 }
-                fourier->transform(qr, qi, nullptr, true);
-                fourier->transform(pr, pi, nullptr, true);
+                fourier->transform(qr, qi, temporary, true);
+                fourier->transform(pr, pi, temporary, true);
                 for (Py_ssize_t b = 0; b < n; ++b) { q[b * dims + j] = qr[b]; p[b * dims + j] = pr[b]; }
                 return;
             }

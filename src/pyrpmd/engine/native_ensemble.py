@@ -21,6 +21,7 @@ from typing import Any
 
 import numpy as np
 
+from .plan import _uses_mixed_radix
 from ..core.checkpoint import atomic_savez_uncompressed, load_checkpoint
 from ..core.validation import finite_real, integer_count
 from ..potentials.native import (
@@ -474,6 +475,8 @@ class NativeEnsemble:
         physics.update(potential_identity=self._potential_identity, initial_cell=h.tolist(),
                        fixed_positions=coordinates[0, fixed.astype(bool)].tolist(),
                        rng_abi=rng_abi, format=_FORMAT)
+        if _uses_mixed_radix(_thermal, self.beads):
+            physics["ring_transform"] = "mixed-radix-v1"
         if self._report_gle_parameters:
             # New parameter records carry their calibration and source into
             # restart identity. Legacy explicit matrices keep their old hash.

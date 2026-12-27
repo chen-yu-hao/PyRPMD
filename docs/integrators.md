@@ -108,15 +108,14 @@ fragment projections and centroid-RATTLE constraints. The GIL is released for
 the native block. A custom Python PES/CV/bias keeps its existing compatibility
 path; choosing a different integrator does not bypass a Python callback.
 
-The NumPy exact-normal-mode reference uses FFTs. The dependency-free C++ exact
-normal-mode implementation now uses an immutable radix-2 Fourier plan for
-power-of-two rings with `P>=32`, requiring `O(P*log(P)*N)` work per free step.
-Smaller and non-power-of-two rings retain the precomputed circulant kernels
-and `O(P^2*N)` summation. Both use `O(P*N)` per-call workspace and `O(P)` plan
-storage. Cayley and explicit Verlet remain `O(P*N)`. The FFT changes floating
-point reduction order, not the selected normal-mode map; different backends
-are compared with numerical tolerances. Compare full PES workloads before
-choosing an integration method for performance.
+The NumPy exact-normal-mode reference uses FFTs. For `P >= 32`, the native
+exact normal-mode step uses an FFT when `P = r * 2^k` with `r` in {1, 3, 5, 7}.
+This covers rings such as 96, 128, 160 and 192 beads and costs `O(P*log(P)*N)`
+per free step. Other rings retain the precomputed circulant kernels and
+`O(P^2*N)` summation. Both use `O(P*N)` per-call workspace and `O(P)` plan
+storage. Cayley and explicit Verlet remain `O(P*N)`. The FFT changes the
+order of floating-point reductions. Compare different builds using numerical
+tolerances and measure the full workload with the intended PES.
 
 `native="required"` requires the selected compiled integrator. An old extension
 which only advertises Cayley cannot execute another scheme accidentally:
@@ -149,10 +148,9 @@ An explicit mismatch raises before changing the state. The OU step uses real
 orthogonal normal modes, internal friction `gamma_k=2*omega_k`, user-provided
 positive `gamma_centroid` in inverse atomic time, and variance `m*P/beta`.
 With `loop_backend="auto"`, an unchanged built-in sampler uses the native
-`sample_free` kernel for power-of-two rings and small rings (`P<=8`). It fuses
-both half maps and OU in one Fourier-space visit, with cached damping and
-private per-call workspace. Larger non-power-of-two rings keep the NumPy
-reference to avoid a slow direct DFT. The fixed-atom mask excludes those rings
+`sample_free` kernel for `P<=8`, powers of two and the mixed-radix FFT sizes
+above. It fuses both half maps and OU in one Fourier-space visit, with cached
+damping and private per-call workspace. Other sizes keep the NumPy reference. The fixed-atom mask excludes those rings
 from transforms and keeps every fixed bead exactly pinned.
 
 Python still evaluates the two physical forces and draws the same real-mode

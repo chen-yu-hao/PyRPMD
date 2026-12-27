@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import threading
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -43,7 +44,7 @@ THERMOSTATS = ["none", "andersen", "langevin", "pile-l", "pile-g", "svr",
 
 
 @pytest.mark.parametrize("mode", THERMOSTATS)
-@pytest.mark.parametrize("beads", [1, 3, 4])
+@pytest.mark.parametrize("beads", [1, 3, 4, 96])
 def test_exact_block_and_restart_identity(mode, beads, tmp_path):
     thermostat = gle(mode, beads) if "gle" in mode or mode == "piglet" else mode
     whole, split = make(beads=beads, thermostat=thermostat), make(beads=beads, thermostat=thermostat)
@@ -146,6 +147,41 @@ def test_free_ring_matches_existing_dynamics(integrator, beads):
     e.run(50)
     np.testing.assert_allclose(e.state()["q"], reference.q, rtol=2e-10, atol=2e-11)
     np.testing.assert_allclose(e.state()["p"], reference.p, rtol=2e-10, atol=2e-11)
+
+
+@pytest.mark.parametrize("beads,integrator", [(192, "cayley-bcb"), (320, "normal-mode-bab")])
+def test_non_power_of_two_pile_l_matches_numpy(beads, integrator):
+    from pyrpmd.dynamics import Dynamics, State
+    from pyrpmd.potentials import HarmonicPotential
+
+    q, p = np.random.default_rng(42).normal(scale=.1, size=(2, beads, 2, 3))
+    masses = np.array([1., 2.])
+    thermostat = {"mode": "pile-l", "rng": "mt19937_64"}
+    engine = make(q=q, p=p, thermostat=thermostat, integrator=integrator)
+    # With the same seed, Maxwell initialization exposes the first P*N*3
+    # Gaussian draws in the order used by the real-mode PILE-L bath.
+    draws = make(q=q, thermostat=thermostat, integrator=integrator).state()
+    noise = draws["p"] / np.sqrt(masses[None, :, None] * beads / 2.)
+    dyn = Dynamics(HarmonicPotential(k=.7), masses, 2., beads, .025, integrator=integrator, native=False)
+    dyn.rng = SimpleNamespace(bit_generator=dyn.rng.bit_generator, normal=lambda size: noise)
+    reference = State(q, p)
+    dyn.sample_step(reference)
+    engine.run(1)
+    result = engine.state()
+    np.testing.assert_allclose(result["q"], reference.q, rtol=2e-12, atol=8e-13)
+    np.testing.assert_allclose(result["p"], reference.p, rtol=2e-12, atol=8e-12)
+    assert result["rng"] == draws["rng"]
+
+
+def test_mixed_ring_restart_distinguishes_legacy_transform(monkeypatch):
+    from pyrpmd import _thermal
+
+    mixed = make(beads=96)
+    radix2 = make(beads=64)
+    monkeypatch.delattr(_thermal, "MIXED_RADIX_FFT_API", raising=False)
+    assert make(beads=64).fingerprint == radix2.fingerprint
+    with pytest.raises(ValueError, match="physics/backend differs"):
+        mixed.restore(make(beads=96).state())
 
 
 def test_svr_zero_kinetic_energy_is_finite():

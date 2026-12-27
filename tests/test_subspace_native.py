@@ -36,7 +36,7 @@ def test_native_spline_matches_scipy_at_knots_boundaries_and_outside(dimension):
         (points < [a[0] for a in m.axes]) | (points > [a[-1] for a in m.axes]), axis=1))
 
 
-@pytest.mark.parametrize("beads", [1, 2, 5, 8, 32])
+@pytest.mark.parametrize("beads", [1, 2, 5, 8, 32, 96, 160])
 @pytest.mark.parametrize("constrained", [False, True])
 def test_native_proposal_matches_python_free_ring_and_force_steps(beads, constrained):
     m = model(2)

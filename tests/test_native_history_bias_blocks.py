@@ -75,12 +75,13 @@ def test_andersen_history_blocks_match_scalar_reference(tmp_path, monkeypatch):
 
 
 def test_grid_and_pile_l_history_blocks_match_scalar_reference(tmp_path, monkeypatch):
-    for thermostat, grid in (("andersen", True), ("pile-l", False)):
+    for thermostat, grid, beads in (("andersen", True, 3), ("pile-l", False, 3), ("pile-l", False, 48)):
         config = _config(thermostat=thermostat, grid=grid)
-        blocked = _run(config, tmp_path / f"blocked-{thermostat}-{grid}")
+        config["beads"] = beads
+        blocked = _run(config, tmp_path / f"blocked-{thermostat}-{grid}-{beads}")
         original = biased_sampling._history_block
         monkeypatch.setattr(biased_sampling, "_history_block", lambda *args, **kwargs: False)
-        scalar = _run(config, tmp_path / f"scalar-{thermostat}-{grid}")
+        scalar = _run(config, tmp_path / f"scalar-{thermostat}-{grid}-{beads}")
         monkeypatch.setattr(biased_sampling, "_history_block", original)
         _assert_same(blocked, scalar)
         assert blocked["propagation"]["native_steps"] == 27

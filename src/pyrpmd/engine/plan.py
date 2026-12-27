@@ -55,6 +55,12 @@ class State:
         return State(self.q, self.p, self.step, self.time)
 
 
+def _uses_mixed_radix(native, beads):
+    """Match RingFFT's small odd factors only on builds that implement them."""
+    return (beads >= 32 and getattr(native, "MIXED_RADIX_FFT_API", 0) >= 1
+            and beads // (beads & -beads) in (3, 5, 7))
+
+
 def native_capabilities():
     try:
         mod = importlib.import_module("pyrpmd._native")
@@ -145,6 +151,11 @@ class CayleyIntegrator:
             args = (self.masses.tolist(), self.beta, self.nbeads, self.dt, self.threads)
             self._context = self._native.create(*args) if self.scheme == "cayley-bcb" else self._native.create(*args, self.scheme)
         self.native = self._native is not None
+
+    @property
+    def _supports_native_sampling_size(self):
+        p = self.nbeads
+        return p <= 8 or p & (p - 1) == 0 or _uses_mixed_radix(self._native, p)
 
     @property
     def scheme(self):
