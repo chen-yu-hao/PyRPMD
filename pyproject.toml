@@ -57,7 +57,7 @@ xtb = ["tblite>=0.4"]
 pyscf = ["pyscf>=2.6"]
 analysis = ["pymbar>=4", "matplotlib>=3.8"]
 plots = ["matplotlib>=3.8"]
-test = ["pytest>=8", "pytest-xdist>=3.5"]
+test = ["pytest>=8", "pytest-xdist>=3.5", "PyYAML>=6"]
 pesgen = ["pyscf>=2.8,<3"]
 docs = ["sphinx>=8.2,<9", "myst-parser>=4,<5", "pydata-sphinx-theme>=0.16,<0.17"]
 
