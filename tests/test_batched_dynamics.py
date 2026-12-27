@@ -257,12 +257,31 @@ def test_reused_pes_force_buffer_is_not_mutated_or_retained():
     {"ring_polymer_coupled": True, "trajectory_batch_safe": True},
     {"stateful": True, "trajectory_batch_safe": True},
     {"capabilities": {"stateful": True}, "trajectory_batch_safe": True},
+    {"batch_independent": np.bool_(False), "trajectory_batch_safe": True},
+    {"capabilities": {"stateful": np.bool_(True)}, "trajectory_batch_safe": True},
+    {"capabilities": {"time_dependent": True}, "trajectory_batch_safe": True},
+    {"trajectory_batch_safe": True, "stateful": "false"},
+    {"trajectory_batch_safe": 1},
 ])
 def test_unsafe_and_undeclared_custom_provider_is_rejected(metadata):
     provider = CountedFree()
     provider.metadata = metadata
     with pytest.raises(ValueError):
         validate_batch_potential(provider)
+
+
+def test_numpy_booleans_preserve_frame_contracts_in_sampling_and_finite_differences():
+    from pyrpmd.engine.instanton import can_batch_independent_frames
+    from pyrpmd.workflows._pes_helpers import _can_batch_independent_frames
+
+    provider = CountedFree()
+    provider.metadata = {"batch_independent": np.bool_(True), "stateful": np.bool_(False)}
+    validate_batch_potential(provider)
+    for check in (can_batch_independent_frames, _can_batch_independent_frames):
+        assert check(provider)
+        provider.metadata["stateful"] = np.bool_(True)
+        assert not check(provider)
+        provider.metadata["stateful"] = np.bool_(False)
 
 
 def test_python_adapter_preserves_unit_conversion_and_declaration():
@@ -320,9 +339,10 @@ def test_class_level_builtin_override_does_not_acquire_implicit_batch_safety(mon
         validate_batch_potential(HarmonicPotential())
 
 
-def test_python_wrapper_cannot_hide_explicitly_stateful_inner_capability():
+@pytest.mark.parametrize("flag", [True, np.bool_(True)])
+def test_python_wrapper_cannot_hide_explicitly_stateful_inner_capability(flag):
     model = CountedFree()
-    model.metadata = {"capabilities": {"stateful": True}}
+    model.metadata = {"capabilities": {"stateful": flag}}
     wrapped = PythonPotential(model)
     wrapped.metadata = {"trajectory_batch_safe": True}
     with pytest.raises(ValueError, match="coupled/stateful"):

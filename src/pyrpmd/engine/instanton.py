@@ -25,7 +25,7 @@ from scipy.optimize import root
 from ..core.constants import ATOMIC_TIME_S, BOHR_M, KB_AU
 from ..core.errors import PyRPMDError
 from ..potentials import as_potential
-from ..potentials.base import PotentialError, coordinates, evaluate_checked
+from ..potentials.base import PotentialError, can_batch_independent_frames, coordinates, evaluate_checked
 from ..core.validation import finite_positive
 
 
@@ -906,32 +906,3 @@ bofill_update = _bofill_update
 mask_and_masses = _mask_and_masses
 physical_hessians = _physical_hessians
 CountingPotential = _CountingPotential
-
-
-def can_batch_independent_frames(potential):
-    """Return True when stacking arbitrary independent frames into one evaluate() call is safe."""
-    from collections.abc import Mapping
-
-    meta = getattr(potential, "metadata", None)
-    if isinstance(meta, Mapping):
-        caps = meta.get("capabilities", {})
-        caps = caps if isinstance(caps, Mapping) else {}
-        if (
-            meta.get("batch_independent") is False
-            or meta.get("trajectory_batch_safe") is False
-            or any(
-                src.get(key) is True
-                for src in (meta, caps)
-                for key in (
-                    "stateful",
-                    "history_dependent",
-                    "time_dependent",
-                    "coupled_frames",
-                    "ring_polymer_coupled",
-                )
-            )
-        ):
-            return False
-    if getattr(potential, "batched", None) is False or getattr(potential, "_resolved_batched", None) is False:
-        return False
-    return True

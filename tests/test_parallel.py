@@ -233,5 +233,24 @@ def test_workers_override_drops_old_count_aliases():
     assert "workers" not in parallel
 
 
+@pytest.mark.parametrize("backend", ["gpu", "bead"])
+def test_workers_override_preserves_legacy_pes_backend(backend):
+    from pyrpmd.input import InputError, JobSpec
+    from test_input_cli import small_collision
+
+    cfg = small_collision()
+    cfg["parallel"] = {"backend": backend, "workers": 2, "trajectory_groups": 2}
+    if backend == "gpu":
+        cfg["potential"] = {"provider": "cabi", "library": "libdummy.so"}
+        cfg["parallel"].update(devices=[1, 2], trajectories_per_gpu=2)
+    spec = JobSpec.from_mapping(cfg)
+    plan = execution_plan(spec.with_overrides(workers=4).resolve()[0]["parallel"])
+    assert (plan.backend, plan.mode, plan.trajectory_workers) == ("process", backend, 4)
+    if backend == "gpu":
+        assert plan.devices == ("cuda:1", "cuda:2")
+        with pytest.raises(InputError, match="trajectories_per_gpu"):
+            spec.with_overrides(workers=3).resolve()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,8 @@ from .base import (
     PESResult,
     PotentialError,
     BackendUnavailableError,
+    batch_veto,
+    metadata_flag,
     coordinates,
     validate_result,
 )
@@ -86,7 +88,8 @@ class ASEPotential(Potential):
         declared = getattr(calculator, "metadata", {}) or {}
         if isinstance(declared, dict):
             for key in ("trajectory_batch_safe", "batch_independent", "ring_polymer_coupled",
-                        "coupled_frames", "stateful", "capabilities", "reuse_across_tasks"):
+                        "coupled_frames", "stateful", "capabilities", "reuse_across_tasks",
+                        "history_dependent", "time_dependent"):
                 if key in declared:
                     self.metadata[key] = declared[key]
         if trajectory_batch_safe is not None:
@@ -113,12 +116,7 @@ class ASEPotential(Potential):
             capabilities = metadata.get("capabilities", {}) or {}
             if not isinstance(capabilities, dict):
                 raise ValueError("ASE calculator capabilities must be a mapping")
-            if (metadata.get("trajectory_batch_safe") is False
-                    or metadata.get("batch_independent") is False
-                    or metadata.get("stateful") is True
-                    or capabilities.get("stateful") is True
-                    or metadata.get("ring_polymer_coupled") is True
-                    or metadata.get("coupled_frames") is True):
+            if batch_veto(metadata):
                 raise ValueError("ASE calculator explicitly rejects independent, stateless trajectory batching")
 
     def bind_system(self, system):
@@ -317,37 +315,18 @@ class TorchPotential(Potential):
                                  "metadata", {}) or {}
         if isinstance(batch_metadata, dict):
             for name in ("trajectory_batch_safe", "batch_independent", "ring_polymer_coupled",
-                         "coupled_frames", "stateful", "capabilities", "reuse_across_tasks"):
+                         "coupled_frames", "stateful", "capabilities", "reuse_across_tasks",
+                         "history_dependent", "time_dependent"):
                 if name in batch_metadata:
                     self.metadata[name] = batch_metadata[name]
         if batch_independent is not None:
-            if batch_independent:
-                capabilities = self.metadata.get("capabilities", {}) or {}
-                if (
-                    self.metadata.get("batch_independent") is False
-                    or self.metadata.get("trajectory_batch_safe") is False
-                    or self.metadata.get("stateful") is True
-                    or (isinstance(capabilities, dict) and capabilities.get("stateful") is True)
-                    or self.metadata.get("ring_polymer_coupled") is True
-                    or self.metadata.get("coupled_frames") is True
-                ):
-                    raise ValueError(
-                        "Torch model explicitly rejects independent, stateless frame batching"
-                    )
+            if batch_independent and batch_veto(self.metadata):
+                raise ValueError("Torch model explicitly rejects independent, stateless frame batching")
             self.metadata["batch_independent"] = bool(batch_independent)
             self.metadata["trajectory_batch_safe"] = bool(batch_independent)
-        elif (
-            self.metadata.get("batch_independent") is True
-            and "trajectory_batch_safe" not in self.metadata
-        ):
-            capabilities = self.metadata.get("capabilities", {}) or {}
-            if not (
-                self.metadata.get("stateful") is True
-                or (isinstance(capabilities, dict) and capabilities.get("stateful") is True)
-                or self.metadata.get("ring_polymer_coupled") is True
-                or self.metadata.get("coupled_frames") is True
-            ):
-                self.metadata["trajectory_batch_safe"] = True
+        elif (metadata_flag(self.metadata, "batch_independent") is True
+              and "trajectory_batch_safe" not in self.metadata and not batch_veto(self.metadata)):
+            self.metadata["trajectory_batch_safe"] = True
 
     def _check_cell_contract(self):
         if self.pbc.any() and not self.periodic:

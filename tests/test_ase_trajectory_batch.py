@@ -72,6 +72,7 @@ def test_ase_without_a_declaration_is_not_assumed_batch_safe():
     {"trajectory_batch_safe": False}, {"batch_independent": False},
     {"stateful": True}, {"capabilities": {"stateful": True}},
     {"coupled_frames": True}, {"ring_polymer_coupled": True},
+    {"batch_independent": np.bool_(False)}, {"capabilities": {"stateful": np.bool_(True)}},
 ])
 def test_explicit_ase_opt_in_cannot_hide_a_calculator_veto(declaration):
     pytest.importorskip("ase")

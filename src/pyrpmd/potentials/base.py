@@ -414,6 +414,38 @@ def evaluate_checked(potential, q, *, require_success=True):
     return validate_result(result, shape, require_success=require_success)
 
 
+def metadata_flag(metadata, key, default=None):
+    """Distinguish a missing flag from an explicit non-boolean value."""
+    value = metadata.get(key, default)
+    return bool(value) if isinstance(value, (bool, np.bool_)) else None
+
+
+def batch_veto(metadata):
+    """A frame-independence declaration cannot override a contradictory flag."""
+    for source in (metadata, metadata.get("capabilities", {})):
+        if not isinstance(source, Mapping):
+            return True
+        if any(metadata_flag(source, key, True) is not True
+               for key in ("trajectory_batch_safe", "batch_independent")):
+            return True
+        if any(metadata_flag(source, key, False) is not False
+               for key in ("stateful", "history_dependent", "time_dependent", "coupled_frames", "ring_polymer_coupled")):
+            return True
+    return False
+
+
+def can_batch_independent_frames(potential):
+    """Check for vetoes before stacking finite-difference displacements."""
+    metadata = getattr(potential, "metadata", None)
+    if isinstance(metadata, Mapping) and batch_veto(metadata):
+        return False
+    for name in ("batched", "_resolved_batched"):
+        value = getattr(potential, name, None)
+        if isinstance(value, (bool, np.bool_)) and not value:
+            return False
+    return True
+
+
 class Potential:
     metadata = {"thread_safety": "context_serial", "execution_device": "cpu"}
 
